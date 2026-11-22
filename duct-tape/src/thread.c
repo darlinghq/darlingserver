@@ -157,6 +157,10 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	return thread;
 };
 
+// defined below: cancels a pending wait timer; a running expiration drops its own reference
+// under the thread lock, so it must not be waited for while that lock is held
+static void dtape_thread_cancel_wait_timer_locked(thread_t xthread);
+
 void dtape_thread_destroy(dtape_thread_t* thread) {
 	dtape_log_debug("%llu: thread being destroyed", thread->xnu_thread.thread_id);
 
@@ -183,15 +187,15 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	 *	Cancel wait timer, and wait for
 	 *	concurrent expirations.
 	 */
-	if (thread->xnu_thread.wait_timer_is_set) {
-		thread->xnu_thread.wait_timer_is_set = FALSE;
+	dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
 
-		if (timer_call_cancel(&thread->xnu_thread.wait_timer)) {
-			thread->xnu_thread.wait_timer_active--;
-		}
+	// An expiration that is already running drops its own reference under this lock, so waiting for it
+	// while holding the lock deadlocks. Release the lock while waiting for those expirations.
+	while (thread->xnu_thread.wait_timer_active > 0) {
+		thread_unlock(&thread->xnu_thread);
+		delay(1);
+		thread_lock(&thread->xnu_thread);
 	}
-
-	while (thread->xnu_thread.wait_timer_active > 0);
 
 	// pull the thread from any waitqs it might have been waiting on
 	thread->xnu_thread.state |= TH_TERMINATE;
