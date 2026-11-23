@@ -383,7 +383,6 @@ static void linux_vm_page_counts(natural_t* free_count, natural_t* active_count,
 
 kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_number_t* count) {
 	switch (flavor) {
-		// we can get away with not implementing it
 		case HOST_VM_INFO: {
 			vm_statistics_t stat32 = (vm_statistics_t)info;
 
@@ -391,7 +390,12 @@ kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t inf
 				return KERN_FAILURE;
 			}
 
-			memset(stat32, 0, (*count) * sizeof(integer_t));
+			mach_msg_type_number_t returned_count = *count;
+			if (returned_count > HOST_VM_INFO_COUNT) {
+				returned_count = HOST_VM_INFO_COUNT;
+			}
+			memset(stat32, 0, returned_count * sizeof(integer_t));
+			*count = returned_count;
 
 			linux_vm_page_counts(&stat32->free_count, &stat32->active_count, &stat32->wire_count);
 
