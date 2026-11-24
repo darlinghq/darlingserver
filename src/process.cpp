@@ -1469,8 +1469,6 @@ void DarlingServer::Process::notifyDead() {
 	// TODO: get exit status
 	_notifyListeningKqchannels(NOTE_EXIT, 0);
 
-	dtape_task_dying(_dtapeTask);
-
 	// notify all our threads that we're dead
 	for (auto [id, maybeThread]: threads) {
 		auto thread = maybeThread.lock();
@@ -1483,7 +1481,10 @@ void DarlingServer::Process::notifyDead() {
 	// schedule the duct-taped task to be released
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	// also destroy the fork-wait semaphore here
+	// tearing down the IPC space sends port notifications, so dtape_task_dying runs here too
 	Thread::kernelAsync([self = shared_from_this()]() {
+		dtape_task_dying(self->_dtapeTask);
+
 		dtape_semaphore_t* forkWaitSemaphore = nullptr;
 		{
 			std::unique_lock lock(self->_rwlock);
