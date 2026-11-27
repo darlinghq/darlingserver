@@ -915,6 +915,22 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
 
 	kqchanProcLog.debug() << *this << ": notified with {event=" << event << ",data=" << data << "}" << kqchanProcLog.endLog;
 
+	// Only queue events the listener can receive. A notification makes the listener's kqueue
+	// readable, and on macOS a kqueue is only readable when kevent() has an event to return:
+	// a program that then calls kevent() without a timeout would wait forever if the event
+	// were dropped on read (e.g. NOTE_FORK/NOTE_EXEC of a process watched for NOTE_EXIT only).
+	// NOTE_EXIT is always queued (the knote is removed on it), and NOTE_FORK/NOTE_CHILD with
+	// NOTE_TRACK (the child is followed even if the listener did not ask for NOTE_FORK).
+	{
+		std::unique_lock lock(_mutex);
+		bool wanted = (event & _flags) != 0 || event == NOTE_EXIT ||
+			((event & (NOTE_FORK | NOTE_CHILD)) != 0 && (_flags & NOTE_TRACK) != 0);
+		if (!wanted) {
+			kqchanProcLog.debug() << *this << ": listener is not interested in this event; ignoring it" << kqchanProcLog.endLog;
+			return;
+		}
+	}
+
 	newEvent.data = data;
 	newEvent.events = event;
 	newEvent.newKqchan = nullptr;
