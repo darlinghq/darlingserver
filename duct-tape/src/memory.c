@@ -497,7 +497,11 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr, 
 	kr = copyinmap(src_map, src_addr, copy->cpy_kdata, (vm_size_t)len);
 	if (kr != KERN_SUCCESS) {
 		free(copy);
-		return kr;
+		// as vm_map_copyin_kernel_buffer() does: a source that cannot be read is an invalid address. macOS 27.2.1
+		// answers KERN_INVALID_ADDRESS from mach_vm_read_overwrite() for page zero, an unmapped page and an address
+		// with bit 60 set (a Swift async frame pointer). Crash reporters walking a stack (PLCrashReporter in
+		// Microsoft Teams) end the walk on it; any other error made them give up the whole report.
+		return KERN_INVALID_ADDRESS;
 	}
 
 	if (src_destroy) {
@@ -1218,11 +1222,6 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 
 		entry = (vm_named_entry_t)ip_get_kobject(port);
 
-		if (copy) {
-			// mapping a private copy of an entry's object is not supported; refuse instead of sharing
-			return KERN_INVALID_ARGUMENT;
-		}
-
 		named_entry_lock(entry);
 		if (!entry->dtape_descriptor) {
 			kr = KERN_INVALID_OBJECT;
@@ -1261,18 +1260,26 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	int prot = dtape_linux_protection(cur_protection);
 	uintptr_t mapped = 0;
 
+	// A copy of an entry (copy TRUE) is private memory that starts with the entry's contents, the way macOS maps
+	// it copy-on-write: anonymous pages, writable while the contents are put in, then given the protection asked
+	// for. Later changes on either side are not seen by the other. (Crash reporters map pages of the crashed task
+	// this way: PLCrashReporter in Microsoft Teams could not map an image's header, so its reports listed none.)
+	dtape_map_shared_descriptor_t* copy_source = (copy && descriptor) ? descriptor : NULL;
+	dtape_map_shared_descriptor_t* map_descriptor = copy_source ? NULL : descriptor;
+	int map_prot = copy_source ? (PROT_READ | PROT_WRITE) : prot;
+
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
 		dtape_memory_flags_t memflags = dtape_memory_flag_fixed;
 		if (flags & VM_FLAGS_OVERWRITE) {
 			memflags |= dtape_memory_flag_overwrite;
 		}
-		mapped = dtape_task_map_pages(target_map, descriptor, page_count, prot, *address & ~page_mask, page_offset, memflags);
+		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, memflags);
 		if (!mapped) {
 			kr = KERN_NO_SPACE;
 		}
 	} else if ((mask | page_mask) == page_mask) {
 		// *address is only a hint for where to start looking
-		mapped = dtape_task_map_pages(target_map, descriptor, page_count, prot, *address & ~page_mask, page_offset, dtape_memory_flag_none);
+		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, dtape_memory_flag_none);
 		if (!mapped) {
 			kr = KERN_NO_SPACE;
 		}
@@ -1289,7 +1296,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 			uintptr_t reserved_end = reserved + reserved_pages * page_size;
 			uintptr_t mapped_end = aligned + page_count * page_size;
 
-			mapped = dtape_task_map_pages(target_map, descriptor, page_count, prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
+			mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
 			if (!mapped) {
 				kr = KERN_NO_SPACE;
 				dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, reserved_pages);
@@ -1301,6 +1308,32 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 					dtape_hooks->task_free_pages(target_map->dtape_task->context, mapped_end, (reserved_end - mapped_end) / page_size);
 				}
 			}
+		}
+	}
+
+	if (kr == KERN_SUCCESS && copy_source) {
+		// the entry's bytes from its memfd; pages past its end stay zero (mapping them would fault)
+		uint64_t start = page_offset * page_size;
+		uint64_t length = page_count * page_size;
+		uint64_t available = copy_source->size > start ? copy_source->size - start : 0;
+		uint64_t copied = available < length ? available : length;
+		if (copied > 0) {
+			void* contents = mmap(NULL, copied, PROT_READ, MAP_SHARED, copy_source->memfd, start);
+			if (contents == (void*)-1) {
+				kr = KERN_RESOURCE_SHORTAGE;
+			} else {
+				if (!dtape_hooks->task_write_memory(target_map->dtape_task->context, mapped, contents, copied)) {
+					kr = KERN_FAILURE;
+				}
+				munmap(contents, copied);
+			}
+		}
+		if (kr == KERN_SUCCESS && map_prot != prot &&
+		    !dtape_hooks->task_change_protection(target_map->dtape_task->context, mapped, page_count, prot)) {
+			kr = KERN_FAILURE;
+		}
+		if (kr != KERN_SUCCESS) {
+			dtape_hooks->task_free_pages(target_map->dtape_task->context, mapped, page_count);
 		}
 	}
 
