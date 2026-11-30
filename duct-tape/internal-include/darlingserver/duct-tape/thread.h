@@ -121,6 +121,12 @@ struct dtape_thread {
 	const char* uu_wmesg;
 	int uu_flag;
 
+	// darling-lol: x86_DEBUG_STATE64 kept per thread as XNU keeps it in the
+	// PCB (dr0..dr3, dr6, dr7; dr4/dr5 read as 0). thread_set_state cannot arm
+	// a real hardware breakpoint, so only disabled state is accepted and
+	// stored here, and thread_get_state returns it. Zeroed for a fresh thread.
+	uint64_t debug_state[8];
+
 	struct thread xnu_thread;
 };
 

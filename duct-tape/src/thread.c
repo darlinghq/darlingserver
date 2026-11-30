@@ -85,6 +85,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;
 	thread->waiting_suspended = false;
+	memset(thread->debug_state, 0, sizeof(thread->debug_state));
 	thread->wakeup_pending = false;
 	thread->interrupt_deferred = false;
 	thread->wait_restart = false;
@@ -1138,18 +1139,40 @@ thread_set_state(
 
 				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
 
-				// darling-lol: XNU never accepts the global-enable bits.
+				// darling-lol: validate dr7 like XNU's dr7d_is_valid before
+				// accepting the state. Reject the global-enable bits (G0..G3),
+				// and any breakpoint whose R/W field is 00 (execute) while its
+				// LEN field is non-zero.
 				if (s->dr7 & 0xaa)
 					return KERN_INVALID_ARGUMENT;
+				for (int i = 0; i < 4; i++) {
+					uint32_t rw = (s->dr7 >> (16 + i * 4)) & 0x3;
+					uint32_t len = (s->dr7 >> (18 + i * 4)) & 0x3;
+					if (rw == 0 && len != 0)
+						return KERN_INVALID_ARGUMENT;
+				}
 
-				// Clearing the debug state matches XNU: no Mach breakpoints
-				// are armed, so there is nothing to undo. Arming one would
-				// need a real per-thread hardware breakpoint, which this
-				// path cannot provide yet.
+				// A local-enable bit would need a real per-thread hardware
+				// breakpoint, which this path cannot arm.
 				if (s->dr7 & 0x55) {
 					dtape_stub("debug state");
 					return KERN_NOT_SUPPORTED;
 				}
+
+				// Disabled state: store it so a later get returns it, as XNU
+				// keeps the registers in the PCB even with the enables clear.
+				// dr7's reserved bits are fixed as XNU fixes them (bit 10 set;
+				// 11,12,14,15 clear). dr4/dr5 always read back 0.
+				uint64_t dr7 = (s->dr7 | (1ull << 10)) &
+				    ~((1ull << 11) | (1ull << 12) | (1ull << 14) | (1ull << 15));
+				dthread->debug_state[0] = s->dr0;
+				dthread->debug_state[1] = s->dr1;
+				dthread->debug_state[2] = s->dr2;
+				dthread->debug_state[3] = s->dr3;
+				dthread->debug_state[4] = 0;
+				dthread->debug_state[5] = 0;
+				dthread->debug_state[6] = s->dr6;
+				dthread->debug_state[7] = dr7;
 				return KERN_SUCCESS;
 #endif
 			}
@@ -1470,10 +1493,19 @@ thread_get_state_internal(
 				if (dtask->architecture != dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
 
-				// see x86_DEBUG_STATE32
-				x86_debug_state64_t* s = (x86_debug_state64_t*) state;
+				// darling-lol: return the debug state thread_set_state stored
+				// (XNU's get_debug_state64: the PCB registers, or zeroed when
+				// none was ever set). dr4/dr5 read back 0.
+				x86_debug_state64_t* ds = (x86_debug_state64_t*) state;
+				ds->dr0 = dthread->debug_state[0];
+				ds->dr1 = dthread->debug_state[1];
+				ds->dr2 = dthread->debug_state[2];
+				ds->dr3 = dthread->debug_state[3];
+				ds->dr4 = 0;
+				ds->dr5 = 0;
+				ds->dr6 = dthread->debug_state[6];
+				ds->dr7 = dthread->debug_state[7];
 				*state_count = x86_DEBUG_STATE64_COUNT;
-				memset(s, 0, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}

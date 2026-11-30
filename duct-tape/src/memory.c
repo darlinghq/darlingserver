@@ -1930,6 +1930,22 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 		memflags |= dtape_memory_flag_overwrite;
 	}
 
+	// darling-lol: read the source region's protection BEFORE allocating the
+	// destination. A fixed-overwrite copy can remap a page onto itself, so the
+	// allocation below would replace the source's protection with rwx and a
+	// later query would read rwx. The source must be one region spanning the
+	// whole copied range; otherwise the copy keeps the old rwx/report-rw
+	// behaviour. See the protection step after the copy.
+	const uintptr_t src_page = (uintptr_t) sysconf(_SC_PAGESIZE);
+	dtape_memory_region_info_t src_region;
+	vm_prot_t src_prot = VM_PROT_NONE;
+	bool src_uniform = size != 0 &&
+	    dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, (uintptr_t) memory_address, &src_region) &&
+	    src_region.start_address <= (uintptr_t) memory_address &&
+	    src_region.start_address + src_region.page_count * src_page >= (uintptr_t) memory_address + size;
+	if (src_uniform)
+		src_prot = dtape_prot_from_region(src_region.protection);
+
 	int prot = PROT_READ | PROT_WRITE;
 
 	// TODO: properly determine when to make memory executable by looking at the protection of the source region;
@@ -1958,26 +1974,17 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	// reports it as cur_protection, with the full maximum (measured on macOS
 	// 15: a copy of r-x __TEXT comes back cur r-x, max rwx). The destination
 	// was allocated rwx so the data could be written; tighten it to the
-	// source's protection. In practice a copy remap comes from one uniformly
-	// protected region (libobjc's block trampolines copy an r-x template and
-	// only execute it; mach_vm_read-style copies take one segment), so only
-	// the single-region case is handled: the source region covering
-	// memory_address must span the whole copied range [memory_address,
-	// memory_address+size). Its protection is applied to exactly the
-	// destination allocation [addr, addr + round_up(size)), never beyond it.
-	// Anything else (a split source, an unreadable region, a failed change)
-	// keeps the old behaviour: left rwx, reported rw.
+	// source's protection, captured above before the allocation. Only the
+	// single uniform-region source is handled (libobjc's block trampolines
+	// copy an r-x template and only execute it; mach_vm_read-style copies take
+	// one segment). The protection is applied to exactly the destination
+	// allocation [addr, addr + round_up(size)), never beyond it. Anything else
+	// (a split source, an unreadable region, a failed change) keeps the old
+	// behaviour: left rwx, reported rw.
 	{
-		const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
 		const size_t dest_pages = dtape_byte_count_to_page_count_round_up(size);
-		dtape_memory_region_info_t region;
-		vm_prot_t src_prot = VM_PROT_NONE;
-		bool uniform = size != 0 &&
-		    dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, (uintptr_t) memory_address, &region) &&
-		    region.start_address <= (uintptr_t) memory_address &&
-		    region.start_address + region.page_count * page >= (uintptr_t) memory_address + size;
+		bool uniform = src_uniform;
 		if (uniform) {
-			src_prot = dtape_prot_from_region(region.protection);
 			int linux_prot = ((src_prot & VM_PROT_READ) ? PROT_READ : 0) |
 			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
 			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
