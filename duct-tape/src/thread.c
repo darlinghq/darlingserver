@@ -1131,9 +1131,26 @@ thread_set_state(
 
 				return KERN_SUCCESS;
 #else
-				// TODO
-				dtape_stub("debug state");
-				return KERN_NOT_SUPPORTED;
+				if (state_count < x86_DEBUG_STATE64_COUNT)
+					return KERN_INVALID_ARGUMENT;
+				if (dtask->architecture != dserver_rpc_architecture_x86_64)
+					return KERN_INVALID_ARGUMENT;
+
+				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
+
+				// darling-lol: XNU never accepts the global-enable bits.
+				if (s->dr7 & 0xaa)
+					return KERN_INVALID_ARGUMENT;
+
+				// Clearing the debug state matches XNU: no Mach breakpoints
+				// are armed, so there is nothing to undo. Arming one would
+				// need a real per-thread hardware breakpoint, which this
+				// path cannot provide yet.
+				if (s->dr7 & 0x55) {
+					dtape_stub("debug state");
+					return KERN_NOT_SUPPORTED;
+				}
+				return KERN_SUCCESS;
 #endif
 			}
 			default:

@@ -14,6 +14,7 @@
 
 #include <mach_debug/mach_debug.h>
 
+
 struct zone {
 	const char* name;
 	vm_size_t size;
@@ -1953,11 +1954,42 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	// a successful copy-out consumes the copy
 	mem_copy = NULL;
 
-	dtape_stub_safe("Determine correct protections for copied memory");
-	*max_protection = VM_PROT_ALL;
-	// LLDB doesn't like it when we tell it that memory is executable;
-	// so don't tell it that it's executable, even if it is
-	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
+	// darling-lol: XNU's copy keeps each source entry's current protection
+	// and reports the intersection as cur_protection, with the full maximum
+	// (measured on macOS 15: a copy of r-x __TEXT comes back cur r-x, max
+	// rwx). The copy was allocated rwx so the data could be written; give
+	// each part the protection of the source region it came from. libobjc's
+	// block trampolines copy an r-x template and only execute it, so r-x is
+	// what they need. If the source regions cannot be read, keep the old
+	// behaviour (rwx mapping, reported as rw).
+	{
+		const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+		uintptr_t src_start = (uintptr_t) memory_address & ~(page - 1);
+		uintptr_t src_end = ((uintptr_t) memory_address + size + page - 1) & ~(page - 1);
+		uintptr_t at = src_start;
+		vm_prot_t cur_all = VM_PROT_ALL;
+		bool covered = true;
+		while (at < src_end) {
+			dtape_memory_region_info_t region;
+			if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, at, &region) ||
+			    region.start_address > at) {
+				covered = false;
+				break;
+			}
+			uintptr_t region_end = region.start_address + region.page_count * page;
+			uintptr_t hi = region_end < src_end ? region_end : src_end;
+			vm_prot_t p = dtape_prot_from_region(region.protection);
+			int linux_prot = ((p & VM_PROT_READ) ? PROT_READ : 0) | ((p & VM_PROT_WRITE) ? PROT_WRITE : 0) |
+			    ((p & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
+			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC))
+				dtape_hooks->task_change_protection(target_map->dtape_task->context, addr + (at - src_start),
+				    (hi - at) / page, linux_prot);
+			cur_all &= p;
+			at = hi;
+		}
+		*max_protection = VM_PROT_ALL;
+		*cur_protection = covered ? cur_all : (VM_PROT_READ | VM_PROT_WRITE);
+	}
 	*address = addr;
 
 out:
