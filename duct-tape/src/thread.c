@@ -1396,16 +1396,19 @@ thread_get_state_internal(
 				dtape_exception_state_t exception_state = current->exception_state;
 				thread_unlock(thread);
 
-				// known only for signal frames whose state libsystem_kernel supplies
-				if (!has_exception_state)
-					return KERN_INVALID_ARGUMENT;
-
 				x86_exception_state64_t* s = (x86_exception_state64_t*) state;
 				*state_count = x86_EXCEPTION_STATE64_COUNT;
 				memset(s, 0, sizeof(*s));
-				s->trapno = exception_state.trapno;
-				s->err = exception_state.err;
-				s->faultvaddr = exception_state.fault_address;
+				// Known only for signal frames whose state libsystem_kernel supplies. Any other thread is not
+				// handling an exception, and its state is all zeros: XNU answers this flavour for every thread
+				// (get_exception_state64() copies the saved trap number, error and fault address, osfmk/i386/pcb.c),
+				// and crash reporters ask it of every thread of the process (PLCrashReporter in Microsoft Teams
+				// gave up its whole report when one thread's state failed).
+				if (has_exception_state) {
+					s->trapno = exception_state.trapno;
+					s->err = exception_state.err;
+					s->faultvaddr = exception_state.fault_address;
+				}
 
 				return KERN_SUCCESS;
 			}
