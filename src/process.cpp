@@ -828,6 +828,10 @@ static int procmapProtection(uint64_t vmaFlags) {
 // set once the running kernel turns out not to support PROCMAP_QUERY
 static std::atomic<bool> procmapQueryUnsupported(false);
 
+// the lowest address of the only mappings PROCMAP_QUERY leaves out: the x86_64 gate area ("[vsyscall]", at
+// 0xffffffffff600000), which `/proc/<pid>/maps` lists above everything a task can map
+static constexpr uintptr_t procmapGateAreaLowest = static_cast<uintptr_t>(1) << (sizeof(uintptr_t) * 8 - 1);
+
 void DarlingServer::Process::_closeMapsDescriptor() {
 	std::unique_lock lock(_mapsMutex);
 	if (_mapsFd >= 0) {
@@ -839,12 +843,14 @@ void DarlingServer::Process::_closeMapsDescriptor() {
 //
 // Looks up the VMA that covers `address` (or, with `coveringOrNext`, the first one above it) with PROCMAP_QUERY.
 //
-// Returns false if the lookup found nothing or could not be done at all; the caller then parses the text of
-// `/proc/<pid>/maps`, which also lists the gate area ("[vsyscall]") that PROCMAP_QUERY does not report.
+// Returns `found` with the region, `absent` if the kernel says no region covers (or follows) the address, or
+// `unavailable` if the lookup could not be done at all. The caller parses the text of `/proc/<pid>/maps` for
+// `unavailable`, and for `absent` only where that text lists more: the gate area ("[vsyscall]") that PROCMAP_QUERY
+// does not report.
 //
-bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device, uint64_t* inode) const {
+DarlingServer::Process::RegionQuery DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device, uint64_t* inode) const {
 	if (procmapQueryUnsupported.load(std::memory_order_relaxed)) {
-		return false;
+		return RegionQuery::unavailable;
 	}
 
 	std::unique_lock lock(_mapsMutex);
@@ -856,7 +862,7 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
 		if (_mapsFd < 0) {
 			_mapsFd = open(("/proc/" + std::to_string(_pid) + "/maps").c_str(), O_RDONLY | O_CLOEXEC);
 			if (_mapsFd < 0) {
-				return false;
+				return RegionQuery::unavailable;
 			}
 			fresh = true;
 		}
@@ -876,11 +882,11 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
 			if (inode) {
 				*inode = query.inode;
 			}
-			return true;
+			return RegionQuery::found;
 		}
 
 		if (error == ENOENT) {
-			return false;
+			return RegionQuery::absent;
 		}
 
 		close(_mapsFd);
@@ -889,15 +895,15 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
 		// ENOTTY: the kernel predates PROCMAP_QUERY; EINVAL on a fresh descriptor: it rejects this layout of the query
 		if (error == ENOTTY || (fresh && error == EINVAL)) {
 			procmapQueryUnsupported.store(true, std::memory_order_relaxed);
-			return false;
+			return RegionQuery::unavailable;
 		}
 
 		if (fresh) {
-			return false;
+			return RegionQuery::unavailable;
 		}
 	}
 
-	return false;
+	return RegionQuery::unavailable;
 };
 
 void DarlingServer::Process::_closeSmapsDescriptor() {
@@ -1054,9 +1060,24 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	MemoryRegionInfo info = {};
 	uintptr_t endAddress;
 
-	if (_queryRegion(address, false, info.startAddress, endAddress, info.protection, info.shared, info.mapOffset, &info.device, &info.inode)) {
-		info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
-		return info;
+	switch (_queryRegion(address, false, info.startAddress, endAddress, info.protection, info.shared, info.mapOffset, &info.device, &info.inode)) {
+		case RegionQuery::found:
+			info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
+			return info;
+
+		case RegionQuery::absent:
+			// Callers look up holes on purpose (a region walk asks for the address where the previous region ended, and
+			// the lookup then goes on with the next region). The kernel has just said nothing maps the address, so
+			// reading the whole `/proc/<pid>/maps` text to confirm that would cost time in proportion to the number of
+			// mappings, with the server's call loop waiting for it. Only the gate area, which sits in the top half of
+			// the address space and which PROCMAP_QUERY does not report, can still be found in the text.
+			if (address < procmapGateAreaLowest) {
+				throw std::system_error(EFAULT, std::generic_category());
+			}
+			break;
+
+		case RegionQuery::unavailable:
+			break;
 	}
 
 	std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
@@ -1356,9 +1377,9 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 		uint64_t offset;
 
 		// the VMA covering or following `address + 1`; if that one starts at or below `address`, the next region follows it
-		bool found = _queryRegion(address + 1, true, start, end, protection, shared, offset);
+		bool found = _queryRegion(address + 1, true, start, end, protection, shared, offset) == RegionQuery::found;
 		if (found && start <= address) {
-			found = _queryRegion(end, true, start, end, protection, shared, offset);
+			found = _queryRegion(end, true, start, end, protection, shared, offset) == RegionQuery::found;
 		}
 		if (found) {
 			return start;
