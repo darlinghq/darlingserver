@@ -13,6 +13,10 @@
 #              <sys/csr.h> comes from the imported XNU headers.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
+#   process_region_lookup  includes Process::_queryRegion() and Process::memoryRegionInfo() cut out of
+#              <source-root>/src/process.cpp (tests/host/extract-static.sh) with the maps helpers they call, and checks
+#              that a lookup of an unmapped address is answered without reading the maps text. A Process stand-in
+#              looks up this process.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   prefix_preinit  includes wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
@@ -73,6 +77,14 @@ case $test in
 	process_fork_architecture)
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
 		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	process_region_lookup)
+		"$here/host/extract-static.sh" "$root/src/process.cpp" parseMapsLine procmapQuery procmapProtection > "$work/process_maps.inc"
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::_queryRegion DarlingServer::Process::memoryRegionInfo > "$work/region_lookup.inc"
+		grep -h '^static constexpr uintptr_t procmapGateAreaLowest' "$root/src/process.cpp" > "$work/region_consts.inc"
+		$cxx $flags -I"$root/src" -DPROCESS_MAPS_INC="\"$work/process_maps.inc\"" \
+			-DREGION_CONSTS_INC="\"$work/region_consts.inc\"" -DREGION_LOOKUP_INC="\"$work/region_lookup.inc\"" \
+			-o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	process_state)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" closeInheritedFds sanitizeProcessState > "$work/process_state.inc"

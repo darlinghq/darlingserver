@@ -127,7 +127,13 @@ namespace DarlingServer {
 		// so a lookup never issues the ioctl on a descriptor that another thread closed.
 		mutable std::mutex _mapsMutex;
 		mutable int _mapsFd = -1;
-		bool _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
+		// what a PROCMAP_QUERY lookup answered: a region, "no such region" (the kernel looked), or nothing (it could not be asked)
+		enum class RegionQuery {
+			found,
+			absent,
+			unavailable,
+		};
+		RegionQuery _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
 		void _closeMapsDescriptor();
 
 		// `/proc/<pid>/smaps`, read front to back by regionResidency(). The kernel produces the text of one mapping
