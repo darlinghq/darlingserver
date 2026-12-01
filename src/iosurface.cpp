@@ -32,6 +32,10 @@ DarlingServer::IOSurfaceRegistry& DarlingServer::IOSurfaceRegistry::sharedInstan
 	return registry;
 };
 
+DarlingServer::IOSurfaceRegistry::IOSurfaceRegistry(size_t maxSurfacesPerProcess):
+	_maxSurfacesPerProcess(maxSurfacesPerProcess)
+{};
+
 DarlingServer::IOSurfaceRegistry::~IOSurfaceRegistry() {
 	for (auto& [id, surface]: _surfaces) {
 		if (surface.memory >= 0) {
@@ -54,12 +58,8 @@ const DarlingServer::IOSurfaceRegistry::Surface* DarlingServer::IOSurfaceRegistr
 };
 
 DarlingServer::IOSurfaceRegistry::Surface* DarlingServer::IOSurfaceRegistry::_findByIdentity(dev_t device, ino_t inode) {
-	for (auto& [id, surface]: _surfaces) {
-		if (surface.device == device && surface.inode == inode) {
-			return &surface;
-		}
-	}
-	return nullptr;
+	auto it = _byIdentity.find({device, inode});
+	return (it == _byIdentity.end()) ? nullptr : _find(it->second);
 };
 
 // IDs are never 0 and are not reused while a surface has them; after wrapping around, the next
@@ -108,7 +108,15 @@ void DarlingServer::IOSurfaceRegistry::_drop(std::map<uint32_t, Surface>::iterat
 	if (surface.gpuBuffer >= 0) {
 		close(surface.gpuBuffer);
 	}
+	_byIdentity.erase({surface.device, surface.inode});
 	_surfaces.erase(it);
+};
+
+void DarlingServer::IOSurfaceRegistry::_noteReleased(ProcessID process) {
+	auto held = _heldBy.find(process);
+	if (held != _heldBy.end() && --held->second == 0) {
+		_heldBy.erase(held);
+	}
 };
 
 int DarlingServer::IOSurfaceRegistry::retain(ProcessID process, int memory, uint32_t idHint, uint32_t flags, uint32_t counterOffset, uint32_t* surfaceID) {
@@ -130,6 +138,13 @@ int DarlingServer::IOSurfaceRegistry::retain(ProcessID process, int memory, uint
 	std::unique_lock lock(_mutex);
 
 	Surface* surface = _findByIdentity(info.st_dev, info.st_ino);
+	// a new hold, whether of a new surface or of one that another process made
+	if (!surface || surface->holders.find(process) == surface->holders.end()) {
+		auto held = _heldBy.find(process);
+		if (held != _heldBy.end() && held->second >= _maxSurfacesPerProcess) {
+			return -EMFILE;
+		}
+	}
 	if (!surface) {
 		int copy = fcntl(memory, F_DUPFD_CLOEXEC, 0);
 		if (copy < 0) {
@@ -143,9 +158,13 @@ int DarlingServer::IOSurfaceRegistry::retain(ProcessID process, int memory, uint
 		surface->memory = copy;
 		surface->flags = flags;
 		surface->counterOffset = counterOffset;
+		_byIdentity[{info.st_dev, info.st_ino}] = id;
 	}
 
-	++surface->holders[process].references;
+	Holder& holder = surface->holders[process];
+	if (holder.references++ == 0) {
+		++_heldBy[process];
+	}
 	_publish(*surface);
 	*surfaceID = surface->id;
 	return 0;
@@ -164,6 +183,7 @@ int DarlingServer::IOSurfaceRegistry::release(ProcessID process, uint32_t surfac
 	}
 	if (--holder->second.references == 0) {
 		it->second.holders.erase(holder);
+		_noteReleased(process);
 		if (it->second.holders.empty()) {
 			_drop(it);
 			return 0;
@@ -299,6 +319,7 @@ void DarlingServer::IOSurfaceRegistry::forgetProcess(ProcessID process) {
 	for (auto it = _surfaces.begin(); it != _surfaces.end();) {
 		auto next = std::next(it);
 		if (it->second.holders.erase(process) != 0) {
+			_noteReleased(process);
 			if (it->second.holders.empty()) {
 				_drop(it);
 			} else {
