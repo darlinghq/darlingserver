@@ -13,7 +13,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -40,7 +43,18 @@ static struct {
 } processLog;
 
 namespace DarlingServer {
-	class Process {
+	// the blocking work runs right on the calling thread here, as it does in the server outside a microthread;
+	// the count tells which lookups hand their work to it
+	class Thread {
+	public:
+		static inline int blockingRuns = 0;
+		static void runBlocking(std::function<void()> fn) {
+			++blockingRuns;
+			fn();
+		}
+	};
+
+	class Process: public std::enable_shared_from_this<Process> {
 	public:
 		struct MemoryRegionInfo {
 			uintptr_t startAddress;
@@ -60,6 +74,7 @@ namespace DarlingServer {
 		}
 
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+		uintptr_t getNextRegion(uintptr_t address) const;
 
 	private:
 		pid_t _pid;
@@ -137,7 +152,9 @@ int main() {
 	std::printf("setup: %zu mappings, %zu holes\n", regions.size(), holes.size());
 	CHECK(regions.size() > pairs, "[setup] the process has thousands of mappings");
 
-	DarlingServer::Process process;
+	auto processReference = std::make_shared<DarlingServer::Process>();
+	const DarlingServer::Process& process = *processReference;
+	using DarlingServer::Thread;
 	{
 		int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
 		struct procmap_query query;
@@ -176,6 +193,7 @@ int main() {
 		std::printf("SKIP /proc/self/io is not readable: cannot count the bytes read\n");
 	} else {
 		const size_t lookups = 400;
+		const int runsBefore = Thread::blockingRuns;
 		auto t0 = std::chrono::steady_clock::now();
 		bool allEfault = true;
 		for (size_t i = 0; i < lookups; i++) {
@@ -188,16 +206,19 @@ int main() {
 			std::chrono::duration<double, std::micro>(t1 - t0).count() / lookups, readBytes);
 		CHECK(allEfault, "every hole lookup is EFAULT");
 		CHECK(readBytes < 4096, "hole lookups read no maps text");
+		CHECK(Thread::blockingRuns == runsBefore, "hole lookups answered by PROCMAP_QUERY are not handed to runBlocking()");
 	}
 
 	// where PROCMAP_QUERY is not available, the text still answers (found and not found)
 	procmapQueryUnsupported = true;
+	int runsBefore = Thread::blockingRuns;
 	bool textSame = true;
 	for (size_t i = 0; i < regions.size(); i += 97) {
 		auto info = process.memoryRegionInfo(regions[i].start);
 		textSame &= info.startAddress == regions[i].start && info.pageCount == (regions[i].end - regions[i].start) / page;
 	}
 	CHECK(textSame, "without PROCMAP_QUERY a mapped address is still found in the text");
+	CHECK(Thread::blockingRuns > runsBefore, "the maps text is read through runBlocking()");
 	CHECK(isEfault(process, holes[1]), "without PROCMAP_QUERY a hole is still EFAULT");
 	procmapQueryUnsupported = false;
 
@@ -208,6 +229,26 @@ int main() {
 		if (beforeGate >= 0) {
 			CHECK(procReadBytes() - beforeGate > 4096, "an address in the top half is still looked up in the maps text");
 		}
+	}
+
+	// the next region after a hole comes from PROCMAP_QUERY; past the last region, from the text, through runBlocking()
+	runsBefore = Thread::blockingRuns;
+	CHECK(process.getNextRegion(holes[0]) == holes[0] + page, "the region after a hole is the next mapping");
+	CHECK(Thread::blockingRuns == runsBefore, "a next-region lookup answered by PROCMAP_QUERY is not handed to runBlocking()");
+	{
+		uintptr_t textNext = 0;
+		std::ifstream file("/proc/self/maps");
+		std::string line;
+		while (std::getline(file, line)) {
+			uintptr_t start = 0, end = 0, offset = 0;
+			char perms[8];
+			if (parseMapsLine(line, start, end, perms, offset) && start > regions.back().start) {
+				textNext = start;
+				break;
+			}
+		}
+		CHECK(process.getNextRegion(regions.back().start) == textNext, "past the last region, the text answers");
+		CHECK(Thread::blockingRuns > runsBefore, "the next-region text lookup is handed to runBlocking()");
 	}
 
 	std::printf("%s\n", fails ? "FAILED" : "all checks passed");
