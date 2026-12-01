@@ -361,6 +361,7 @@ kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mac
 		return KERN_INVALID_ARGUMENT;
 	}
 	switch (flavor) {
+#if __x86_64__ || __i386__
 		case x86_DEBUG_STATE32:
 			if (*state_count < x86_DEBUG_STATE32_COUNT) {
 				return KERN_INVALID_ARGUMENT;
@@ -386,6 +387,7 @@ kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mac
 			*state_count = x86_DEBUG_STATE_COUNT;
 			return KERN_SUCCESS;
 		}
+#endif
 		default:
 			return KERN_INVALID_ARGUMENT;
 	}
@@ -968,6 +970,7 @@ kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach
 	if (task == TASK_NULL || !state) {
 		return KERN_INVALID_ARGUMENT;
 	}
+#if __x86_64__ || __i386__
 	mach_msg_type_number_t want;
 	switch (flavor) {
 		case x86_DEBUG_STATE32: want = x86_DEBUG_STATE32_COUNT; break;
@@ -985,6 +988,13 @@ kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach
 		}
 	}
 	return KERN_SUCCESS;
+#else
+	// the x86 debug state exists only on an Intel host
+	(void)flavor;
+	(void)state;
+	(void)state_count;
+	return KERN_INVALID_ARGUMENT;
+#endif
 };
 
 void task_suspension_token_deallocate(task_suspension_token_t token) {
