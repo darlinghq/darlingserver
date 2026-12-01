@@ -29,18 +29,27 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace DarlingServer {
 	/**
 	 * The surfaces of the IOSurface service (see "IOSurface service" in rpc-supplement.h).
 	 *
 	 * Processes are named by their ID; finding out which process is calling is up to the caller.
-	 * Every method returns 0 or a negative errno value. Descriptors passed in are borrowed; those
-	 * passed out are new and belong to the caller.
+	 * Every method returns 0 or a negative errno value (retain: -EMFILE for a process that holds
+	 * the most surfaces it may). Descriptors passed in are borrowed; those passed out are new and
+	 * belong to the caller.
 	 */
 	class IOSurfaceRegistry {
 	public:
 		using ProcessID = pid_t;
+
+		/**
+		 * The most surfaces one process may hold at once. Each costs the server a descriptor, and a
+		 * process makes surfaces from memory objects of its own, so without a limit one process could
+		 * use up the server's descriptors. A process that holds a surface more than once counts it once.
+		 */
+		static constexpr size_t defaultMaxSurfacesPerProcess = 16384;
 
 		struct State {
 			uint32_t holders;
@@ -70,6 +79,11 @@ namespace DarlingServer {
 
 		mutable std::mutex _mutex;
 		std::map<uint32_t, Surface> _surfaces;
+		// the surface of each memory object (device and inode), for the surfaces in _surfaces
+		std::map<std::pair<dev_t, ino_t>, uint32_t> _byIdentity;
+		// the number of surfaces each process holds; a process that holds none has no entry
+		std::unordered_map<ProcessID, size_t> _heldBy;
+		size_t _maxSurfacesPerProcess;
 		uint32_t _lastID = 0;
 
 		Surface* _find(uint32_t id);
@@ -79,9 +93,10 @@ namespace DarlingServer {
 		static uint32_t _memoryUsers(const Surface& surface);
 		static void _publish(Surface& surface);
 		void _drop(std::map<uint32_t, Surface>::iterator it);
+		void _noteReleased(ProcessID process);
 
 	public:
-		IOSurfaceRegistry() = default;
+		explicit IOSurfaceRegistry(size_t maxSurfacesPerProcess = defaultMaxSurfacesPerProcess);
 		~IOSurfaceRegistry();
 
 		IOSurfaceRegistry(const IOSurfaceRegistry&) = delete;

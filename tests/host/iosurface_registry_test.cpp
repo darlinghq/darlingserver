@@ -2,7 +2,8 @@
 //
 // The IOSurface service's registry (src/iosurface.cpp, compiled unchanged): IDs, holds per process,
 // global lookup, the GPU buffer, the memory-user counter it writes into the memory object, and
-// that every descriptor it took is closed again once no process holds the surface.
+// that every descriptor it took is closed again once no process holds the surface, and the limit on the
+// surfaces one process holds.
 #include <darlingserver/iosurface.hpp>
 #include <cerrno>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 using namespace DarlingServer;
 static int fails;
@@ -187,6 +189,84 @@ int main() {
 		close(third);
 		close(memory);
 		close(other);
+	}
+
+	// the surfaces one process holds are limited; a refusal makes nothing and keeps nothing
+	{
+		const size_t limit = 4;
+		IOSurfaceRegistry registry(limit);
+		int memory[limit + 2];
+		uint32_t ids[limit + 2] = {};
+		for (int& fd: memory) {
+			fd = newMemory();
+		}
+		bool made = true;
+		for (size_t i = 0; i < limit; i++) {
+			made = made && registry.retain(producer, memory[i], 0, 0, 0, &ids[i]) == 0;
+		}
+		CHECK(made && registry.surfaceCount() == limit, "a process holds as many surfaces as the limit allows");
+		int during = openDescriptors();
+		uint32_t unused = 0;
+		CHECK(registry.retain(producer, memory[limit], 0, 0, 0, &unused) == -EMFILE, "one more is refused");
+		CHECK(registry.surfaceCount() == limit && openDescriptors() == during, "the refusal made no surface and kept no descriptor");
+		CHECK(registry.retain(producer, memory[0], 0, 0, 0, &unused) == 0 && unused == ids[0], "a surface it holds is held again at the limit");
+		CHECK(registry.retain(consumer, memory[limit], 0, 0, 0, &ids[limit]) == 0, "the limit is the process's own");
+		CHECK(registry.retain(producer, memory[limit], 0, 0, 0, &unused) == -EMFILE, "a surface that another process made counts too");
+
+		// one hold is two retains: it is gone after both releases
+		CHECK(registry.release(producer, ids[0]) == 0 && registry.retain(producer, memory[limit], 0, 0, 0, &unused) == -EMFILE, "a surface held twice and released once is still held");
+		CHECK(registry.release(producer, ids[0]) == 0 && registry.retain(producer, memory[limit], 0, 0, 0, &unused) == 0 && unused == ids[limit], "releasing its last hold makes room");
+		CHECK(registry.retain(producer, memory[limit + 1], 0, 0, 0, &unused) == -EMFILE, "and only that much room");
+
+		// a process that exits gives all of it back
+		registry.forgetProcess(producer);
+		made = true;
+		for (size_t i = 0; i < limit; i++) {
+			made = made && registry.retain(producer, memory[i], 0, 0, 0, &ids[i]) == 0;
+		}
+		CHECK(made, "a process that is gone starts again with none");
+		registry.forgetProcess(producer);
+		registry.forgetProcess(consumer);
+		CHECK(registry.surfaceCount() == 0, "all surfaces gone");
+
+		// many surfaces are found by their memory object, and forgotten with the last hold
+		IOSurfaceRegistry many;
+		const int count = 600;
+		std::vector<int> objects;
+		std::vector<uint32_t> manyIDs(count);
+		bool same = true;
+		for (int i = 0; i < count; i++) {
+			objects.push_back(newMemory());
+			same = same && many.retain(producer, objects.back(), 0, 0, 0, &manyIDs[i]) == 0;
+		}
+		for (int i = count - 1; i >= 0; i--) {
+			uint32_t again = 0;
+			same = same && many.retain(consumer, objects[i], 0, 0, 0, &again) == 0 && again == manyIDs[i];
+		}
+		CHECK(same && many.surfaceCount() == (size_t) count, "each memory object is its own surface, found again by the other process");
+		many.forgetProcess(producer);
+		CHECK(many.surfaceCount() == (size_t) count, "the consumer still holds them all");
+		many.forgetProcess(consumer);
+		CHECK(many.surfaceCount() == 0, "none left");
+		uint32_t reborn = 0;
+		CHECK(many.retain(stranger, objects[0], 0, 0, 0, &reborn) == 0 && many.surfaceCount() == 1, "a forgotten memory object makes a new surface");
+		many.forgetProcess(stranger);
+
+		// the entry of a dropped surface goes with it: its ID, given to another memory object, is not
+		// found through the old one
+		uint32_t first = 0, second = 0, again = 0;
+		bool reused = many.retain(stranger, objects[1], 0, 0, 0, &first) == 0;
+		many.forgetProcess(stranger);
+		reused = reused && many.retain(stranger, objects[2], first, 0, 0, &second) == 0 && second == first;
+		reused = reused && many.retain(stranger, objects[1], 0, 0, 0, &again) == 0 && again != first && many.surfaceCount() == 2;
+		CHECK(reused, "a dropped surface's memory object is not found under an ID that another one has since taken");
+		many.forgetProcess(stranger);
+		for (int fd: objects) {
+			close(fd);
+		}
+		for (int fd: memory) {
+			close(fd);
+		}
 	}
 
 	CHECK(openDescriptors() == baseline, "no descriptor leaked");
