@@ -251,6 +251,16 @@ int main() {
 		uint32_t reborn = 0;
 		CHECK(many.retain(stranger, objects[0], 0, 0, 0, &reborn) == 0 && many.surfaceCount() == 1, "a forgotten memory object makes a new surface");
 		many.forgetProcess(stranger);
+
+		// the entry of a dropped surface goes with it: its ID, given to another memory object, is not
+		// found through the old one
+		uint32_t first = 0, second = 0, again = 0;
+		bool reused = many.retain(stranger, objects[1], 0, 0, 0, &first) == 0;
+		many.forgetProcess(stranger);
+		reused = reused && many.retain(stranger, objects[2], first, 0, 0, &second) == 0 && second == first;
+		reused = reused && many.retain(stranger, objects[1], 0, 0, 0, &again) == 0 && again != first && many.surfaceCount() == 2;
+		CHECK(reused, "a dropped surface's memory object is not found under an ID that another one has since taken");
+		many.forgetProcess(stranger);
 		for (int fd: objects) {
 			close(fd);
 		}
