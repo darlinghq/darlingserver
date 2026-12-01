@@ -75,6 +75,8 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->reserved_regions = NULL;
 	thread->reserved_region_count = 0;
 	thread->receive_restart_allowed = false;
+	thread->client_frees_ool = false;
+	thread->ool_copied_in = false;
 	thread->pending_receive_kmsg = NULL;
 	thread->pending_receive_object = NULL;
 	thread->pending_receive_seqno = 0;
