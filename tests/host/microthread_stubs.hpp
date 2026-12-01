@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -29,10 +30,25 @@ struct libsimple_lock_t {
 	pthread_t owner{};
 	unsigned unlocks = 0;
 	std::function<void()> afterUnlock;
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool held = false;
 };
+#define LIBSIMPLE_LOCK_INITIALIZER {}
+inline void libsimple_lock_lock(libsimple_lock_t* lock) {
+	std::unique_lock guard(lock->mutex);
+	lock->cv.wait(guard, [&] { return !lock->held; });
+	lock->held = true;
+	lock->owner = pthread_self();
+}
 inline void libsimple_lock_unlock(libsimple_lock_t* lock) {
 	check(pthread_equal(lock->owner, pthread_self()), "suspension lock is released by its host");
 	++lock->unlocks;
+	{
+		std::lock_guard guard(lock->mutex);
+		lock->held = false;
+	}
+	lock->cv.notify_one();
 	if (lock->afterUnlock)
 		lock->afterUnlock();
 }
@@ -53,7 +69,8 @@ struct StackPool {
 		bool isValid() const { return base != nullptr; }
 	};
 	void allocate(Stack& stack) { stack = {new char[65536], 65536}; }
-	void free(Stack& stack) { delete[] stack.base; stack = {}; }
+	// a freed stack is poisoned and kept, so that a use after free reads garbage rather than a later call's frame
+	void free(Stack& stack) { std::memset(stack.base, 0xa5, stack.size); stack = {}; }
 };
 struct Call {
 	enum class Number { Other, InterruptEnter };
@@ -108,12 +125,19 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void setupKernelThread(std::function<void()> continuation);
 	void jumpToResume(void*, size_t);
 	void makePendingCallActive() { _activeCall = std::move(_pendingCall); }
+	void resume();
+	static void runBlocking(std::function<void()> fn);
 	void notifyDead() { std::abort(); }
 	void _scheduleRelease() { std::abort(); }
 };
 struct Server {
+	// tests that resume microthreads set this; the others never schedule one
+	std::function<void(std::shared_ptr<Thread>)> scheduler;
 	static Server& sharedInstance() { static Server server; return server; }
-	void scheduleThread(std::shared_ptr<Thread>) { std::abort(); }
+	void scheduleThread(std::shared_ptr<Thread> thread) {
+		check(!!scheduler, "a thread is scheduled only where the test expects it");
+		scheduler(std::move(thread));
+	}
 };
 }
 

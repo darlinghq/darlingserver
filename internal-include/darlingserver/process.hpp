@@ -155,6 +155,8 @@ namespace DarlingServer {
 		};
 		mutable std::mutex _smapsMutex;
 		mutable SmapsCursor _smaps;
+		// set by an exec: `_smaps` reads the replaced address space
+		mutable std::atomic<bool> _smapsStale{false};
 		bool _scanSmaps(uintptr_t startAddress, uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;

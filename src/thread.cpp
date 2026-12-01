@@ -1089,6 +1089,61 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 	}
 };
 
+static DarlingServer::WorkQueue<std::function<void()>>& blockingWorkQueue() {
+	static DarlingServer::WorkQueue<std::function<void()>> queue([](std::function<void()> work) {
+		work();
+	});
+	return queue;
+};
+
+void DarlingServer::Thread::runBlocking(std::function<void()> fn) {
+	// not a shared_ptr: like `work`, it would leak with a discarded stack; the queued work keeps us alive
+	Thread* self = currentThread().get();
+	if (!self || interruptDisableCount > 0) {
+		fn();
+		return;
+	}
+
+	// shared with the blocking worker rather than kept on our stack, which can be discarded while the work runs
+	struct Work {
+		std::function<void()> fn;
+		libsimple_lock_t gate = LIBSIMPLE_LOCK_INITIALIZER;
+		bool done = false;
+		std::exception_ptr error;
+	};
+	auto work = std::make_shared<Work>();
+	work->fn = std::move(fn);
+
+	// the gate is held from before the work is queued until we are suspended (the server unlocks it then),
+	// so the worker can't miss us when it finishes
+	libsimple_lock_lock(&work->gate);
+	blockingWorkQueue().push([work, self = self->shared_from_this()]() {
+		try {
+			work->fn();
+		} catch (...) {
+			work->error = std::current_exception();
+		}
+		// what it captured goes now, even if our stack (with the last reference to `work`) is discarded
+		work->fn = nullptr;
+		// with the gate held, we are either suspended below or about to see `done`
+		libsimple_lock_lock(&work->gate);
+		work->done = true;
+		self->resume();
+		libsimple_lock_unlock(&work->gate);
+	});
+
+	// stay suspended until the work is done: we may be woken before that (e.g. to handle a signal)
+	while (!work->done) {
+		self->suspend(nullptr, &work->gate);
+		libsimple_lock_lock(&work->gate);
+	}
+	libsimple_lock_unlock(&work->gate);
+
+	if (work->error) {
+		std::rethrow_exception(work->error);
+	}
+};
+
 std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::threadForPort(uint32_t thread_port) {
 	// prevent the target thread from dying by taking the global thread registry lock
 	auto registryLock = threadRegistry().scopedLock();

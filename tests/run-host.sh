@@ -13,10 +13,10 @@
 #              <sys/csr.h> comes from the imported XNU headers.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
 #              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
-#   process_region_lookup  includes Process::_queryRegion() and Process::memoryRegionInfo() cut out of
+#   process_region_lookup  includes Process::_queryRegion(), memoryRegionInfo() and getNextRegion() cut out of
 #              <source-root>/src/process.cpp (tests/host/extract-static.sh) with the maps helpers they call, and checks
-#              that a lookup of an unmapped address is answered without reading the maps text. A Process stand-in
-#              looks up this process.
+#              that a lookup of an unmapped address is answered without reading the maps text, and that the maps
+#              text is read through Thread::runBlocking(). A Process stand-in looks up this process.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   prefix_preinit  includes wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
@@ -33,6 +33,9 @@
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
+#   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
+#              <source-root>/src/thread.cpp with the real workers.hpp, and checks that calls go on while one call's
+#              blocking work runs; BENCH="<seconds> [calls]" also prints a latency benchmark.
 #   iosurface_registry  links <source-root>/src/iosurface.cpp, compiled unchanged.
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
@@ -80,7 +83,8 @@ case $test in
 		;;
 	process_region_lookup)
 		"$here/host/extract-static.sh" "$root/src/process.cpp" parseMapsLine procmapQuery procmapProtection > "$work/process_maps.inc"
-		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::_queryRegion DarlingServer::Process::memoryRegionInfo > "$work/region_lookup.inc"
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::_queryRegion DarlingServer::Process::memoryRegionInfo \
+			DarlingServer::Process::getNextRegion > "$work/region_lookup.inc"
 		grep -h '^static constexpr uintptr_t procmapGateAreaLowest' "$root/src/process.cpp" > "$work/region_consts.inc"
 		$cxx $flags -I"$root/src" -DPROCESS_MAPS_INC="\"$work/process_maps.inc\"" \
 			-DREGION_CONSTS_INC="\"$work/region_consts.inc\"" -DREGION_LOOKUP_INC="\"$work/region_lookup.inc\"" \
@@ -118,6 +122,17 @@ case $test in
 		# Optimized ucontext migration is the contract; ASan requires a different fiber protocol.
 		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	blocking_offload)
+		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
+		sh "$here/host/extract-static.sh" "$root/src/thread.cpp" blockingWorkQueue \
+			DarlingServer::Thread::runBlocking DarlingServer::Thread::resume >> "$work/microthread.inc"
+		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
+		# no sanitizers, as for microthread_migration; BENCH="<seconds> [calls]" also runs the benchmark
+		$cxx -std=c++17 -O2 -g -pthread -I"$root/internal-include" -I"$work" -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} \
+			-DMICROTHREAD_INC="\"$work/microthread.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		"$work/t" ${BENCH:+bench $BENCH}
+		exit
 		;;
 	iosurface_registry)
 		$cxx $flags -I"$root/include" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/iosurface.cpp"
