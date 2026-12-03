@@ -394,9 +394,10 @@ kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mac
 };
 
 kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
-	if (xtask == TASK_NULL) {
+	// As XNU's task_info: a port that names no task (e.g. a debugger asking for
+	// TASK_DYLD_INFO of a process that just died) is KERN_INVALID_ARGUMENT.
+	if (xtask == TASK_NULL)
 		return KERN_INVALID_ARGUMENT;
-	}
 
 	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
 
