@@ -3566,8 +3566,14 @@ ipc_kmsg_copyin_ool_descriptor(
 		 * NOTE: A virtual copy is OK if the original is being
 		 * deallocted, even if a physical copy was requested.
 		 */
+		boolean_t src_destroy = dealloc;
+		if (src_destroy && map != kernel_map && map != ipc_kernel_map) {
+			dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
+			if (dthread != NULL && dthread->client_frees_ool)
+				src_destroy = FALSE;
+		}
 		kern_return_t kr = vm_map_copyin(map, addr,
-		    (vm_map_size_t)length, dealloc, copy);
+		    (vm_map_size_t)length, src_destroy, copy);
 		if (kr != KERN_SUCCESS) {
 			*mr = (kr == KERN_RESOURCE_SHORTAGE) ?
 			    MACH_MSG_VM_KERNEL :
