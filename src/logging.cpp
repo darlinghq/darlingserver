@@ -52,7 +52,12 @@ DarlingServer::Log::Stream::Stream(Type type, const Log& log):
 	{};
 
 DarlingServer::Log::Stream::~Stream() {
-	*this << endLog;
+	// Flushing is best effort during destruction, including exception unwinding.
+	// Exceptions from explicit endLog calls still reach their caller.
+	try {
+		*this << endLog;
+	} catch (...) {
+	}
 };
 
 DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(EndLog value) {
