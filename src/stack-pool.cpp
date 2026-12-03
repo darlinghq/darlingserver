@@ -41,6 +41,9 @@ DarlingServer::StackPool::StackPool(size_t idleStackCount, size_t stackSize, boo
 	_stackSize(stackSize),
 	_useGuardPages(useGuardPages)
 {
+	// Returning a standard stack must not grow the cache during retirement.
+	// Reserve before acquiring mappings so a vector allocation cannot orphan one.
+	_stacks.reserve(_idleStackCount);
 	for (size_t i = 0; i < _idleStackCount; ++i) {
 		_stacks.push_back(_allocate(_stackSize, _useGuardPages));
 	}
@@ -109,8 +112,8 @@ void DarlingServer::StackPool::free(Stack& stack) {
 	assert(stack.size == _stackSize);
 	assert(stack.usesGuardPages == _useGuardPages);
 
-	if (_stacks.size() > _idleStackCount) {
-		// we have more stacks than we want;
+	if (_stacks.size() >= _idleStackCount) {
+		// the cache is full (including a zero-sized cache);
 		// just free this one
 		_free(stack.base, stack.size, stack.usesGuardPages);
 	} else {

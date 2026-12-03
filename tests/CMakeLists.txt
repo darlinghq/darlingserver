@@ -29,6 +29,9 @@ endforeach()
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
+dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)
+set_tests_properties(darlingserver_stack_pool PROPERTIES TIMEOUT 20)
+
 dserver_host_test(registry SOURCES ${host}/registry_test.cpp)
 target_include_directories(dserver_registry_test BEFORE PRIVATE ${host}/registry-stubs)
 set_tests_properties(darlingserver_registry PROPERTIES TIMEOUT 20)

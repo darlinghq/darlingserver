@@ -7,6 +7,7 @@
 #              SINGLE_THREADED=0 builds it as the multi-threaded queue.
 #   registry   header-only: includes the real Registry template with forward-declared Process/Thread;
 #              exercises native locking and allocation-failure rollback.
+#   stack_pool links the real StackPool with native mappings; checks bounded retention and reuse.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
@@ -69,6 +70,10 @@ case $test in
 	registry)
 		$cxx -I"$here/host/registry-stubs" $flags -Wall -Wextra -Werror -pthread \
 			-o "$work/t" "$here/host/registry_test.cpp"
+		;;
+	stack_pool)
+		$cxx $flags -Wall -Wextra -Werror -pthread -o "$work/t" \
+			"$here/host/stack_pool_test.cpp" "$root/src/stack-pool.cpp"
 		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
