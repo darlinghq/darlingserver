@@ -47,17 +47,17 @@
 
 static DarlingServer::Log processLog("process");
 
-DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int pipe, bool forkChild, NSID forkParentNSID):
+DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
 	_architecture(architecture)
 {
-	int pidfd = (pipe >= 0) ? pipe : syscall(SYS_pidfd_open, _pid, 0);
-	if (pidfd < 0) {
+	FD pidfd(pipe.fd() >= 0 ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
+	if (pidfd.fd() < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to open pidfd for process");
 	}
 
-	_pidfd = std::make_shared<FD>(pidfd);
+	_pidfd = std::make_shared<FD>(std::move(pidfd));
 
 	// we could use stat instead of status, but it's more complicated with comm potentially getting in the way of parsing (it can include whitespace and parentheses)
 	std::ifstream statusFile("/proc/" + std::to_string(id) + "/status");

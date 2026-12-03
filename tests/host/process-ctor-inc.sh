@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: process-ctor-inc.sh <source-root> <out.inc>
-# Writes the Process(ID, NSID, Architecture, int, bool) constructor verbatim from src/process.cpp.
+# Writes the ordinary Process constructor verbatim from src/process.cpp.
 set -eu
 awk '
 	/^DarlingServer::Process::Process\(ID id/ { on = 1 }

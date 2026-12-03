@@ -1,7 +1,8 @@
 // Stand-in types for Call::callFromMessage (included by call_*_test.cpp before the extracted function).
-// Only the function body under test is real; Message, Process, Thread and the registries are stubs that
-// record what the function does to them.
+// Message, Process, Thread and the registries record what the real function does to them.
+// Descriptor ownership uses the production FD class.
 #pragma once
+#include <darlingserver/utility.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -65,17 +66,8 @@ static LogStub callLog;
 namespace DarlingServer {
 	using Address = std::string;
 
-	class FD {
-		int _fd;
-	public:
-		FD(int fd): _fd(fd) {}
-		~FD() { if (_fd != -1) close(_fd); }
-		FD(const FD&) = delete;
-		int fd() const { return _fd; }
-		explicit operator bool() { return _fd != -1; }
-	};
-
 	struct Message {
+		inline static std::function<void(int)> afterDescriptorExtract;
 		std::vector<char> bytes;
 		std::vector<int> fds;
 		pid_t kernelPid = -1;
@@ -97,7 +89,9 @@ namespace DarlingServer {
 			for (size_t i = 0, present = 0; i < fds.size(); ++i) {
 				if (fds[i] == -1) continue;
 				if (present++ != index) continue;
-				int fd = fds[i]; fds[i] = -1; return fd;
+				int fd = fds[i]; fds[i] = -1;
+				if (afterDescriptorExtract) afterDescriptorExtract(fd);
+				return fd;
 			}
 			return -1;
 		}
@@ -109,8 +103,17 @@ namespace DarlingServer {
 		pid_t _id, _nsid;
 		bool _forkChild;
 		pid_t _forkParentNSID;
+		FD lifetime;
+		inline static bool failConstruction = false;
+		inline static bool constructionFailureObserved = false;
 		using NSID = pid_t;
-		Process(pid_t id, pid_t nsid, Architecture, int, bool forkChild = false, pid_t forkParentNSID = 0): _id(id), _nsid(nsid), _forkChild(forkChild), _forkParentNSID(forkParentNSID) {}
+		Process(pid_t id, pid_t nsid, Architecture, FD pipe, bool forkChild = false, pid_t forkParentNSID = 0):
+			_id(id), _nsid(nsid), _forkChild(forkChild), _forkParentNSID(forkParentNSID), lifetime(std::move(pipe)) {
+			if (failConstruction) {
+				constructionFailureObserved = true;
+				throw std::system_error(ESRCH, std::generic_category());
+			}
+		}
 		pid_t id() const { return _id; }
 		pid_t nsid() const { return _nsid; }
 		bool readMemory(uint64_t, void*, uint64_t) { return true; }
@@ -167,8 +170,15 @@ namespace DarlingServer {
 	static Registry<Thread>& threadRegistry() { return threads; }
 
 	struct Server {
+		inline static bool failMonitoring = false;
+		inline static bool monitoringFailureObserved = false;
 		static Server& sharedInstance() { static Server s; return s; }
-		void monitorProcess(std::shared_ptr<Process>) {}
+		void monitorProcess(std::shared_ptr<Process>) {
+			if (failMonitoring) {
+				monitoringFailureObserved = true;
+				throw std::runtime_error("injected monitor registration failure");
+			}
+		}
 	};
 
 	struct Call {
