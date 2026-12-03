@@ -12,7 +12,7 @@
 #   system_config  links <source-root>/src/system-config.cpp and duct-tape/src/csr.c, compiled unchanged;
 #              <sys/csr.h> comes from the imported XNU headers.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
-#              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
+#              (tests/host/process-ctor-inc.sh); checks architecture and native lifetime descriptor ownership.
 #   process_region_lookup  includes Process::_queryRegion(), memoryRegionInfo() and getNextRegion() cut out of
 #              <source-root>/src/process.cpp (tests/host/extract-static.sh) with the maps helpers they call, and checks
 #              that a lookup of an unmapped address is answered without reading the maps text, and that the maps
@@ -69,7 +69,8 @@ case $test in
 		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
-		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)
 		# -idirafter: only headers the host lacks (sys/csr.h, sys/appleapiopts.h) come from XNU
@@ -79,7 +80,12 @@ case $test in
 		;;
 	process_fork_architecture)
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
-		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		process_fd_flags=
+		if grep -q 'Architecture architecture, FD pipe' "$root/src/process.cpp"; then
+			process_fd_flags=-DPROCESS_OWNS_LIFETIME_FD=1
+		fi
+		$cxx $flags $process_fd_flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	process_region_lookup)
 		"$here/host/extract-static.sh" "$root/src/process.cpp" parseMapsLine procmapQuery procmapProtection > "$work/process_maps.inc"
