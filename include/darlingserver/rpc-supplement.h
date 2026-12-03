@@ -19,6 +19,18 @@ extern "C" {
 // Like Linux's ERESTARTSYS (the same value), it never reaches the application: the RPC wrapper retries.
 #define DSERVER_RPC_RESTART 512
 
+// mach_msg_overwrite with out-of-line memory the sender deallocates (MIG's
+// [dealloc] data). Removing that memory from the sender is a server-to-client
+// call into it (an munmap) for every buffer, so the sender frees it itself:
+// libsystem_kernel passes DSERVER_MACH_SEND_CLIENT_FREES_OOL in the options
+// (MACH_SEND_KERNEL, an option a user can never pass) and the server leaves the
+// memory mapped. When the copyin of the message succeeded (XNU then has removed
+// the memory, whether or not the send goes on to succeed), the result has
+// DSERVER_MACH_MSG_OOL_COPIED_IN set, and libsystem_kernel unmaps the whole
+// pages of each such buffer and clears the bit before returning.
+#define DSERVER_MACH_SEND_CLIENT_FREES_OOL 0x00400000
+#define DSERVER_MACH_MSG_OOL_COPIED_IN     0x00008000
+
 //
 // kqueue channels
 //

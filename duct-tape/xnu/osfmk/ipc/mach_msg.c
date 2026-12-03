@@ -650,6 +650,17 @@ mach_msg_overwrite_trap(
 	mach_msg_return_t  mr = MACH_MSG_SUCCESS;
 	vm_map_t map = current_map();
 
+	/*
+	 * libsystem_kernel sets DSERVER_MACH_SEND_CLIENT_FREES_OOL (MACH_SEND_KERNEL,
+	 * which a user can never pass: it is masked off below) when it frees sender
+	 * deallocated OOL memory itself. Once copyin succeeded, report
+	 * DSERVER_MACH_MSG_OOL_COPIED_IN so the client unmaps those pages.
+	 */
+	boolean_t client_frees_ool = (option & DSERVER_MACH_SEND_CLIENT_FREES_OOL) && (option & MACH_SEND_MSG);
+	dtape_thread_t *ool_dthread = dtape_thread_for_xnu_thread(current_thread());
+	if (ool_dthread != NULL)
+		ool_dthread->ool_copied_in = false;
+
 	/* Only accept options allowed by the user */
 	option &= MACH_MSG_OPTION_USER;
 
@@ -676,7 +687,16 @@ mach_msg_overwrite_trap(
 		    0, 0,
 		    0);
 
-		mr = ipc_kmsg_copyin(kmsg, space, map, priority, &option);
+		{
+			dtape_thread_t *copyin_dthread = dtape_thread_for_xnu_thread(current_thread());
+			if (copyin_dthread != NULL)
+				copyin_dthread->client_frees_ool = client_frees_ool;
+			mr = ipc_kmsg_copyin(kmsg, space, map, priority, &option);
+			if (copyin_dthread != NULL)
+				copyin_dthread->client_frees_ool = false;
+			if (copyin_dthread != NULL)
+				copyin_dthread->ool_copied_in = client_frees_ool && mr == MACH_MSG_SUCCESS;
+		}
 
 		if (mr != MACH_MSG_SUCCESS) {
 			ipc_kmsg_free(kmsg);
@@ -787,6 +807,12 @@ mach_msg_overwrite_trap(
 
 end:
 	ipc_port_thread_group_unblocked();
+	if (ool_dthread != NULL && ool_dthread->ool_copied_in) {
+		bool ool_copied_in = ool_dthread->ool_copied_in;
+		ool_dthread->ool_copied_in = false;
+		if (ool_copied_in && (int)mr >= 0)
+			mr |= DSERVER_MACH_MSG_OOL_COPIED_IN;
+	}
 	return mr;
 }
 

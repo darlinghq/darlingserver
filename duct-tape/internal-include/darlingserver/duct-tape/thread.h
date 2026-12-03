@@ -57,6 +57,12 @@ struct dtape_thread {
 	bool kobject_restart_allowed;
 	// set by ipc_kobject_server() when it handed the request back instead of performing it
 	bool kobject_restart_requested;
+	// set by mach_msg_overwrite_trap() when libsystem_kernel asked to free deallocated OOL memory itself
+	// (DSERVER_MACH_SEND_CLIENT_FREES_OOL); consumed by ipc_kmsg_copyin_ool_descriptor()
+	bool client_frees_ool;
+	// set once a message's OOL copyin succeeded under that mode; thread_syscall_return()/the trap
+	// report DSERVER_MACH_MSG_OOL_COPIED_IN so the client can unmap the pages
+	bool ool_copied_in;
 	// the object of a memory entry whose creation failed after its memory may have been mapped into the task;
 	// kept until the thread's next mach_msg send completes, so a restarted request finds it (see mach_make_memory_entry_internal())
 	struct dtape_map_shared_descriptor* kept_descriptor;
