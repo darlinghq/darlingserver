@@ -5,6 +5,8 @@
 #   message_*  links <source-root>/src/message.cpp, compiled unchanged (real sockets, real MessageQueue).
 #   workqueue_*  header-only: includes <source-root>/internal-include/darlingserver/workers.hpp unchanged;
 #              SINGLE_THREADED=0 builds it as the multi-threaded queue.
+#   registry   header-only: includes the real Registry template with forward-declared Process/Thread;
+#              exercises native locking and allocation-failure rollback.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
@@ -63,6 +65,10 @@ case $test in
 	workqueue_*)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h" # config.hpp only needs these two names
 		$cxx $flags -I"$work" -pthread -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	registry)
+		$cxx -I"$here/host/registry-stubs" $flags -Wall -Wextra -Werror -pthread \
+			-o "$work/t" "$here/host/registry_test.cpp"
 		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
