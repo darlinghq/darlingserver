@@ -29,6 +29,10 @@ endforeach()
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
+dserver_host_test(registry SOURCES ${host}/registry_test.cpp)
+target_include_directories(dserver_registry_test BEFORE PRIVATE ${host}/registry-stubs)
+set_tests_properties(darlingserver_registry PROPERTIES TIMEOUT 20)
+
 dserver_host_test(logging TEMP_DIR SOURCES ${host}/logging_test.cpp ${root}/src/logging.cpp)
 # stand-in server, process and thread headers, ahead of the real ones
 target_include_directories(dserver_logging_test BEFORE PRIVATE ${host}/logging-stubs)
