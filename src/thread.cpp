@@ -1075,10 +1075,10 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 		{
 			std::unique_lock lock2(mutex);
 			done = true;
+			// The caller can return once it observes done. Notify before it can
+			// acquire the mutex and destroy the condition variable.
+			condvar.notify_all();
 		}
-
-		// notify all, but there should only be one thread waiting
-		condvar.notify_all();
 	});
 
 	{
