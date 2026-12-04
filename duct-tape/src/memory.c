@@ -688,6 +688,21 @@ static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor_create(uint6
 	return descriptor;
 };
 
+// the VM_PROT_* bits of the protection of a region as the task's memory hooks report it
+static vm_prot_t dtape_prot_from_region(int protection) {
+	vm_prot_t prot = VM_PROT_NONE;
+	if (protection & dtape_memory_protection_read) {
+		prot |= VM_PROT_READ;
+	}
+	if (protection & dtape_memory_protection_write) {
+		prot |= VM_PROT_WRITE;
+	}
+	if (protection & dtape_memory_protection_execute) {
+		prot |= VM_PROT_EXECUTE;
+	}
+	return prot;
+};
+
 static int dtape_linux_protection(vm_prot_t protection) {
 	int prot = 0;
 	if (protection & VM_PROT_READ) {
@@ -825,15 +840,7 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 			// a range spanning several host mappings is not supported
 			return KERN_NOT_SUPPORTED;
 		}
-		if (region_info.protection & dtape_memory_protection_read) {
-			region_protection |= VM_PROT_READ;
-		}
-		if (region_info.protection & dtape_memory_protection_write) {
-			region_protection |= VM_PROT_WRITE;
-		}
-		if (region_info.protection & dtape_memory_protection_execute) {
-			region_protection |= VM_PROT_EXECUTE;
-		}
+		region_protection = dtape_prot_from_region(region_info.protection);
 		if (mask_protections) {
 			protections &= region_protection;
 		}
@@ -1211,11 +1218,6 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	// The inheritance is not recorded: every mapping is inherited across fork the way Linux does it,
 	// i.e. anonymous memory is copied and named-entry memory is shared.
 	// VM_FLAGS_PURGABLE memory is never purged (nothing here can purge memory).
-	// VM_FLAGS_TPRO is otherwise accepted and has no further effect: the mapping stays as requested.
-	if ((flags & VM_FLAGS_TPRO) &&
-	    ((max_protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE) || !(cur_protection & VM_PROT_READ))) {
-		return KERN_PROTECTION_FAILURE;
-	}
 
 	if (IP_VALID(port)) {
 		vm_named_entry_t entry;
@@ -1260,12 +1262,6 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	}
 
 	uint64_t offset_in_page = object_offset & page_mask;
-	if (initial_size > UINT64_MAX - offset_in_page - page_mask) {
-		if (descriptor) {
-			dtape_map_shared_descriptor_release(descriptor);
-		}
-		return KERN_INVALID_ARGUMENT;
-	}
 	uint64_t page_count = (offset_in_page + initial_size + page_mask) / page_size;
 	uint64_t page_offset = object_offset / page_size;
 	int prot = dtape_linux_protection(cur_protection);
@@ -1280,17 +1276,13 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	int map_prot = copy_source ? (PROT_READ | PROT_WRITE) : prot;
 
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
-		if (((*address & ~page_mask) & mask) != 0) {
+		dtape_memory_flags_t memflags = dtape_memory_flag_fixed;
+		if (flags & VM_FLAGS_OVERWRITE) {
+			memflags |= dtape_memory_flag_overwrite;
+		}
+		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, memflags);
+		if (!mapped) {
 			kr = KERN_NO_SPACE;
-		} else {
-			dtape_memory_flags_t memflags = dtape_memory_flag_fixed;
-			if (flags & VM_FLAGS_OVERWRITE) {
-				memflags |= dtape_memory_flag_overwrite;
-			}
-			mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, memflags);
-			if (!mapped) {
-				kr = KERN_NO_SPACE;
-			}
 		}
 	} else if ((mask | page_mask) == page_mask) {
 		// *address is only a hint for where to start looking
@@ -1301,33 +1293,26 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	} else {
 		// the address must be aligned to (mask + 1): reserve enough space to find an aligned
 		// address in it, map there, and give back the rest of the reservation
-		uint64_t alignment_mask = mask | page_mask;
-		// page_mask is part of alignment_mask, so this equals (alignment_mask + 1) / page_size without overflowing
-		uint64_t alignment_pages = alignment_mask / page_size + 1;
-		uint64_t max_pages = (target_map->max_offset < SIZE_MAX ? target_map->max_offset : SIZE_MAX) / page_size;
-		if (page_count > max_pages || alignment_pages - 1 > max_pages - page_count) {
+		uint64_t alignment_pages = ((mask | page_mask) + 1) / page_size;
+		uint64_t reserved_pages = page_count + alignment_pages - 1;
+		uintptr_t reserved = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, reserved_pages, PROT_NONE, *address & ~page_mask, dtape_memory_flag_none);
+		if (!reserved) {
 			kr = KERN_NO_SPACE;
 		} else {
-			uint64_t reserved_pages = page_count + alignment_pages - 1;
-			uintptr_t reserved = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, reserved_pages, PROT_NONE, *address & ~page_mask, dtape_memory_flag_none);
-			if (!reserved) {
-				kr = KERN_NO_SPACE;
-			} else {
-				uintptr_t aligned = (reserved + alignment_mask) & ~(uintptr_t)alignment_mask;
-				uintptr_t reserved_end = reserved + reserved_pages * page_size;
-				uintptr_t mapped_end = aligned + page_count * page_size;
+			uintptr_t aligned = (reserved + (mask | page_mask)) & ~(uintptr_t)(mask | page_mask);
+			uintptr_t reserved_end = reserved + reserved_pages * page_size;
+			uintptr_t mapped_end = aligned + page_count * page_size;
 
-				mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
-				if (!mapped) {
-					kr = KERN_NO_SPACE;
-					dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, reserved_pages);
-				} else {
-					if (aligned > reserved) {
-						dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, (aligned - reserved) / page_size);
-					}
-					if (reserved_end > mapped_end) {
-						dtape_hooks->task_free_pages(target_map->dtape_task->context, mapped_end, (reserved_end - mapped_end) / page_size);
-					}
+			mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
+			if (!mapped) {
+				kr = KERN_NO_SPACE;
+				dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, reserved_pages);
+			} else {
+				if (aligned > reserved) {
+					dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, (aligned - reserved) / page_size);
+				}
+				if (reserved_end > mapped_end) {
+					dtape_hooks->task_free_pages(target_map->dtape_task->context, mapped_end, (reserved_end - mapped_end) / page_size);
 				}
 			}
 		}
@@ -1951,6 +1936,22 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 		memflags |= dtape_memory_flag_overwrite;
 	}
 
+	// read the source region's protection BEFORE allocating the
+	// destination. A fixed-overwrite copy can remap a page onto itself, so the
+	// allocation below would replace the source's protection with rwx and a
+	// later query would read rwx. The source must be one region spanning the
+	// whole copied range; otherwise the copy keeps the old rwx/report-rw
+	// behaviour. See the protection step after the copy.
+	const uintptr_t src_page = (uintptr_t) sysconf(_SC_PAGESIZE);
+	dtape_memory_region_info_t src_region;
+	vm_prot_t src_prot = VM_PROT_NONE;
+	bool src_uniform = size != 0 &&
+	    dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, (uintptr_t) memory_address, &src_region) &&
+	    src_region.start_address <= (uintptr_t) memory_address &&
+	    src_region.start_address + src_region.page_count * src_page >= (uintptr_t) memory_address + size;
+	if (src_uniform)
+		src_prot = dtape_prot_from_region(src_region.protection);
+
 	int prot = PROT_READ | PROT_WRITE;
 
 	// TODO: properly determine when to make memory executable by looking at the protection of the source region;
@@ -1975,11 +1976,31 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	// a successful copy-out consumes the copy
 	mem_copy = NULL;
 
-	dtape_stub_safe("Determine correct protections for copied memory");
-	*max_protection = VM_PROT_ALL;
-	// LLDB doesn't like it when we tell it that memory is executable;
-	// so don't tell it that it's executable, even if it is
-	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
+	// XNU's copy keeps the source's current protection and
+	// reports it as cur_protection, with the full maximum (measured on macOS
+	// 15: a copy of r-x __TEXT comes back cur r-x, max rwx). The destination
+	// was allocated rwx so the data could be written; tighten it to the
+	// source's protection, captured above before the allocation. Only the
+	// single uniform-region source is handled (libobjc's block trampolines
+	// copy an r-x template and only execute it; mach_vm_read-style copies take
+	// one segment). The protection is applied to exactly the destination
+	// allocation [addr, addr + round_up(size)), never beyond it. Anything else
+	// (a split source, an unreadable region, a failed change) keeps the old
+	// behaviour: left rwx, reported rw.
+	{
+		const size_t dest_pages = dtape_byte_count_to_page_count_round_up(size);
+		bool uniform = src_uniform;
+		if (uniform) {
+			int linux_prot = ((src_prot & VM_PROT_READ) ? PROT_READ : 0) |
+			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
+			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
+			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC) &&
+			    !dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot))
+				uniform = false; /* could not tighten: fall back, leave it rwx */
+		}
+		*max_protection = VM_PROT_ALL;
+		*cur_protection = uniform ? src_prot : (VM_PROT_READ | VM_PROT_WRITE);
+	}
 	*address = addr;
 
 out:

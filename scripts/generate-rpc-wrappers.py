@@ -978,15 +978,6 @@ calls = [
 		('rcv_name', 'uint32_t'),
 		('timeout', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
-	# another process's guest credentials (the uid/gid of its audit token), as XNU
-	# reports them per process in proc_pidinfo and KERN_PROC. appended so existing
-	# call numbers stay stable
-	('process_uidgid', [
-		('pid', 'int32_t'),
-	], [
-		('uid', 'int32_t'),
-		('gid', 'int32_t'),
-	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
