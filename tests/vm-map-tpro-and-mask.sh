@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the real VM_FLAGS_* definitions from duct-tape/xnu/osfmk/mach/vm_statistics.h
 # and mach_vm_map_external() from duct-tape/src/memory.c on the host, verifying
-# VM_FLAGS_TPRO acceptance.
+# VM_FLAGS_TPRO acceptance and alignment-mask overflow/slack handling.
 # Usage: tests/vm-map-tpro-and-mask.sh [git revision]
 set -euo pipefail
 
@@ -269,7 +269,144 @@ int main(void) {
         VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
     CHECK(kr == KERN_INVALID_ARGUMENT);
 
-    puts("PASS: mach_vm_map_external accepts VM_FLAGS_TPRO");
+    /* 3. 4 GiB alignment mask (0xffffffff) with unaligned reservation trims both sides. */
+    reset_sim(0x200000000ULL + ps);
+    const uint64_t four_gib = UINT64_C(1) << 32;
+    const uint64_t mask_4g = four_gib - 1;
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, four_gib, mask_4g,
+        VM_FLAGS_ANYWHERE | VM_FLAGS_TPRO, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_SUCCESS);
+    CHECK((addr & mask_4g) == 0);
+    CHECK(addr == 0x300000000ULL);
+    CHECK(sim_net_pages == four_gib / ps);
+
+    /* 4. Non-(2^k - 1) mask (0x10000) aligns cleanly and frees slack. */
+    reset_sim(0x100000000ULL + 0x10000ULL);
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, ps * 2, 0x10000ULL,
+        VM_FLAGS_ANYWHERE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_SUCCESS);
+    CHECK((addr & 0x10000ULL) == 0);
+    CHECK(sim_net_pages == 2);
+
+    /* 5. Overflow masks must return KERN_NO_SPACE without calling task_allocate_pages. */
+    reset_sim(0x100000000ULL);
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, ps, UINT64_MAX,
+        VM_FLAGS_ANYWHERE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_NO_SPACE);
+    CHECK(sim_alloc_calls == 0);
+
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, ps, UINT64_C(1) << 63,
+        VM_FLAGS_ANYWHERE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_NO_SPACE);
+    CHECK(sim_alloc_calls == 0);
+
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, UINT64_MAX, 0,
+        VM_FLAGS_ANYWHERE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_INVALID_ARGUMENT);
+    CHECK(sim_alloc_calls == 0);
+
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, 0x00007ffffd000000ULL, (UINT64_C(1) << 62) - 1,
+        VM_FLAGS_ANYWHERE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_NO_SPACE);
+    CHECK(sim_alloc_calls == 0);
+
+    /* A size larger than the whole map is rejected even though its alignment slack is small. */
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, 0x00007fffff000000ULL, 0xffffULL,
+        VM_FLAGS_ANYWHERE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_NO_SPACE);
+    CHECK(sim_alloc_calls == 0);
+
+    /* 6. Already-aligned reservation skips leading slack free and only trims trailing slack. */
+    reset_sim(0x200000000ULL);
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, ps * 2, 0xffffULL,
+        VM_FLAGS_ANYWHERE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_SUCCESS);
+    CHECK(addr == 0x200000000ULL);
+    CHECK(sim_net_pages == 2);
+    CHECK(sim_free_calls == 1);
+
+    /* 7. VM_FLAGS_FIXED rejects addresses misaligned against mask with KERN_NO_SPACE. */
+    reset_sim(0x100000000ULL);
+    addr = 0x100000000ULL + ps;
+    kr = mach_vm_map_external(&map, &addr, ps, 0xffffULL,
+        VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_NO_SPACE);
+    CHECK(sim_alloc_calls == 0);
+
+    addr = 0x100010000ULL;
+    kr = mach_vm_map_external(&map, &addr, ps, 0xffffULL,
+        VM_FLAGS_FIXED, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_SUCCESS);
+    CHECK(addr == 0x100010000ULL);
+    CHECK(sim_alloc_calls == 1);
+    CHECK(sim_net_pages == 1);
+
+    /* 8. Failure of fixed map over aligned reservation releases the whole reservation. */
+    reset_sim(0x200000000ULL + ps);
+    sim_fail_next_fixed = true;
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, ps * 2, 0xffffULL,
+        VM_FLAGS_ANYWHERE, NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_NO_SPACE);
+    CHECK(sim_net_pages == 0);
+    CHECK(sim_free_calls == 1);
+
+    /* 9. Named entry with alignment mask (copy == FALSE and copy == TRUE). */
+    FILE* tmp = tmpfile();
+    CHECK(tmp != NULL);
+    uint32_t pattern = 0xdeadbeefU;
+    CHECK(fwrite(&pattern, sizeof(pattern), 1, tmp) == 1);
+    CHECK(fflush(tmp) == 0);
+    CHECK(ftruncate(fileno(tmp), (off_t)(ps * 2)) == 0);
+    dtape_map_shared_descriptor_t desc = { .memfd = fileno(tmp), .size = ps * 2 };
+    struct {
+        dtape_map_shared_descriptor_t* dtape_descriptor;
+        uint64_t data_offset, offset, size;
+        vm_prot_t protection;
+    } named_entry = { &desc, 0, 0, ps * 2, VM_PROT_READ | VM_PROT_WRITE };
+
+    reset_sim(0x200000000ULL + ps);
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, ps * 2, 0xffffULL,
+        VM_FLAGS_ANYWHERE, &named_entry, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_SUCCESS);
+    CHECK((addr & 0xffffULL) == 0);
+    CHECK(sim_map_file_calls == 1);
+    CHECK(sim_net_pages == 2);
+
+    reset_sim(0x200000000ULL + ps);
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, ps * 2, 0xffffULL,
+        VM_FLAGS_ANYWHERE, &named_entry, 0, 1,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 1);
+    CHECK(kr == KERN_SUCCESS);
+    CHECK((addr & 0xffffULL) == 0);
+    CHECK(sim_map_file_calls == 0);
+    CHECK(sim_write_calls == 1);
+    CHECK(sim_net_pages == 2);
+    fclose(tmp);
+
+    puts("PASS: mach_vm_map_external accepts VM_FLAGS_TPRO and handles alignment masks safely");
     return 0;
 }
 C
