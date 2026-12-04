@@ -123,6 +123,21 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/kernel_sync.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/kernel_sync.inc
+		${host}/extract-static.sh ${root}/src/thread.cpp DarlingServer::Thread::kernelSync
+	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/monitor_registration.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/monitor-registration-inc.sh ${root} ${gen}/monitor_registration.inc
+	DEPENDS ${host}/monitor-registration-inc.sh ${host}/extract-static.sh ${root}/src/server.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/process_ctor.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/process-ctor-inc.sh ${root} ${gen}/process_ctor.inc
@@ -210,6 +225,18 @@ target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMI
 
 dserver_host_test(thread_discovery SOURCES ${host}/thread_discovery_test.cpp ${gen}/thread_discovery.inc)
 target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVERY_INC="${gen}/thread_discovery.inc")
+
+dserver_host_test(kernel_sync SOURCES ${host}/kernel_sync_test.cpp ${gen}/kernel_sync.inc)
+target_compile_definitions(dserver_kernel_sync_test PRIVATE KERNEL_SYNC_INC="${gen}/kernel_sync.inc")
+set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
+
+dserver_host_test(monitor_registration SOURCES ${host}/monitor_registration_test.cpp ${gen}/monitor_registration.inc ${root}/src/utility.cpp)
+target_compile_definitions(dserver_monitor_registration_test PRIVATE MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc")
+if (DSERVER_ASAN OR DSERVER_UBSAN)
+	target_compile_options(dserver_monitor_registration_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-sanitize-recover=undefined)
+	target_link_options(dserver_monitor_registration_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+set_tests_properties(darlingserver_monitor_registration PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 dserver_host_test(microthread_migration SOURCES ${host}/microthread_migration_test.cpp ${gen}/microthread.inc)
 target_compile_options(dserver_microthread_migration_test PRIVATE -O2)

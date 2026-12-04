@@ -155,8 +155,10 @@ void dtape_task_destroy(dtape_task_t* task) {
 	// this next section uses code adapted from XNU's task_deallocate() in osfmk/kern/task.c
 
 	task_lock(&task->xnu_task);
-	task->xnu_task.active = false;
-	ipc_task_disable(&task->xnu_task);
+	if (task->xnu_task.active) {
+		task->xnu_task.active = false;
+		ipc_task_disable(&task->xnu_task);
+	}
 	task_unlock(&task->xnu_task);
 
 	semaphore_destroy_all(&task->xnu_task);
@@ -210,7 +212,16 @@ void dtape_task_release(dtape_task_t* task) {
 };
 
 void dtape_task_dying(dtape_task_t* task) {
-	// nothing for now
+	// As XNU's task_terminate_internal() does, tear the IPC space down when the task dies, not when its last
+	// reference goes. A dead process's send rights must die with it: while anything else still references the
+	// task, its receivers otherwise never get their no-senders notifications. ipc_space_terminate() ignores an
+	// already inactive space, so dtape_task_destroy() may run it again.
+	task_lock(&task->xnu_task);
+	task->xnu_task.active = false;
+	ipc_task_disable(&task->xnu_task);
+	task_unlock(&task->xnu_task);
+
+	ipc_space_terminate(task->xnu_task.itk_space);
 };
 
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length) {

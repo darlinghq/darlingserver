@@ -8,6 +8,8 @@
 #   registry   header-only: includes the real Registry template with forward-declared Process/Thread;
 #              exercises native locking and allocation-failure rollback.
 #   stack_pool links the real StackPool with native mappings; checks bounded retention and reuse.
+#   monitor_registration includes the monitor registry and Monitor methods cut out of
+#              <source-root>/src/server.cpp, with native epoll, descriptors and allocation failures.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
@@ -34,6 +36,8 @@
 #              children that make their own user namespaces, and the libexec override rule.
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
+#   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
+#              checks native early completion and controlled notification lifetime ordering.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
 #   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
@@ -74,6 +78,11 @@ case $test in
 	stack_pool)
 		$cxx $flags -Wall -Wextra -Werror -pthread -o "$work/t" \
 			"$here/host/stack_pool_test.cpp" "$root/src/stack-pool.cpp"
+		;;
+	monitor_registration)
+		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
+		$cxx $flags -Wall -Wextra -Werror -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
+			-o "$work/t" "$here/host/monitor_registration_test.cpp" "$root/src/utility.cpp"
 		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
@@ -133,6 +142,11 @@ case $test in
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"
 		$cxx $flags -pthread -DTHREAD_DISCOVERY_INC="\"$work/thread_discovery.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	kernel_sync)
+		"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$work/kernel_sync.inc"
+		$cxx $flags -Wall -Wextra -Werror -pthread -DKERNEL_SYNC_INC="\"$work/kernel_sync.inc\"" \
+			-o "$work/t" "$here/host/kernel_sync_test.cpp"
 		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"

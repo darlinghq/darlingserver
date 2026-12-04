@@ -1368,18 +1368,54 @@ thread_get_state_internal(
 
 				if (*state_count < x86_EXCEPTION_STATE_COUNT)
 					return KERN_INVALID_ARGUMENT;
-				if (dtask->architecture != dserver_rpc_architecture_x86_64)
-					return KERN_INVALID_ARGUMENT;
 
 				memset(s, 0, sizeof(*s));
-				mach_msg_type_number_t count = x86_EXCEPTION_STATE64_COUNT;
-				kern_return_t kr = thread_get_state_internal(thread, x86_EXCEPTION_STATE64, (thread_state_t) &s->ues.es64, &count, to_user);
-				if (kr != KERN_SUCCESS)
-					return kr;
+				if (dtask->architecture == dserver_rpc_architecture_x86_64)
+				{
+					mach_msg_type_number_t count = x86_EXCEPTION_STATE64_COUNT;
+					kern_return_t kr = thread_get_state_internal(thread, x86_EXCEPTION_STATE64, (thread_state_t) &s->ues.es64, &count, to_user);
+					if (kr != KERN_SUCCESS)
+						return kr;
 
-				s->esh.flavor = x86_EXCEPTION_STATE64;
-				s->esh.count = x86_EXCEPTION_STATE64_COUNT;
+					s->esh.flavor = x86_EXCEPTION_STATE64;
+					s->esh.count = x86_EXCEPTION_STATE64_COUNT;
+				}
+				else
+				{
+					mach_msg_type_number_t count = x86_EXCEPTION_STATE32_COUNT;
+					kern_return_t kr = thread_get_state_internal(thread, x86_EXCEPTION_STATE32, (thread_state_t) &s->ues.es32, &count, to_user);
+					if (kr != KERN_SUCCESS)
+						return kr;
+
+					s->esh.flavor = x86_EXCEPTION_STATE32;
+					s->esh.count = x86_EXCEPTION_STATE32_COUNT;
+				}
 				*state_count = x86_EXCEPTION_STATE_COUNT;
+				return KERN_SUCCESS;
+			}
+			case x86_EXCEPTION_STATE32:
+			{
+				if (*state_count < x86_EXCEPTION_STATE32_COUNT)
+					return KERN_INVALID_ARGUMENT;
+				if (dtask->architecture == dserver_rpc_architecture_x86_64)
+					return KERN_INVALID_ARGUMENT;
+
+				// as for x86_EXCEPTION_STATE64
+				thread_lock(thread);
+				dtape_thread_user_state_t* current = LIST_FIRST(&dthread->user_states);
+				bool has_exception_state = current->has_exception_state;
+				dtape_exception_state_t exception_state = current->exception_state;
+				thread_unlock(thread);
+
+				x86_exception_state32_t* s = (x86_exception_state32_t*) state;
+				*state_count = x86_EXCEPTION_STATE32_COUNT;
+				memset(s, 0, sizeof(*s));
+				if (has_exception_state) {
+					s->trapno = exception_state.trapno;
+					s->err = exception_state.err;
+					s->faultvaddr = exception_state.fault_address;
+				}
+
 				return KERN_SUCCESS;
 			}
 			case x86_EXCEPTION_STATE64:
@@ -1396,16 +1432,17 @@ thread_get_state_internal(
 				dtape_exception_state_t exception_state = current->exception_state;
 				thread_unlock(thread);
 
-				// known only for signal frames whose state libsystem_kernel supplies
-				if (!has_exception_state)
-					return KERN_INVALID_ARGUMENT;
-
 				x86_exception_state64_t* s = (x86_exception_state64_t*) state;
 				*state_count = x86_EXCEPTION_STATE64_COUNT;
 				memset(s, 0, sizeof(*s));
-				s->trapno = exception_state.trapno;
-				s->err = exception_state.err;
-				s->faultvaddr = exception_state.fault_address;
+				// Known only for signal frames whose state libsystem_kernel supplies. A thread that is not handling
+				// an exception reports zeros. XNU answers this flavour for every thread of a task, and debuggers
+				// and crash reporters ask for it of all of them, so a failure here would make them give up.
+				if (has_exception_state) {
+					s->trapno = exception_state.trapno;
+					s->err = exception_state.err;
+					s->faultvaddr = exception_state.fault_address;
+				}
 
 				return KERN_SUCCESS;
 			}

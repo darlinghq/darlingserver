@@ -125,7 +125,21 @@ int DarlingServer::Kqchan::setup() {
 			while (self->_inbox.receiveMany(self->_socket->fd()));
 
 			// process the messages
-			self->_processMessages();
+			try {
+				self->_processMessages();
+			} catch (const std::exception& e) {
+				// a malformed message on one channel (e.g. from a client that is dying)
+				// must not take down the whole server: drop the channel as if the peer had hung up
+				kqchanLog.error() << *self << ": Failed to process incoming messages (" << e.what() << "); closing the kqchan" << kqchanLog.endLog;
+
+				Server::sharedInstance().removeMonitor(monitor);
+
+				if (auto process = self->_process.lock()) {
+					process->unregisterKqchan(self);
+				}
+
+				return;
+			}
 		}
 
 		if (static_cast<uint64_t>(event & Monitor::Event::Writable) != 0) {
@@ -914,6 +928,22 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
 	Event newEvent;
 
 	kqchanProcLog.debug() << *this << ": notified with {event=" << event << ",data=" << data << "}" << kqchanProcLog.endLog;
+
+	// Only queue events the listener can receive. A notification makes the listener's kqueue
+	// readable, and on macOS a kqueue is only readable when kevent() has an event to return:
+	// a program that then calls kevent() without a timeout would wait forever if the event
+	// were dropped on read (e.g. NOTE_FORK/NOTE_EXEC of a process watched for NOTE_EXIT only).
+	// NOTE_EXIT is always queued (the knote is removed on it), and NOTE_FORK/NOTE_CHILD with
+	// NOTE_TRACK (the child is followed even if the listener did not ask for NOTE_FORK).
+	{
+		std::unique_lock lock(_mutex);
+		bool wanted = (event & _flags) != 0 || event == NOTE_EXIT ||
+			((event & (NOTE_FORK | NOTE_CHILD)) != 0 && (_flags & NOTE_TRACK) != 0);
+		if (!wanted) {
+			kqchanProcLog.debug() << *this << ": listener is not interested in this event; ignoring it" << kqchanProcLog.endLog;
+			return;
+		}
+	}
 
 	newEvent.data = data;
 	newEvent.events = event;
