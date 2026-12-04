@@ -497,10 +497,10 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr, 
 	kr = copyinmap(src_map, src_addr, copy->cpy_kdata, (vm_size_t)len);
 	if (kr != KERN_SUCCESS) {
 		free(copy);
-		// as vm_map_copyin_kernel_buffer() does: a source that cannot be read is an invalid address. macOS 27.2.1
-		// answers KERN_INVALID_ADDRESS from mach_vm_read_overwrite() for page zero, an unmapped page and an address
-		// with bit 60 set (a Swift async frame pointer). Crash reporters walking a stack (PLCrashReporter in
-		// Microsoft Teams) end the walk on it; any other error made them give up the whole report.
+		// as vm_map_copyin_kernel_buffer() does: a source that cannot be read is an invalid address. macOS 26.7.3 and
+		// 10.14.4 answer KERN_INVALID_ADDRESS from mach_vm_read_overwrite() for page zero and for an address
+		// with bit 60 set (a Swift async frame pointer). Crash reporters walking a stack end the walk on it;
+		// any other error makes them give up the whole report.
 		return KERN_INVALID_ADDRESS;
 	}
 
@@ -1263,7 +1263,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	// A copy of an entry (copy TRUE) is private memory that starts with the entry's contents, the way macOS maps
 	// it copy-on-write: anonymous pages, writable while the contents are put in, then given the protection asked
 	// for. Later changes on either side are not seen by the other. (Crash reporters map pages of the crashed task
-	// this way: PLCrashReporter in Microsoft Teams could not map an image's header, so its reports listed none.)
+	// this way, to read the pages of an image.)
 	dtape_map_shared_descriptor_t* copy_source = (copy && descriptor) ? descriptor : NULL;
 	dtape_map_shared_descriptor_t* map_descriptor = copy_source ? NULL : descriptor;
 	int map_prot = copy_source ? (PROT_READ | PROT_WRITE) : prot;

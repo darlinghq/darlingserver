@@ -214,9 +214,8 @@ void dtape_task_release(dtape_task_t* task) {
 void dtape_task_dying(dtape_task_t* task) {
 	// As XNU's task_terminate_internal() does, tear the IPC space down when the task dies, not when its last
 	// reference goes. A dead process's send rights must die with it: while anything else still references the
-	// task, its receivers otherwise never get their no-senders notifications (filecoordinationd kept waiting for
-	// a killed Word). ipc_space_terminate() ignores an already inactive space, so dtape_task_destroy() may
-	// run it again.
+	// task, its receivers otherwise never get their no-senders notifications. ipc_space_terminate() ignores an
+	// already inactive space, so dtape_task_destroy() may run it again.
 	task_lock(&task->xnu_task);
 	task->xnu_task.active = false;
 	ipc_task_disable(&task->xnu_task);
