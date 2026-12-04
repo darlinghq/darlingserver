@@ -63,7 +63,7 @@ kern_return_t thread_get_state(thread_t thread, int flavor, thread_state_t state
 thread_t current_thread(void);
 
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context) {
-	dtape_thread_t* thread = malloc(sizeof(dtape_thread_t));
+	dtape_thread_t* thread = calloc(1, sizeof(dtape_thread_t));
 	if (!thread) {
 		return NULL;
 	}
