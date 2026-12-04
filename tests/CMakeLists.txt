@@ -145,6 +145,13 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/vchroot/process.inc ${gen}/vchroot/call.inc ${gen}/vchroot/destructor.inc ${gen}/vchroot/include/darlingserver/rpc.h
+	COMMAND sh ${host}/vchroot-inc.sh ${root} ${gen}/vchroot
+	DEPENDS ${host}/vchroot-inc.sh ${host}/extract-static.sh ${root}/src/process.cpp ${root}/src/call.cpp
+		${root}/scripts/generate-rpc-wrappers.py
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/microthread.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/microthread-inc.sh ${root} ${gen}/microthread.inc
@@ -211,6 +218,18 @@ target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/
 
 dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc ${root}/src/utility.cpp)
 target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc" PROCESS_OWNS_LIFETIME_FD=1)
+
+dserver_host_test(vchroot TEMP_DIR SOURCES ${host}/vchroot_test.cpp ${gen}/vchroot/process.inc ${gen}/vchroot/call.inc
+	${gen}/vchroot/destructor.inc ${gen}/vchroot/include/darlingserver/rpc.h)
+target_include_directories(dserver_vchroot_test BEFORE PRIVATE ${gen}/vchroot/include)
+target_compile_definitions(dserver_vchroot_test PRIVATE VCHROOT_PROCESS_INC="${gen}/vchroot/process.inc"
+	VCHROOT_CALL_INC="${gen}/vchroot/call.inc" VCHROOT_DESTRUCTOR_INC="${gen}/vchroot/destructor.inc"
+	VCHROOT_UTILITY_SOURCE="${root}/src/utility.cpp")
+if (DSERVER_ASAN OR DSERVER_UBSAN)
+	target_compile_options(dserver_vchroot_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-sanitize-recover=undefined)
+	target_link_options(dserver_vchroot_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+set_tests_properties(darlingserver_vchroot PROPERTIES TIMEOUT 25 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")

@@ -10,6 +10,8 @@
 #   stack_pool links the real StackPool with native mappings; checks bounded retention and reuse.
 #   monitor_registration includes the monitor registry and Monitor methods cut out of
 #              <source-root>/src/server.cpp, with native epoll, descriptors and allocation failures.
+#   vchroot    includes the real getter, setter, RPC methods and generated destructor;
+#              checks replacement failures and path replies with native descriptors.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
@@ -83,6 +85,13 @@ case $test in
 		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
 		$cxx $flags -Wall -Wextra -Werror -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
 			-o "$work/t" "$here/host/monitor_registration_test.cpp" "$root/src/utility.cpp"
+		;;
+	vchroot)
+		sh "$here/host/vchroot-inc.sh" "$root" "$work/vchroot"
+		$cxx $flags -Wall -Wextra -Werror -pthread -I"$work/vchroot/include" \
+			-DVCHROOT_PROCESS_INC="\"$work/vchroot/process.inc\"" -DVCHROOT_CALL_INC="\"$work/vchroot/call.inc\"" \
+			-DVCHROOT_DESTRUCTOR_INC="\"$work/vchroot/destructor.inc\"" -DVCHROOT_UTILITY_SOURCE="\"$root/src/utility.cpp\"" \
+			-o "$work/t" "$here/host/vchroot_test.cpp"
 		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"

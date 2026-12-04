@@ -502,10 +502,11 @@ void DarlingServer::Call::VchrootPath::processCall() {
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
 			if (_body.buffer_size > 0) {
-				auto tmpstr = process->vchrootPath().substr(0, _body.buffer_size - 1);
+				auto path = process->vchrootPath();
+				auto tmpstr = path.substr(0, _body.buffer_size - 1);
 				auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
 
-				fullLength = process->vchrootPath().length();
+				fullLength = path.length();
 
 				if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) {
 					// writeMemory returns a positive error code, but we want a negative one
@@ -687,15 +688,18 @@ void DarlingServer::Call::Vchroot::processCall() {
 	try {
 		if (auto thread = _thread.lock()) {
 			if (auto process = thread->process()) {
-				process->setVchrootDirectory(std::make_shared<FD>(_body.directory_fd));
+				// Allocation must succeed before consuming the call-owned fd.
+				// Detach it before the setter can throw during preparation.
+				auto directory = std::make_shared<FD>(_body.directory_fd);
 				_body.directory_fd = -1;
+				process->setVchrootDirectory(std::move(directory));
 			} else {
 				code = -ESRCH;
 			}
 		} else {
 			code = -ESRCH;
 		}
-	} catch (std::system_error err) {
+	} catch (const std::system_error& err) {
 		code = -err.code().value();
 	} catch (...) {
 		code = std::numeric_limits<int>::min();
