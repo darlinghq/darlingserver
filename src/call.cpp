@@ -1735,6 +1735,32 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
 	_sendReply(code, fullLength);
 }
 
+void DarlingServer::Call::ProcessUidgid::processCall() {
+	int code = 0;
+	int uid = -1;
+	int gid = -1;
+
+	if (auto thread = _thread.lock()) {
+		if (thread->process()) {
+			if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
+				auto targetProcess = *maybeTargetProcess;
+				// read-only (-1, -1): the guest credentials the target's audit token
+				// carries, which is what XNU reports per process.
+				dtape_task_uidgid(targetProcess->_dtapeTask, -1, -1, &uid, &gid);
+			} else {
+				// not negated: the target may have exited, as in GetExecutablePath
+				code = ESRCH;
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, uid, gid);
+}
+
 void DarlingServer::Call::Groups::processCall() {
 	int code = 0;
 	std::vector<uint32_t> oldGroups;
