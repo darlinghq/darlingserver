@@ -549,6 +549,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				return KERN_INVALID_ARGUMENT;
 			}
 
+			// The task's UUID is not tracked here (macOS reports the main executable's UUID): it reads as zero.
 			memset(info->task_uuid, 0, sizeof(info->task_uuid));
 			info->extmod_statistics = xtask->extmod_statistics;
 			*task_info_count = TASK_EXTMOD_INFO_COUNT;
