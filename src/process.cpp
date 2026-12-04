@@ -198,22 +198,25 @@ std::string DarlingServer::Process::vchrootPath() const {
 };
 
 void DarlingServer::Process::setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor) {
-	std::unique_lock lock(_rwlock);
-	_vchrootDescriptor = directoryDescriptor;
+	// Prepare the complete candidate before replacing either published field.
+	// Keep the temporary buffer owned if readlink or string allocation fails.
+	std::unique_ptr<char[]> tmp(new char[4096]);
 
-	char* tmp = new char[4096];
-
-	auto fdPath = "/proc/self/fd/" + std::to_string(_vchrootDescriptor->fd());
-	auto len = readlink(fdPath.c_str(), tmp, 4095);
+	auto fdPath = "/proc/self/fd/" + std::to_string(directoryDescriptor->fd());
+	auto len = readlink(fdPath.c_str(), tmp.get(), 4095);
 
 	if (len < 0) {
 		throw std::system_error(errno, std::generic_category(), "readlink");
 	}
 
-	tmp[len] = '\0';
-
-	_cachedVchrootPath = std::string(tmp);
-	delete[] tmp;
+	std::string path(tmp.get(), len);
+	{
+		std::unique_lock lock(_rwlock);
+		_vchrootDescriptor.swap(directoryDescriptor);
+		_cachedVchrootPath.swap(path);
+	}
+	// The former descriptor and path are released after unlocking. Readers
+	// which retained the old descriptor continue to own that reference.
 };
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::currentProcess() {

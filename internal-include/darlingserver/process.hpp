@@ -247,6 +247,8 @@ namespace DarlingServer {
 		std::vector<std::shared_ptr<Thread>> threads() const;
 
 		std::string vchrootPath() const;
+		// Prepare before publishing the descriptor/path pair under _rwlock.
+		// Preparation failure leaves the previous pair and its ownership intact.
 		void setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor);
 
 		std::shared_ptr<Process> parentProcess() const;
