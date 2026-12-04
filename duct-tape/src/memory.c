@@ -1260,6 +1260,12 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	}
 
 	uint64_t offset_in_page = object_offset & page_mask;
+	if (initial_size > UINT64_MAX - offset_in_page - page_mask) {
+		if (descriptor) {
+			dtape_map_shared_descriptor_release(descriptor);
+		}
+		return KERN_INVALID_ARGUMENT;
+	}
 	uint64_t page_count = (offset_in_page + initial_size + page_mask) / page_size;
 	uint64_t page_offset = object_offset / page_size;
 	int prot = dtape_linux_protection(cur_protection);
@@ -1274,13 +1280,17 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	int map_prot = copy_source ? (PROT_READ | PROT_WRITE) : prot;
 
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
-		dtape_memory_flags_t memflags = dtape_memory_flag_fixed;
-		if (flags & VM_FLAGS_OVERWRITE) {
-			memflags |= dtape_memory_flag_overwrite;
-		}
-		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, memflags);
-		if (!mapped) {
+		if (((*address & ~page_mask) & mask) != 0) {
 			kr = KERN_NO_SPACE;
+		} else {
+			dtape_memory_flags_t memflags = dtape_memory_flag_fixed;
+			if (flags & VM_FLAGS_OVERWRITE) {
+				memflags |= dtape_memory_flag_overwrite;
+			}
+			mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, memflags);
+			if (!mapped) {
+				kr = KERN_NO_SPACE;
+			}
 		}
 	} else if ((mask | page_mask) == page_mask) {
 		// *address is only a hint for where to start looking
@@ -1291,26 +1301,33 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	} else {
 		// the address must be aligned to (mask + 1): reserve enough space to find an aligned
 		// address in it, map there, and give back the rest of the reservation
-		uint64_t alignment_pages = ((mask | page_mask) + 1) / page_size;
-		uint64_t reserved_pages = page_count + alignment_pages - 1;
-		uintptr_t reserved = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, reserved_pages, PROT_NONE, *address & ~page_mask, dtape_memory_flag_none);
-		if (!reserved) {
+		uint64_t alignment_mask = mask | page_mask;
+		// page_mask is part of alignment_mask, so this equals (alignment_mask + 1) / page_size without overflowing
+		uint64_t alignment_pages = alignment_mask / page_size + 1;
+		uint64_t max_pages = (target_map->max_offset < SIZE_MAX ? target_map->max_offset : SIZE_MAX) / page_size;
+		if (page_count > max_pages || alignment_pages - 1 > max_pages - page_count) {
 			kr = KERN_NO_SPACE;
 		} else {
-			uintptr_t aligned = (reserved + (mask | page_mask)) & ~(uintptr_t)(mask | page_mask);
-			uintptr_t reserved_end = reserved + reserved_pages * page_size;
-			uintptr_t mapped_end = aligned + page_count * page_size;
-
-			mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
-			if (!mapped) {
+			uint64_t reserved_pages = page_count + alignment_pages - 1;
+			uintptr_t reserved = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, reserved_pages, PROT_NONE, *address & ~page_mask, dtape_memory_flag_none);
+			if (!reserved) {
 				kr = KERN_NO_SPACE;
-				dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, reserved_pages);
 			} else {
-				if (aligned > reserved) {
-					dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, (aligned - reserved) / page_size);
-				}
-				if (reserved_end > mapped_end) {
-					dtape_hooks->task_free_pages(target_map->dtape_task->context, mapped_end, (reserved_end - mapped_end) / page_size);
+				uintptr_t aligned = (reserved + alignment_mask) & ~(uintptr_t)alignment_mask;
+				uintptr_t reserved_end = reserved + reserved_pages * page_size;
+				uintptr_t mapped_end = aligned + page_count * page_size;
+
+				mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
+				if (!mapped) {
+					kr = KERN_NO_SPACE;
+					dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, reserved_pages);
+				} else {
+					if (aligned > reserved) {
+						dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, (aligned - reserved) / page_size);
+					}
+					if (reserved_end > mapped_end) {
+						dtape_hooks->task_free_pages(target_map->dtape_task->context, mapped_end, (reserved_end - mapped_end) / page_size);
+					}
 				}
 			}
 		}
