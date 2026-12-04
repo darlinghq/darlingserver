@@ -1211,6 +1211,11 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	// The inheritance is not recorded: every mapping is inherited across fork the way Linux does it,
 	// i.e. anonymous memory is copied and named-entry memory is shared.
 	// VM_FLAGS_PURGABLE memory is never purged (nothing here can purge memory).
+	// VM_FLAGS_TPRO is otherwise accepted and has no further effect: the mapping stays as requested.
+	if ((flags & VM_FLAGS_TPRO) &&
+	    ((max_protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE) || !(cur_protection & VM_PROT_READ))) {
+		return KERN_PROTECTION_FAILURE;
+	}
 
 	if (IP_VALID(port)) {
 		vm_named_entry_t entry;

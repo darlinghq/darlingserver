@@ -310,6 +310,7 @@ typedef struct pmap_statistics  *pmap_statistics_t;
 #define VM_FLAGS_RESILIENT_CODESIGN     0x0020
 #define VM_FLAGS_RESILIENT_MEDIA        0x0040
 #define VM_FLAGS_PERMANENT      0x0080
+#define VM_FLAGS_TPRO           0x1000
 #define VM_FLAGS_OVERWRITE      0x4000  /* delete any existing mappings first */
 /*
  * VM_FLAGS_SUPERPAGE_MASK
@@ -328,6 +329,7 @@ typedef struct pmap_statistics  *pmap_statistics_t;
 	        (((alias) & ~VM_FLAGS_ALIAS_MASK) << 24))
 #endif /* !XNU_KERNEL_PRIVATE */
 
+#define VM_FLAGS_HW             (VM_FLAGS_TPRO)
 /* These are the flags that we accept from user-space */
 #define VM_FLAGS_USER_ALLOCATE  (VM_FLAGS_FIXED |               \
 	                         VM_FLAGS_ANYWHERE |            \
@@ -338,6 +340,7 @@ typedef struct pmap_statistics  *pmap_statistics_t;
 	                         VM_FLAGS_PERMANENT |           \
 	                         VM_FLAGS_OVERWRITE |           \
 	                         VM_FLAGS_SUPERPAGE_MASK |      \
+	                         VM_FLAGS_HW |                  \
 	                         VM_FLAGS_ALIAS_MASK)
 #define VM_FLAGS_USER_MAP       (VM_FLAGS_USER_ALLOCATE |       \
 	                         VM_FLAGS_RETURN_4K_DATA_ADDR | \
