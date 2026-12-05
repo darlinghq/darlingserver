@@ -728,6 +728,53 @@ static uint64_t monotonicNs() {
 	#define DSERVER_SPIN_US_DEFAULT 20
 #endif
 
+// the gap that enters the moving average is capped at this many spin windows, so one long pause does not keep the
+// server from looking for long once calls come close together again
+static constexpr uint64_t spinGapCapWindows = 4;
+// how many looks in a row may find no call before the server stops looking
+static constexpr unsigned int spinMissLimit = 8;
+// how many calls in a row must come within the spin window before a server that stopped looking starts again
+static constexpr unsigned int spinCloseCallsToResume = 4;
+
+// a hint to the CPU that this is a spin-wait loop (gives a sibling hardware thread most of the core)
+static inline void spinHint() {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+};
+
+void DarlingServer::Server::_noteCallForSpin(uint64_t arrivalNs) {
+	const uint64_t gap = arrivalNs - _lastCallNs;
+	const uint64_t cap = _spinNs * spinGapCapWindows;
+	const uint64_t cappedGap = (gap < cap) ? gap : cap;
+
+	// moving average with a weight of 1/4 for the newest gap
+	_gapAverageNs = _gapAverageNs - _gapAverageNs / 4 + cappedGap / 4;
+
+	if (_spinArmed) {
+		// this call came while the server was looking for it
+		_spinMisses = 0;
+	}
+
+	if (gap < _spinNs) {
+		if (_closeCalls < spinCloseCallsToResume) {
+			++_closeCalls;
+		}
+	} else {
+		_closeCalls = 0;
+	}
+
+	if (_spinBackedOff && _closeCalls >= spinCloseCallsToResume) {
+		_spinBackedOff = false;
+		_spinMisses = 0;
+	}
+
+	_lastCallNs = monotonicNs();
+	_spinArmed = !_spinBackedOff && _gapAverageNs < _spinNs;
+};
+
 void DarlingServer::Server::start() {
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
@@ -740,6 +787,8 @@ void DarlingServer::Server::start() {
 			}
 		}
 		_spinNs = us * 1000;
+		// no calls yet: start as after a long pause
+		_gapAverageNs = _spinNs * spinGapCapWindows;
 	}
 
 	Thread::interruptDisable();
@@ -754,6 +803,7 @@ void DarlingServer::Server::start() {
 
 	while (true) {
 		if (_canRead) {
+			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
 			_canRead = _inbox.receiveMany(_listenerSocket);
 
 			bool gotCall = false;
@@ -779,7 +829,7 @@ void DarlingServer::Server::start() {
 				}
 			}
 			if (gotCall && _spinNs) {
-				_lastCallNs = monotonicNs();
+				_noteCallForSpin(arrivalNs);
 			}
 		}
 
@@ -808,18 +858,28 @@ void DarlingServer::Server::start() {
 
 		struct epoll_event events[16];
 
-		// x86Sim: right after a call, look again without sleeping (see _spinNs)
-		const bool spinning = _spinNs && (monotonicNs() - _lastCallNs) < _spinNs;
+		// right after a call that came close to the previous ones, look for the next one without sleeping (see _spinNs)
+		bool spinning = false;
+		if (_spinArmed) {
+			if (monotonicNs() - _lastCallNs < _spinNs) {
+				spinning = true;
+			} else {
+				// the window passed without a call
+				_spinArmed = false;
+				if (++_spinMisses >= spinMissLimit) {
+					_spinBackedOff = true;
+				}
+			}
+		}
+
 		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : -1);
 
 		if (ret == 0 && spinning) {
-			// about 0.4 us between looks: fewer syscalls, and the core's other hardware thread (often the client that
-			// will call next) keeps most of its time
-#if defined(__x86_64__) || defined(__i386__)
+			// about 0.4 us between looks on x86: fewer syscalls, and the core's other hardware thread (often the
+			// client that will call next) keeps most of its time
 			for (int i = 0; i < 32; i++) {
-				__builtin_ia32_pause();
+				spinHint();
 			}
-#endif
 			continue;
 		}
 
