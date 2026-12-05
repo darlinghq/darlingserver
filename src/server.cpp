@@ -718,7 +718,30 @@ DarlingServer::Server::~Server() {
 	unlink(_socketPath.c_str());
 };
 
+static uint64_t monotonicNs() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+};
+
+#ifndef DSERVER_SPIN_US_DEFAULT
+	#define DSERVER_SPIN_US_DEFAULT 20
+#endif
+
 void DarlingServer::Server::start() {
+	{
+		const char* spin = getenv("DSERVER_SPIN_US");
+		unsigned long us = DSERVER_SPIN_US_DEFAULT;
+		if (spin && *spin) {
+			char* end = nullptr;
+			unsigned long v = strtoul(spin, &end, 10);
+			if (end && *end == '\0' && v <= 1000) {
+				us = v;
+			}
+		}
+		_spinNs = us * 1000;
+	}
+
 	Thread::interruptDisable();
 	dtape_init(&DTapeHooks::dtape_hooks);
 	Thread::interruptEnable();
@@ -733,7 +756,9 @@ void DarlingServer::Server::start() {
 		if (_canRead) {
 			_canRead = _inbox.receiveMany(_listenerSocket);
 
+			bool gotCall = false;
 			while (auto msg = _inbox.pop()) {
+				gotCall = true;
 				// TODO: this could be done concurrently
 				auto senderPid = msg->pid();
 				std::shared_ptr<DarlingServer::Call> call;
@@ -752,6 +777,9 @@ void DarlingServer::Server::start() {
 						_workQueue.push(std::move(thread));
 					}
 				}
+			}
+			if (gotCall && _spinNs) {
+				_lastCallNs = monotonicNs();
 			}
 		}
 
@@ -780,7 +808,20 @@ void DarlingServer::Server::start() {
 
 		struct epoll_event events[16];
 
-		int ret = epoll_wait(_epollFD, events, 16, -1);
+		// x86Sim: right after a call, look again without sleeping (see _spinNs)
+		const bool spinning = _spinNs && (monotonicNs() - _lastCallNs) < _spinNs;
+		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : -1);
+
+		if (ret == 0 && spinning) {
+			// about 0.4 us between looks: fewer syscalls, and the core's other hardware thread (often the client that
+			// will call next) keeps most of its time
+#if defined(__x86_64__) || defined(__i386__)
+			for (int i = 0; i < 32; i++) {
+				__builtin_ia32_pause();
+			}
+#endif
+			continue;
+		}
 
 		if (ret < 0) {
 			if (errno == EINTR) {
