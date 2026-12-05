@@ -48,6 +48,15 @@ void dtape_task_init(void) {
 	}
 };
 
+// nanoseconds as the mach absolute time unit of the asking task, which reads the result with its own
+// mach_timebase_info (see libsystem_kernel): an arm64 task counts ticks of 125/3 ns, the others nanoseconds
+uint64_t dtape_current_task_ns_to_mach_units(uint64_t ns) {
+	if (dtape_task_for_xnu_task(current_task())->architecture == dserver_rpc_architecture_arm64) {
+		return (ns / 125) * 3 + (ns % 125) * 3 / 125;
+	}
+	return ns;
+}
+
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture) {
 	if (parent_task == NULL && nsid == 0 && kernel_task) {
 		dtape_task_t* task = dtape_task_for_xnu_task(kernel_task);
@@ -594,11 +603,12 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 
 			memset(info, 0, sizeof(*info));
 
-			// the CPU time of all threads of the task, in the units of mach_absolute_time() (nanoseconds here);
+			// the CPU time of all threads of the task, in the units of mach_absolute_time() of the task: an arm64
+			// task counts ticks of 125/3 ns (libsystem_kernel reports that timebase), the others nanoseconds (see dtape_current_task_ns_to_mach_units);
 			// Linux does not count wakeups from idle or timer wakeups the way macOS does, they stay 0
 			if (dtape_hooks->task_get_cpu_times(task->context, &cpu_times)) {
-				info->total_user = cpu_times.terminated_user_ns + cpu_times.live_user_ns;
-				info->total_system = cpu_times.terminated_system_ns + cpu_times.live_system_ns;
+				info->total_user = dtape_current_task_ns_to_mach_units(cpu_times.terminated_user_ns + cpu_times.live_user_ns);
+				info->total_system = dtape_current_task_ns_to_mach_units(cpu_times.terminated_system_ns + cpu_times.live_system_ns);
 			}
 
 			*task_info_count = TASK_POWER_INFO_COUNT;
