@@ -1950,6 +1950,9 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
 			uint64_t computation, constraint;
 			nanoseconds_to_absolutetime(5 * NSEC_PER_MSEC, &computation);
 			nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &constraint);
+			// nanoseconds_to_absolutetime() is the identity here: an arm64 task counts ticks
+			computation = dtape_current_task_ns_to_mach_units(computation);
+			constraint = dtape_current_task_ns_to_mach_units(constraint);
 			info->period = 0;
 			info->computation = (uint32_t)computation;
 			info->constraint = (uint32_t)constraint;

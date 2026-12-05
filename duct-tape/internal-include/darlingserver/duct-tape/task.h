@@ -41,4 +41,7 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 
 void dtape_task_init(void);
 
+// nanoseconds as the mach absolute time unit of the asking task (125/3 ns ticks for arm64)
+uint64_t dtape_current_task_ns_to_mach_units(uint64_t ns);
+
 #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_
