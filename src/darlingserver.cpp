@@ -291,13 +291,14 @@ static void detachStdio(void)
 		close(fd);
 }
 
-// x86Sim: the server's end always leaves a line in its log (<prefix>/private/var/log/dserver.log). Twice in ~6 hours
-// of use darlingserver was gone with no core and nothing in its log, so every app froze with nothing to go on. After
-// the server detaches from the launcher, its stdout and stderr go to the log instead of /dev/null (a duct-tape
-// panic's text, "Server exited main loop!", std::terminate's "terminate called after throwing ...", glibc's malloc
-// and stack-protector aborts); a fatal signal is logged with a backtrace before the default action (the core is still
-// dumped); a terminating signal is logged with the pid and uid that sent it; exit() is logged with its status. Only a
-// SIGKILL (OOM killer, a kill -9) leaves nothing here: then look in the kernel's log (journalctl -k: "Killed process").
+// The server's end always leaves a line in its log (<prefix>/private/var/log/dserver.log), so that a server that
+// went away while applications froze can be told apart from one that hung. After the server detaches from the
+// launcher, its stdout and stderr go to the log instead of /dev/null (a duct-tape panic's text, "Server exited main
+// loop!", std::terminate's "terminate called after throwing ...", glibc's malloc and stack-protector aborts). With
+// DSERVER_LOG_STDERR set, log messages therefore appear twice in the log. A fatal signal is logged with a backtrace
+// before the default action (the core is still dumped); a terminating signal is logged with the pid and uid that sent
+// it; exit() is logged with its status. Only a SIGKILL (OOM killer, a kill -9) leaves nothing here: then look in
+// the kernel's log (journalctl -k: "Killed process").
 static int g_evidenceFd = -1;
 
 static void evidenceWrite(const char* s) {
@@ -361,9 +362,11 @@ static void evidenceFatal(int sig, siginfo_t* si, void*) {
 		backtrace_symbols_fd(frames, n, g_evidenceFd);
 	}
 	signal(sig, SIG_DFL);
-	// a fault the kernel raised happens again on return, now with the default action (the core shows where);
-	// a sent one (abort()'s raise, a kill) is raised again
-	if (si && si->si_code > 0 && sig != SIGABRT) {
+	// a fault the kernel raised (SEGV, BUS, ILL, FPE) happens again on return, now with the default action (the core
+	// shows where); everything else (abort()'s raise, a kill, a breakpoint trap or a seccomp SIGSYS, which would not
+	// happen again) is raised again
+	bool refaults = sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE;
+	if (refaults && si && si->si_code > 0) {
 		return;
 	}
 	raise(sig);
