@@ -6,10 +6,8 @@
 #include <kern/timer_queue.h>
 #include <mach/mach_time.h>
 
-#if __x86_64__ || __i386__
 #include <i386/rtclock_protos.h>
 #include <i386/pal_native.h>
-#endif
 
 #define CLOCK_MONOTONIC 1
 
@@ -34,9 +32,8 @@ struct timespec
 
 int clock_gettime(int clk_id, struct timespec *tp);
 
-#if __x86_64__ || __i386__
+// stub
 pal_rtc_nanotime_t pal_rtc_nanotime_info;
-#endif
 
 int master_cpu = 0;
 
@@ -49,18 +46,15 @@ void dtape_timer_init(void) {
 	mpqueue_init(&timer_queue, LCK_GRP_NULL, LCK_ATTR_NULL);
 };
 
-#if __x86_64__ || __i386__
 uint64_t _rtc_nanotime_read(pal_rtc_nanotime_t* rntp) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (ts.tv_sec * NSEC_PER_SEC) + ts.tv_nsec;
 };
-#endif
 
 void dtape_timer_fired(void) {
-	// Expiration rearms the timer under the queue lock (see timer_call.c). Doing it here, with
-	// the deadline it returned, could overwrite the deadline of a call inserted in the meantime.
-	timer_queue_expire(&timer_queue, mach_absolute_time());
+	uint64_t next_deadline = timer_queue_expire(&timer_queue, mach_absolute_time());
+	dtape_hooks->timer_arm(next_deadline, true);
 };
 
 void timer_call_nosync_cpu(int cpu, void (*fn)(void* arg), void* arg) {
@@ -68,8 +62,7 @@ void timer_call_nosync_cpu(int cpu, void (*fn)(void* arg), void* arg) {
 };
 
 mpqueue_head_t* timer_queue_assign(uint64_t deadline) {
-	// The timer is armed after insertion (see timer_call.c): a short deadline
-	// could otherwise expire before its call has reached the queue, and never fire.
+	dtape_hooks->timer_arm(deadline, false);
 	return &timer_queue;
 };
 

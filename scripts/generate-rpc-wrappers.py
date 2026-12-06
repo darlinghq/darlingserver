@@ -107,7 +107,6 @@ calls = [
 
 	('checkin', [
 		('is_fork', 'bool'),
-		('parent_pid', 'int32_t'),
 		('stack_hint', 'void*', 'uint64_t'),
 		('lifetime_listener_pipe', '@fd')
 	], []),
@@ -133,18 +132,10 @@ calls = [
 		('suspended', 'bool'),
 	]),
 
-	# whether the process (0: the caller) stopped itself because it was started suspended and has not been resumed yet
-	('stopped_at_start', [
-		('target', 'int32_t'),
-	], [
-		('stopped', 'bool'),
-	]),
-
 	('get_tracer', [], [
 		('tracer', 'int32_t'),
 	]),
 
-	# uids and gids travel as their 32-bit patterns; -1 as `new_uid` or `new_gid` means "unchanged"
 	('uidgid', [
 		('new_uid', 'int32_t'),
 		('new_gid', 'int32_t'),
@@ -156,7 +147,6 @@ calls = [
 	('set_thread_handles', [
 		('pthread_handle', 'uint64_t'),
 		('dispatch_qaddr', 'uint64_t'),
-		('cancel_marked_addr', 'uint64_t'),
 	], []),
 
 	('vchroot', [
@@ -182,14 +172,6 @@ calls = [
 		# these are in/out pointers
 		('thread_state', 'uint64_t'),
 		('float_state', 'uint64_t'),
-
-		# the hardware exception state of the signal frame (x86: trap number, error code and cr2), which
-		# thread_get_state() reports. callers from before these fields were added send a shorter call,
-		# which is taken as one without exception state (see Call::callFromMessage()).
-		('exception_fault_address', 'uint64_t'),
-		('exception_trapno', 'uint32_t'),
-		('exception_err', 'uint32_t'),
-		('has_exception_state', 'bool'),
 	], [
 		('new_bsd_signal_number', 'int32_t'),
 	]),
@@ -200,11 +182,7 @@ calls = [
 		('is_64_bit', 'bool'),
 	]),
 
-	# `transparent` is true for the signals of Darling's own machinery (a thread suspension, a server-to-client call),
-	# which the application doesn't see; see dtape_thread_sigexc_enter()
-	('interrupt_enter', [
-		('transparent', 'bool'),
-	], [], PUSH_UNKNOWN_REPLIES),
+	('interrupt_enter', [], [], PUSH_UNKNOWN_REPLIES),
 
 	('interrupt_exit', [], []),
 
@@ -252,22 +230,6 @@ calls = [
 		('buffer', 'const char*', 'uint64_t'),
 		('buffer_size', 'uint64_t')
 	], []),
-
-	('file_ref_register', [
-		('device', 'uint64_t'),
-		('inode', 'uint64_t'),
-		('path', 'const char*', 'uint64_t'),
-		('path_length', 'uint64_t'),
-	], []),
-
-	('file_ref_path', [
-		('device', 'uint64_t'),
-		('inode', 'uint64_t'),
-		('buffer', 'char*', 'uint64_t'),
-		('buffer_size', 'uint64_t'),
-	], [
-		('length', 'uint64_t'),
-	]),
 
 	('get_executable_path', [
 		('pid', 'int32_t'),
@@ -318,8 +280,6 @@ calls = [
 	('pthread_canceled', [
 		('action', 'int32_t'),
 	], []),
-
-	('pthread_testcancel', [], []),
 
 	('pthread_markcancel', [
 		('thread_port', 'uint32_t'),
@@ -470,18 +430,6 @@ calls = [
 		('t', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX),
 
-	('task_read_for_pid', [
-		('target_tport', 'uint32_t'),
-		('pid', 'int32_t'),
-		('t', 'uint32_t*', 'uint64_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF),
-
-	('task_inspect_for_pid', [
-		('target_tport', 'uint32_t'),
-		('pid', 'int32_t'),
-		('t', 'uint32_t*', 'uint64_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF),
-
 	('pid_for_task', [
 		('t', 'uint32_t'),
 		('pid', 'int32_t*', 'uint64_t'),
@@ -537,36 +485,6 @@ calls = [
 		('sec', 'uint32_t'),
 		('nsec', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | ALLOW_INTERRUPTIONS),
-
-	#
-	# mach eventlink "traps" (XNU BSD syscalls 496-498: their 64-bit result, count and error, is written to
-	# `result` in the caller's memory)
-	#
-
-	('mach_eventlink_signal', [
-		('eventlink_port', 'uint32_t'),
-		('signal_count', 'uint64_t'),
-		('result', 'uint64_t*', 'uint64_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
-
-	('mach_eventlink_wait_until', [
-		('eventlink_port', 'uint32_t'),
-		('wait_count', 'uint64_t'),
-		('deadline', 'uint64_t'),
-		('clock_id', 'uint32_t'),
-		('option', 'uint32_t'),
-		('result', 'uint64_t*', 'uint64_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
-
-	('mach_eventlink_signal_wait_until', [
-		('eventlink_port', 'uint32_t'),
-		('wait_count', 'uint64_t'),
-		('signal_count', 'uint64_t'),
-		('deadline', 'uint64_t'),
-		('clock_id', 'uint32_t'),
-		('option', 'uint32_t'),
-		('result', 'uint64_t*', 'uint64_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
 	#
 	# mk_timer traps
@@ -725,268 +643,6 @@ calls = [
 		('message_count', 'uint64_t'),
 		('fd', '@fd'),
 	], UNMANAGED_CALL),
-
-	#
-	# fileports
-	#
-
-	('fileport_makeport', [
-		('fd', '@fd'),
-	], [
-		('port_name', 'uint32_t'),
-	]),
-
-	('fileport_makefd', [
-		('port_name', 'uint32_t'),
-	], [
-		('fd', '@fd'),
-	]),
-
-	#
-	# system configuration
-	#
-	# `config` points to a `dserver_system_config_t` (see rpc-supplement.h)
-	# and `config_size` must be its size.
-	#
-
-	('set_system_config', [
-		('config', 'const void*', 'uint64_t'),
-		('config_size', 'uint64_t'),
-	], []),
-
-	('get_system_config', [
-		('config', 'void*', 'uint64_t'),
-		('config_size', 'uint64_t'),
-	], []),
-
-	('wait_system_config', [], [], ALLOW_INTERRUPTIONS),
-
-	#
-	# host process IDs
-	#
-	# Darling processes live in their own PID namespace. Protocols shared with
-	# host programs (e.g. EWMH's _NET_WM_PID) need the PID as the host sees it.
-	#
-
-	# the calling process's PID in the host's PID namespace
-	('host_pid', [], [
-		('host_pid', 'int32_t'),
-	]),
-
-	# the (namespaced) PID of the Darling process with the given host PID;
-	# fails with ESRCH for any other host process
-	('pid_for_host_pid', [
-		('host_pid', 'int32_t'),
-	], [
-		('pid', 'int32_t'),
-	]),
-
-	#
-	# platform identity
-	#
-	# `identity` points to a `dserver_platform_identity_t` (see rpc-supplement.h)
-	# and `identity_size` must be its size.
-	#
-
-	('set_platform_identity', [
-		('identity', 'const void*', 'uint64_t'),
-		('identity_size', 'uint64_t'),
-	], []),
-
-	('get_platform_identity', [
-		('identity', 'void*', 'uint64_t'),
-		('identity_size', 'uint64_t'),
-	], []),
-
-	#
-	# code signing
-	#
-	# See `dserver_cs_state_t` in rpc-supplement.h. `pid` 0 means the calling process.
-	#
-
-	# registers the image the calling process starts from (mldr calls this once per exec);
-	# darlingserver reads it itself. `image` may be -1 when it could not be opened.
-	# under the enforce policy, fails with EPERM when the process may not register (again).
-	('cs_register_image', [
-		('image', '@fd'),
-		('image_offset', 'uint64_t'),
-	], [
-		('flags', 'uint32_t'),
-	]),
-
-	# `state` points to a `dserver_cs_state_t` and `state_size` must be its size
-	('cs_get_state', [
-		('pid', 'int32_t'),
-		('state', 'void*', 'uint64_t'),
-		('state_size', 'uint64_t'),
-	], []),
-
-	# copies the (DER, if `der` is set) entitlements blob of a process, header included;
-	# `length` is its full length (0 if there is none). fails with ERANGE, after copying
-	# nothing, when the buffer is too small.
-	('cs_copy_entitlements', [
-		('pid', 'int32_t'),
-		('der', 'bool'),
-		('buffer', 'void*', 'uint64_t'),
-		('buffer_size', 'uint64_t'),
-	], [
-		('length', 'uint64_t'),
-	]),
-
-	# the `csops` operations that change flags; only some flags may be set, and fewer cleared.
-	# allowed for the process itself and for root; library validation (CS_REQUIRE_LV and
-	# CS_FORCED_LV) only for the process itself. returns the new flags.
-	('cs_update_flags', [
-		('pid', 'int32_t'),
-		('set_flags', 'uint32_t'),
-		('clear_flags', 'uint32_t'),
-	], [
-		('flags', 'uint32_t'),
-	]),
-
-	# records that the calling process called ptrace(PT_DENY_ATTACH)
-	('cs_deny_attach', [], []),
-
-	# verifies an image (a library dyld is about to map) without registering it; also says
-	# whether the calling process's library validation policy would accept it. `page_size_log2`
-	# is the CodeDirectory's hash page size (0 when there is none).
-	('cs_verify_image', [
-		('image', '@fd'),
-		('image_offset', 'uint64_t'),
-	], [
-		('status', 'uint32_t'),
-		('flags', 'uint32_t'),
-		('code_limit', 'uint64_t'),
-		('page_size_log2', 'uint32_t'),
-		('library_validation_ok', 'bool'),
-	]),
-
-	# records that the calling process applied a sandbox profile (`DSERVER_CS_SANDBOXED`);
-	# Darling enforces no sandbox, so this only changes what the process reports
-	('cs_mark_sandboxed', [], []),
-
-	# Append new calls to preserve existing wire call numbers. Let XNU
-	# validate the count and copy the result into the calling task.
-	('mach_generate_activity_id', [
-		('target', 'uint32_t'),
-		('count', 'int32_t'),
-		('activity_id', 'uint64_t*', 'uint64_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX),
-
-	# the LC_UUID of the main executable the process was started from (16 bytes, as
-	# `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO)` reports it in `p_uuid`). `set` is called by the
-	# loader about the image it loads; `get` reads another process's value (ESRCH when no
-	# such process; all zeros when the image has no LC_UUID).
-	('set_executable_uuid', [
-		('uuid', 'const void*', 'uint64_t'),
-	], []),
-
-	('get_executable_uuid', [
-		('pid', 'int32_t'),
-		('uuid', 'void*', 'uint64_t'),
-	], []),
-
-	#
-	# IOSurface service
-	#
-	# The surfaces IOSurface.framework shares between processes (see "IOSurface service" in
-	# rpc-supplement.h). A surface is named by the ID `iosurface_retain` returns.
-	#
-
-	# holds the surface whose shared memory object is `memory` for the calling process (once more
-	# if it already does) and returns its ID. a surface the service does not know yet gets
-	# `id_hint` if that is not 0 and not in use, or a new ID. `flags` (DSERVER_IOSURFACE_GLOBAL) and
-	# `counter_offset` apply to a new surface only; see rpc-supplement.h for the counter.
-	('iosurface_retain', [
-		('memory', '@fd'),
-		('id_hint', 'uint32_t'),
-		('flags', 'uint32_t'),
-		('counter_offset', 'uint32_t'),
-	], [
-		('surface_id', 'uint32_t'),
-	]),
-
-	# drops one hold of the calling process
-	('iosurface_release', [
-		('surface_id', 'uint32_t'),
-	], []),
-
-	# the shared memory object of a global surface, or of one the caller holds (ENOENT otherwise);
-	# the caller holds it only once it retains it through the descriptor
-	('iosurface_lookup', [
-		('surface_id', 'uint32_t'),
-	], [
-		('memory', '@fd'),
-	]),
-
-	# offers `buffer`, described by the `dserver_iosurface_gpu_buffer_t` at `info`, as the
-	# surface's GPU buffer. the first buffer offered is kept; the kept one is returned (as
-	# `published`, with its description written to `info`) and the caller counts as importing it.
-	('iosurface_publish_gpu_buffer', [
-		('surface_id', 'uint32_t'),
-		('buffer', '@fd'),
-		('info', 'void*', 'uint64_t'),
-		('info_size', 'uint64_t'),
-	], [
-		('published', '@fd'),
-	]),
-
-	# the surface's GPU buffer and its description (written to `info`); ENOENT if it has none
-	('iosurface_copy_gpu_buffer', [
-		('surface_id', 'uint32_t'),
-		('info', 'void*', 'uint64_t'),
-		('info_size', 'uint64_t'),
-	], [
-		('buffer', '@fd'),
-	]),
-
-	# records how the calling process uses the surface (DSERVER_IOSURFACE_USAGE_* bits, added to
-	# those recorded before)
-	('iosurface_set_usage', [
-		('surface_id', 'uint32_t'),
-		('usage', 'uint32_t'),
-	], []),
-
-	# the number of processes holding the surface, how many of them may read its memory, and
-	# DSERVER_IOSURFACE_STATE_* flags; ENOENT once no process holds it
-	('iosurface_get_state', [
-		('surface_id', 'uint32_t'),
-	], [
-		('holders', 'uint32_t'),
-		('memory_users', 'uint32_t'),
-		('flags', 'uint32_t'),
-	]),
-
-	#
-	# shared message queues (see darlingserver/mach-sq.h)
-	#
-
-	# gives the calling task its shared message queue region: `s_object` is mapped read-only by the task,
-	# `q_object` read-write; both are DSQ_S_SIZE/DSQ_Q_SIZE bytes. fails with EEXIST if it already has one
-	('mach_sq_attach', [], [
-		('s_object', '@fd'),
-		('q_object', '@fd'),
-	]),
-
-	# a receive-only mach_msg() on a port in shared-queue mode. the same as mach_msg_overwrite with
-	# MACH_RCV_MSG only, except that when the port's shared queue is empty and the receive would wait,
-	# it returns DSQ_RCV_WAIT_LOCALLY at once so that the task waits for the queue itself
-	('mach_msg_sq_receive', [
-		('msg', 'void*', 'uint64_t'),
-		('option', 'int32_t'),
-		('rcv_size', 'uint32_t'),
-		('rcv_name', 'uint32_t'),
-		('timeout', 'uint32_t'),
-	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
-	# another process's guest credentials (the uid/gid of its audit token), as XNU
-	# reports them per process in proc_pidinfo and KERN_PROC. appended so existing
-	# call numbers stay stable
-	('process_uidgid', [
-		('pid', 'int32_t'),
-	], [
-		('uid', 'int32_t'),
-		('gid', 'int32_t'),
-	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
@@ -1680,8 +1336,8 @@ for call in calls:
 				fd_index += 1
 
 			# On recent versions of clang, the compiler will throw out an error if there is
-			# a mismatch with certain integer types.
-			if len(param) > 2:
+			# a mismatch with certain integer types. 
+			if len(param) > 2: 
 				val = "(" + param[2] + ")" + val
 
 			library_source.write("\t\t\t." + param_name + " = " + val + ",\n")
@@ -1800,14 +1456,12 @@ for call in calls:
 	library_source.write("\t}\n\n")
 
 	library_source.write("retry_receive:\n")
-	# Darling: a pushed unknown reply's recvmsg shrank msg_controllen; restore it before receiving again
-	library_source.write("\treplymsg.msg_controllen = sizeof(controlbuf);\n")
 	library_source.write("\tlong_status = dserver_rpc_hooks_receive_message(server_socket, &replymsg);\n\n")
 
 	library_source.write("\tif (long_status == dserver_rpc_hooks_get_interrupt_status()) {\n")
 	library_source.write("\t\tgoto retry_receive;\n")
 	library_source.write("\t}\n\n")
-
+	
 	library_source.write("\tif (long_status < 0) {\n")
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
 		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
@@ -1855,8 +1509,6 @@ for call in calls:
 			library_source.write("\t\t++valid_fd_count;\n")
 			library_source.write("\t}\n")
 
-		# the indices come from the reply body, so they must be checked against the descriptors that were received
-		bad_index_condition = " || ".join("reply_msg.reply.body." + param[0] + " >= valid_fd_count" for param in reply_parameters if is_fd(param))
 		library_source.write(textwrap.indent(textwrap.dedent("""\
 			if (valid_fd_count > 0) {
 				dserver_rpc_hooks_cmsghdr_t* reply_cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(&replymsg);
@@ -1864,12 +1516,6 @@ for call in calls:
 					return dserver_rpc_hooks_get_bad_message_status();
 				}
 				dserver_rpc_hooks_memcpy(fds, DSERVER_RPC_HOOKS_CMSG_DATA(reply_cmsg), sizeof(int) * valid_fd_count);
-				if (""" + bad_index_condition + """) {
-					for (int fd_index = 0; fd_index < valid_fd_count; ++fd_index) {
-						dserver_rpc_hooks_close_fd(fds[fd_index]);
-					}
-					return dserver_rpc_hooks_get_bad_message_status();
-				}
 			}
 			"""), '\t'))
 

@@ -67,17 +67,8 @@ typedef enum e_waitq_lock_state {
 		#define WQ_OPAQUE_SIZE   32
 		#define WQS_OPAQUE_SIZE  48
 	#else
-		#ifdef __DARLING__
-			#undef WQ_OPAQUE_ALIGN
-			#undef WQS_OPAQUE_ALIGN
-			#define WQ_OPAQUE_ALIGN   8
-			#define WQS_OPAQUE_ALIGN  8
-			#define WQ_OPAQUE_SIZE   72
-			#define WQS_OPAQUE_SIZE  88
-		#else
-			#define WQ_OPAQUE_SIZE   40
-			#define WQS_OPAQUE_SIZE  56
-		#endif
+		#define WQ_OPAQUE_SIZE   40
+		#define WQS_OPAQUE_SIZE  56
 	#endif
 #elif __x86_64__
 	#define WQ_OPAQUE_ALIGN   8

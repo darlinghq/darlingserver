@@ -18,8 +18,9 @@
  */
 
 #include <cstdint>
-#include <algorithm>
+#include <cstdlib>
 #include <darlingserver/server.hpp>
+#include "server-spin.hpp"
 #include <sys/socket.h>
 #include <stdexcept>
 #include <errno.h>
@@ -36,19 +37,22 @@
 #include <darlingserver/duct-tape.h>
 #include <sys/timerfd.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
-#include <linux/futex.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <sys/wait.h>
 
 #include <darlingserver/logging.hpp>
-#include <darlingserver/code-signing.hpp>
-#include <darlingserver/system-config.hpp>
 
 static DarlingServer::Server* sharedInstancePointer = nullptr;
-static DarlingServer::Log serverLog("server");
-static DarlingServer::Log codeSigningLog("codesign");
+
+static inline void serverSpinHint() {
+#if defined(__i386__) || defined(__x86_64__)
+	__asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield" ::: "memory");
+#else
+	std::this_thread::yield();
+#endif
+}
 
 struct DTapeHooks {
 	static void dtape_hook_thread_suspend(void* thread_context, dtape_thread_continuation_callback_f continuationCallback, void* continuationContext, libsimple_lock_t* unlockMe) {
@@ -123,27 +127,8 @@ struct DTapeHooks {
 		}
 	};
 
-	static DarlingServer::Log& dtapeLog() {
-		static DarlingServer::Log log("dtape");
-		return log;
-	};
-
-	static bool dtape_hook_log_enabled(dtape_log_level_t level) {
-		switch (level) {
-			case dtape_log_level_debug:
-				return dtapeLog().enabled(DarlingServer::Log::Type::Debug);
-			case dtape_log_level_info:
-				return dtapeLog().enabled(DarlingServer::Log::Type::Info);
-			case dtape_log_level_warning:
-				return dtapeLog().enabled(DarlingServer::Log::Type::Warning);
-			case dtape_log_level_error:
-			default:
-				return dtapeLog().enabled(DarlingServer::Log::Type::Error);
-		}
-	};
-
 	static void dtape_hook_log(dtape_log_level_t level, const char* message) {
-		const auto& log = dtapeLog();
+		static const auto log = DarlingServer::Log("dtape");
 		auto process = DarlingServer::Process::currentProcess();
 		auto thread = DarlingServer::Thread::currentThread();
 		pid_t pid = process ? process->id() : -1;
@@ -227,10 +212,6 @@ struct DTapeHooks {
 		return static_cast<dtape_thread_state_t>(static_cast<DarlingServer::Thread*>(thread_context)->getRunState());
 	};
 
-	static bool dtape_hook_thread_get_stats(void* thread_context, char* name, size_t name_size, uint64_t* user_time_ns, uint64_t* system_time_ns) {
-		return static_cast<DarlingServer::Thread*>(thread_context)->getStats(name, name_size, *user_time_ns, *system_time_ns);
-	};
-
 	static int dtape_hook_thread_send_signal(void* thread_context, int signal) {
 		try {
 			static_cast<DarlingServer::Thread*>(thread_context)->sendSignal(signal);
@@ -267,24 +248,6 @@ struct DTapeHooks {
 		DarlingServer::Thread::currentThread()->_bsdReturnValue = retval;
 	};
 
-	static bool dtape_hook_current_thread_take_s2c_interrupted(void) {
-		auto thread = DarlingServer::Thread::currentThread();
-		if (!thread) {
-			return false;
-		}
-		bool interrupted = thread->_s2cInterrupted;
-		thread->_s2cInterrupted = false;
-		return interrupted;
-	};
-
-	static uintptr_t dtape_hook_current_thread_take_stale_mapping(size_t length) {
-		auto thread = DarlingServer::Thread::currentThread();
-		if (!thread) {
-			return 0;
-		}
-		return thread->_takeReusableStaleMapping(length);
-	};
-
 	static bool dtape_hook_task_read_memory(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length) {
 		return static_cast<DarlingServer::Process*>(task_context)->readMemory(remote_address, local_buffer, length);
 	};
@@ -319,68 +282,12 @@ struct DTapeHooks {
 		return process->_dtapeTask;
 	};
 
-	static size_t dtape_hook_task_list(dtape_task_t** tasks, size_t capacity) {
-		auto processes = DarlingServer::processRegistry().copyEntries();
-		// the registry is unordered; the creation order is the eternal ID order
-		std::sort(processes.begin(), processes.end(), [](const auto& a, const auto& b) {
-			return a->eternalID() < b->eternalID();
-		});
-		size_t count = 0;
-		for (const auto& process: processes) {
-			if (!process->_dtapeTask) {
-				continue;
-			}
-			if (count < capacity) {
-				dtape_task_retain(process->_dtapeTask);
-				tasks[count] = process->_dtapeTask;
-			}
-			++count;
-		}
-		return count;
-	};
-
-	static bool dtape_hook_task_get_cpu_times(void* task_context, dtape_task_cpu_times_t* cpu_times) {
-		DarlingServer::Process::CPUTimes times;
-		if (!static_cast<DarlingServer::Process*>(task_context)->cpuTimes(times)) {
-			return false;
-		}
-		cpu_times->terminated_user_ns = times.terminatedUserNs;
-		cpu_times->terminated_system_ns = times.terminatedSystemNs;
-		cpu_times->live_user_ns = times.liveUserNs;
-		cpu_times->live_system_ns = times.liveSystemNs;
-		return true;
-	};
-
-	static bool dtape_hook_task_get_event_counts(void* task_context, dtape_task_event_counts_t* event_counts) {
-		DarlingServer::Process::EventCounts counts;
-		if (!static_cast<DarlingServer::Process*>(task_context)->eventCounts(counts)) {
-			return false;
-		}
-		event_counts->faults = counts.faults;
-		event_counts->pageins = counts.pageins;
-		event_counts->context_switches = counts.contextSwitches;
-		return true;
-	};
-
-	static bool dtape_hook_task_get_memory_info(void* task_context, dtape_memory_info_t* memory_info) {
-		DarlingServer::Process::MemoryInfo info;
-		try {
-			info = static_cast<DarlingServer::Process*>(task_context)->memoryInfo();
-		} catch (const std::system_error&) {
-			// the process has died (or is dying)
-			return false;
-		}
+	static void dtape_hook_task_get_memory_info(void* task_context, dtape_memory_info_t* memory_info) {
+		auto info = static_cast<DarlingServer::Process*>(task_context)->memoryInfo();
 		memory_info->virtual_size = info.virtualSize;
 		memory_info->resident_size = info.residentSize;
 		memory_info->page_size = info.pageSize;
 		memory_info->region_count = info.regionCount;
-		memory_info->resident_size_peak = info.residentSizePeak;
-		memory_info->internal_size = info.internalSize;
-		memory_info->external_size = info.externalSize;
-		memory_info->swapped_size = info.swappedSize;
-		memory_info->phys_footprint = info.physFootprint;
-		memory_info->phys_footprint_peak = info.physFootprintPeak;
-		return true;
 	};
 
 	static bool dtape_hook_task_get_memory_region_info(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info) {
@@ -390,8 +297,6 @@ struct DTapeHooks {
 			memory_region_info->start_address = info.startAddress;
 			memory_region_info->page_count = info.pageCount;
 			memory_region_info->map_offset = info.mapOffset;
-			memory_region_info->device = info.device;
-			memory_region_info->inode = info.inode;
 			protection = info.protection;
 			memory_region_info->shared = info.shared;
 		} catch (...) {
@@ -429,18 +334,6 @@ struct DTapeHooks {
 		}
 	};
 
-	// the device and inode that identify the file behind a descriptor, in the same form
-	// as the `device` and `inode` of dtape_memory_region_info_t
-	static bool dtape_hook_fd_identity(int fd, uint64_t* device, uint64_t* inode) {
-		struct stat st;
-		if (fstat(fd, &st) < 0) {
-			return false;
-		}
-		*device = ((uint64_t)major(st.st_dev) << 32) | minor(st.st_dev);
-		*inode = st.st_ino;
-		return true;
-	};
-
 	static uintptr_t dtape_hook_task_map_file(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags) {
 		try {
 			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
@@ -451,14 +344,6 @@ struct DTapeHooks {
 
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
 		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
-	};
-
-	static bool dtape_hook_task_get_region_residency(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages) {
-		try {
-			return static_cast<DarlingServer::Process*>(task_context)->regionResidency(start_address, *private_pages, *shared_pages);
-		} catch (...) {
-			return false;
-		}
 	};
 
 	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
@@ -479,8 +364,8 @@ struct DTapeHooks {
 		}
 	};
 
-	static void dtape_hook_task_context_dispose(void* task_context, dtape_task_t* task) {
-		static_cast<DarlingServer::Process*>(task_context)->_dispose(task);
+	static void dtape_hook_task_context_dispose(void* task_context) {
+		static_cast<DarlingServer::Process*>(task_context)->_dispose();
 	};
 
 	static dtape_eternal_id_t dtape_hook_task_eternal_id(void* task_context) {
@@ -488,52 +373,6 @@ struct DTapeHooks {
 			return DarlingServer::EternalIDInvalid;
 		}
 		return static_cast<DarlingServer::Process*>(task_context)->eternalID();
-	};
-
-	static void dtape_hook_sq_futex_wake(void* address, int count) {
-		// the region is a shared memfd mapping, so the wake is a shared (not private) futex operation
-		syscall(SYS_futex, address, FUTEX_WAKE, count, nullptr, nullptr, 0);
-	};
-
-	static void dtape_hook_sq_region_release(void* s_map, size_t s_size, void* q_map, size_t q_size) {
-		munmap(s_map, s_size);
-		munmap(q_map, q_size);
-	};
-
-	static bool dtape_hook_task_port_allowed(void* caller_task_context, void* target_task_context, dtape_task_port_flavor_t flavor) {
-		using namespace DarlingServer::CodeSigning;
-
-		auto caller = static_cast<DarlingServer::Process*>(caller_task_context);
-		auto target = static_cast<DarlingServer::Process*>(target_task_context);
-
-		if (!caller || !target) {
-			return true;
-		}
-
-		PortFlavor portFlavor = PortFlavor::Control;
-		switch (flavor) {
-			case dtape_task_port_flavor_name:    portFlavor = PortFlavor::Name; break;
-			case dtape_task_port_flavor_inspect: portFlavor = PortFlavor::Inspect; break;
-			case dtape_task_port_flavor_read:    portFlavor = PortFlavor::Read; break;
-			case dtape_task_port_flavor_control: portFlavor = PortFlavor::Control; break;
-		}
-
-		auto state = target->codeSigningState();
-		if (state.code_signing_policy == dserver_code_signing_policy_off) {
-			return true;
-		}
-
-		bool isSelf = (caller == target);
-		auto csr = DarlingServer::SystemConfig::sharedInstance().current().csr_active_config;
-		auto verdict = applyPolicy(state.code_signing_policy, taskPortRule(isSelf, isSelf ? 0 : caller->guestUID(), isSelf ? 0 : target->guestUID(), state, portFlavor, csr));
-
-		if (verdict == Verdict::Denied) {
-			codeSigningLog.warning() << "task_for_pid (flavor " << static_cast<int>(flavor) << ") by " << *caller << " for " << *target << " denied" << codeSigningLog.endLog;
-		} else if (verdict == Verdict::WouldDeny) {
-			codeSigningLog.info() << "task_for_pid (flavor " << static_cast<int>(flavor) << ") by " << *caller << " for " << *target << " would be denied under enforcement" << codeSigningLog.endLog;
-		}
-
-		return verdict != Verdict::Denied;
 	};
 
 #if DSERVER_EXTENDED_DEBUG
@@ -565,7 +404,6 @@ struct DTapeHooks {
 		.timer_arm = dtape_hook_timer_arm,
 
 		.log = dtape_hook_log,
-		.log_enabled = dtape_hook_log_enabled,
 		.get_load_info = dtape_hook_get_load_info,
 
 		.thread_suspend = dtape_hook_thread_suspend,
@@ -578,7 +416,6 @@ struct DTapeHooks {
 		.thread_lookup = dtape_hook_thread_lookup,
 		.thread_lookup_eternal = dtape_hook_thread_lookup_eternal,
 		.thread_get_state = dtape_hook_thread_get_state,
-		.thread_get_stats = dtape_hook_thread_get_stats,
 		.thread_send_signal = dtape_hook_thread_send_signal,
 		.thread_context_dispose = dtape_hook_thread_context_dispose,
 		.thread_eternal_id = dtape_hook_thread_eternal_id,
@@ -587,32 +424,21 @@ struct DTapeHooks {
 		.current_thread_interrupt_enable = dtape_hook_current_thread_interrupt_enable,
 		.current_thread_syscall_return = dtape_hook_current_thread_syscall_return,
 		.current_thread_set_bsd_retval = dtape_hook_current_thread_set_bsd_retval,
-		.current_thread_take_s2c_interrupted = dtape_hook_current_thread_take_s2c_interrupted,
-		.current_thread_take_stale_mapping = dtape_hook_current_thread_take_stale_mapping,
 
 		.task_read_memory = dtape_hook_task_read_memory,
 		.task_write_memory = dtape_hook_task_write_memory,
 		.task_lookup = dtape_hook_task_lookup,
 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
-		.task_list = dtape_hook_task_list,
 		.task_get_memory_info = dtape_hook_task_get_memory_info,
-		.task_get_cpu_times = dtape_hook_task_get_cpu_times,
-		.task_get_event_counts = dtape_hook_task_get_event_counts,
 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
 		.task_allocate_pages = dtape_hook_task_allocate_pages,
 		.task_free_pages = dtape_hook_task_free_pages,
 		.task_map_file = dtape_hook_task_map_file,
-		.fd_identity = dtape_hook_fd_identity,
 		.task_get_next_region = dtape_hook_task_get_next_region,
-		.task_get_region_residency = dtape_hook_task_get_region_residency,
 		.task_change_protection = dtape_hook_task_change_protection,
 		.task_sync_memory = dtape_hook_task_sync_memory,
 		.task_context_dispose = dtape_hook_task_context_dispose,
 		.task_eternal_id = dtape_hook_task_eternal_id,
-		.task_port_allowed = dtape_hook_task_port_allowed,
-
-		.sq_futex_wake = dtape_hook_sq_futex_wake,
-		.sq_region_release = dtape_hook_sq_region_release,
 
 #if DSERVER_EXTENDED_DEBUG
 		.task_register_name = dtape_hook_task_register_name,
@@ -623,9 +449,6 @@ struct DTapeHooks {
 #endif
 	};
 };
-
-// set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
-static thread_local bool runningInline = false;
 
 DarlingServer::Server::Server(std::string prefix):
 	_prefix(prefix),
@@ -655,11 +478,6 @@ DarlingServer::Server::Server(std::string prefix):
 
 	if (bind(_listenerSocket, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to bind socket");
-	}
-
-	// the mode bind() gives the socket depends on the inherited umask (or a default ACL on the prefix)
-	if (chmod(_socketPath.c_str(), 0600) != 0) {
-		throw std::system_error(errno, std::generic_category(), "Failed to set socket permissions");
 	}
 
 	_wakeupFD = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -692,9 +510,6 @@ DarlingServer::Server::Server(std::string prefix):
 		// if it does, that means the main loop has been waiting a LONG time for the listener socket to become writable again.
 		// in that case, we don't really care if the eventfd is being incremented; we can't send anything anyways.
 		// once the socket becomes writable again, the eventfd will be monitored again.
-		if (runningInline) {
-			return;
-		}
 		eventfd_write(_wakeupFD, 1);
 	});
 
@@ -718,79 +533,7 @@ DarlingServer::Server::~Server() {
 	unlink(_socketPath.c_str());
 };
 
-static uint64_t monotonicNs() {
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-};
-
-#ifndef DSERVER_SPIN_US_DEFAULT
-	#define DSERVER_SPIN_US_DEFAULT 20
-#endif
-
-// the gap that enters the moving average is capped at this many spin windows, so one long pause does not keep the
-// server from looking for long once calls come close together again
-static constexpr uint64_t spinGapCapWindows = 4;
-// how many looks in a row may find no call before the server stops looking
-static constexpr unsigned int spinMissLimit = 8;
-// how many calls in a row must come within the spin window before a server that stopped looking starts again
-static constexpr unsigned int spinCloseCallsToResume = 4;
-
-// a hint to the CPU that this is a spin-wait loop (gives a sibling hardware thread most of the core)
-static inline void spinHint() {
-#if defined(__x86_64__) || defined(__i386__)
-	__builtin_ia32_pause();
-#elif defined(__aarch64__)
-	__asm__ __volatile__("yield");
-#endif
-};
-
-void DarlingServer::Server::_noteCallForSpin(uint64_t arrivalNs) {
-	const uint64_t gap = arrivalNs - _lastCallNs;
-	const uint64_t cap = _spinNs * spinGapCapWindows;
-	const uint64_t cappedGap = (gap < cap) ? gap : cap;
-
-	// moving average with a weight of 1/4 for the newest gap
-	_gapAverageNs = _gapAverageNs - _gapAverageNs / 4 + cappedGap / 4;
-
-	if (_spinArmed) {
-		// this call came while the server was looking for it
-		_spinMisses = 0;
-	}
-
-	if (gap < _spinNs) {
-		if (_closeCalls < spinCloseCallsToResume) {
-			++_closeCalls;
-		}
-	} else {
-		_closeCalls = 0;
-	}
-
-	if (_spinBackedOff && _closeCalls >= spinCloseCallsToResume) {
-		_spinBackedOff = false;
-		_spinMisses = 0;
-	}
-
-	_lastCallNs = monotonicNs();
-	_spinArmed = !_spinBackedOff && _gapAverageNs < _spinNs;
-};
-
 void DarlingServer::Server::start() {
-	{
-		const char* spin = getenv("DSERVER_SPIN_US");
-		unsigned long us = DSERVER_SPIN_US_DEFAULT;
-		if (spin && *spin) {
-			char* end = nullptr;
-			unsigned long v = strtoul(spin, &end, 10);
-			if (end && *end == '\0' && v <= 1000) {
-				us = v;
-			}
-		}
-		_spinNs = us * 1000;
-		// no calls yet: start as after a long pause
-		_gapAverageNs = _spinNs * spinGapCapWindows;
-	}
-
 	Thread::interruptDisable();
 	dtape_init(&DTapeHooks::dtape_hooks);
 	Thread::interruptEnable();
@@ -801,87 +544,41 @@ void DarlingServer::Server::start() {
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
 
+	SpinPolicy spinPolicy(parseSpinIntervalUs(std::getenv("DSERVER_SPIN_US")));
+
 	while (true) {
 		if (_canRead) {
-			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
 			_canRead = _inbox.receiveMany(_listenerSocket);
 
-			bool gotCall = false;
 			while (auto msg = _inbox.pop()) {
-				gotCall = true;
 				// TODO: this could be done concurrently
-				auto senderPid = msg->pid();
-				std::shared_ptr<DarlingServer::Call> call;
-				try {
-					call = DarlingServer::Call::callFromMessage(std::move(*msg));
-				} catch (const std::exception& e) {
-					serverLog.warning() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
-					continue;
-				}
+				auto call = DarlingServer::Call::callFromMessage(std::move(*msg));
 				if (call) {
-					auto thread = call->thread();
-					runningInline = true;
-					bool ranInline = _workQueue.tryRunInline(thread);
-					runningInline = false;
-					if (!ranInline) {
-						_workQueue.push(std::move(thread));
-					}
+					_workQueue.push(call->thread());
 				}
-			}
-			if (gotCall && _spinNs) {
-				_noteCallForSpin(arrivalNs);
 			}
 		}
 
-		// reset the eventfd by reading from it (only needed once it has fired; it is one-shot, so a fired eventfd is no longer armed)
-		if (!_wakeupArmed) {
-			eventfd_t value;
-			eventfd_read(_wakeupFD, &value);
-		}
+		// reset the eventfd by reading from it
+		eventfd_t value;
+		eventfd_read(_wakeupFD, &value);
 
 		if (_canWrite) {
 			_canWrite = _outbox.sendMany(_listenerSocket);
 		}
 
-		// the eventfd is only watched while we can write; avoid the syscall when that hasn't changed
-		if (_wakeupArmed != _canWrite) {
-			struct epoll_event settings;
-			settings.data.ptr = &_wakeupFD;
-			settings.events = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
+		struct epoll_event settings;
+		settings.data.ptr = &_wakeupFD;
+		settings.events = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
 
-			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
-				throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
-			}
-
-			_wakeupArmed = _canWrite;
+		if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
+			throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
 		}
 
 		struct epoll_event events[16];
-
-		// right after a call that came close to the previous ones, look for the next one without sleeping (see _spinNs)
-		bool spinning = false;
-		if (_spinArmed) {
-			if (monotonicNs() - _lastCallNs < _spinNs) {
-				spinning = true;
-			} else {
-				// the window passed without a call
-				_spinArmed = false;
-				if (++_spinMisses >= spinMissLimit) {
-					_spinBackedOff = true;
-				}
-			}
-		}
-
-		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : -1);
-
-		if (ret == 0 && spinning) {
-			// about 0.4 us between looks on x86: fewer syscalls, and the core's other hardware thread (often the
-			// client that will call next) keeps most of its time
-			for (int i = 0; i < 32; i++) {
-				spinHint();
-			}
-			continue;
-		}
+		int waitTimeout = spinPolicy.shouldPoll(SpinPolicy::Clock::now()) ? 0 : -1;
+		int ret = epoll_wait(_epollFD, events, 16, waitTimeout);
+		const bool spinEmptyPoll = ret == 0 && waitTimeout == 0;
 
 		if (ret < 0) {
 			if (errno == EINTR) {
@@ -897,14 +594,13 @@ void DarlingServer::Server::start() {
 			if (event->data.ptr == this) {
 				if (event->events & EPOLLIN) {
 					_canRead = true;
+					spinPolicy.listenerBecameReadable(SpinPolicy::Clock::now());
 				}
 
 				if (event->events & EPOLLOUT) {
 					_canWrite = true;
 				}
 			} else if (event->data.ptr == &_wakeupFD) {
-				// one-shot: the kernel disarmed it when it reported the event
-				_wakeupArmed = false;
 				// we allow the loop to go back to the top and try to send some messages
 				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
 			} else if (event->data.ptr == &_timerFD) {
@@ -968,6 +664,13 @@ void DarlingServer::Server::start() {
 		_monitorsLock.lock();
 		_monitorsWaitingToDie.clear();
 		_monitorsLock.unlock();
+
+		if (spinEmptyPoll) {
+			auto now = SpinPolicy::Clock::now();
+			spinPolicy.emptyPoll(now);
+			if (spinPolicy.shouldPoll(now))
+				serverSpinHint();
+		}
 	}
 
 	// shouldn't ever be reached (exiting the main loop would be an error), but just in case
@@ -1009,67 +712,67 @@ void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
 	_workQueue.push(thread);
 };
 
-static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors) {
-	if (monitors.size() < monitors.capacity()) {
-		return;
-	}
-	const auto capacity = monitors.capacity();
-	const auto maximum = monitors.max_size();
-	if (capacity == maximum) {
-		throw std::length_error("Monitor registry capacity exhausted");
-	}
-	// Grow geometrically without overflowing size_t or exceeding max_size.
-	const auto next = capacity == 0 ? 1 : capacity <= maximum / 2 ? capacity * 2 : maximum;
-	monitors.reserve(next);
-};
-
 void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
-	std::unique_lock registryLock(_monitorsLock);
-	if (std::find(_monitors.begin(), _monitors.end(), monitor) != _monitors.end()) {
+	bool valid = true;
+
+	_monitorsLock.lock();
+	for (size_t i = 0; i < _monitors.size(); ++i) {
+		if (_monitors[i].get() == monitor.get()) {
+			valid = false;
+			break;
+		}
+	}
+
+	if (!valid) {
+		_monitorsLock.unlock();
 		return;
 	}
 
-	// Keep the established registry -> monitor lock order. Reserve before
-	// epoll changes state; a failed allocation must leave no registration.
-	std::unique_lock monitorLock(monitor->_lock);
-	reserveMonitorSlot(_monitors);
-
-	struct epoll_event settings{};
+	monitor->_lock.lock();
+	struct epoll_event settings;
 	settings.data.ptr = monitor.get();
 	settings.events = monitor->_events;
 
 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, monitor->_fd->fd(), &settings) < 0) {
+		monitor->_lock.unlock();
+		_monitorsLock.unlock();
 		throw std::system_error(errno, std::generic_category(), "Failed to add descriptor to epoll context");
 	}
 
-	// Capacity is available and shared_ptr copying does not throw, so ownership
-	// can now be published without another allocation.
-	_monitors.push_back(monitor);
 	monitor->_server = this;
+
+	monitor->_lock.unlock();
+
+	_monitors.push_back(monitor);
+
+	_monitorsLock.unlock();
 };
 
 void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
-	{
-		std::unique_lock registryLock(_monitorsLock);
-		auto position = std::find(_monitors.begin(), _monitors.end(), monitor);
-		if (position == _monitors.end()) {
-			return;
-		}
+	bool valid = false;
 
-		std::unique_lock monitorLock(monitor->_lock);
-		// Deferred ownership is necessary for raw event pointers already
-		// returned by epoll_wait. Make its only allocation before epoll DEL.
-		reserveMonitorSlot(_monitorsWaitingToDie);
-		if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
-			throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
+	_monitorsLock.lock();
+	for (size_t i = 0; i < _monitors.size(); ++i) {
+		if (_monitors[i].get() == monitor.get()) {
+			valid = true;
+			_monitorsWaitingToDie.push_back(monitor);
+			_monitors.erase(_monitors.begin() + i);
+			break;
 		}
-
-		// No allocation follows the native change: shared_ptr copy/move and
-		// destruction are nonthrowing. Preserve the existing batch boundary.
-		_monitorsWaitingToDie.push_back(monitor);
-		_monitors.erase(position);
-		monitor->_server = nullptr;
 	}
+
+	if (!valid) {
+		_monitorsLock.unlock();
+		return;
+	}
+
+	if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
+	}
+
+	monitor->_server = nullptr;
+
+	_monitorsLock.unlock();
 
 	// force an event loop wakeup (so the removal can be finalized as soon as possible)
 	eventfd_write(_wakeupFD, 1);
@@ -1136,12 +839,5 @@ std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
 };
 
 void DarlingServer::Server::sendMessage(Message&& message) {
-	// send it from this thread instead of waking the main loop for it; the main loop is only woken (through the
-	// outbox's notification callback) when the socket is full, and then sends the rest once it is writable again
-	try {
-		_outbox.pushAndSend(std::move(message), _listenerSocket);
-	} catch (const std::system_error&) {
-		// the messages stay in the outbox and the main loop has been notified: its sendMany() reports the error,
-		// as it did before replies were sent from here
-	}
+	_outbox.push(std::move(message));
 };
