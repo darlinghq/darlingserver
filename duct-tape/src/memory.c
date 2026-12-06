@@ -1358,7 +1358,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 			}
 		}
 		if (kr == KERN_SUCCESS && map_prot != prot &&
-		    !dtape_hooks->task_change_protection(target_map->dtape_task->context, mapped, page_count, prot)) {
+		    !dtape_hooks->task_change_protection(target_map->dtape_task->context, mapped, page_count, prot, false)) {
 			kr = KERN_FAILURE;
 		}
 		if (kr != KERN_SUCCESS) {
@@ -1478,7 +1478,14 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 		prot |= PROT_EXEC;
 	}
 
-	if (!dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot)) {
+	// Another task applies the protection itself: one of its threads does it for darlingserver, and goes on running
+	// code meanwhile (its way back from that request), as its other threads may; on macOS, the kernel applies it. A
+	// debugger that makes code writable to plant or remove a breakpoint, and executable again afterwards, would take
+	// away the execute permission of code the task runs before the debugger is done, which it cannot survive. So
+	// pages of another task that are executable now stay executable; the write permission is what the debugger needs.
+	const bool keep_executable = map != current_map();
+
+	if (!dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot, keep_executable)) {
 		return KERN_FAILURE;
 	}
 
@@ -2017,7 +2024,7 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
 			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
 			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC) &&
-			    !dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot))
+			    !dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot, false))
 				uniform = false; /* could not tighten: fall back, leave it rwx */
 		}
 		*max_protection = VM_PROT_ALL;
