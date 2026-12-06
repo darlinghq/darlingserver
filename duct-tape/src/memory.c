@@ -1358,7 +1358,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 			}
 		}
 		if (kr == KERN_SUCCESS && map_prot != prot &&
-		    !dtape_hooks->task_change_protection(target_map->dtape_task->context, mapped, page_count, prot, false)) {
+		    dtape_hooks->task_change_protection(target_map->dtape_task->context, mapped, page_count, prot, false) != 0) {
 			kr = KERN_FAILURE;
 		}
 		if (kr != KERN_SUCCESS) {
@@ -1485,7 +1485,12 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 	// pages of another task that are executable now stay executable; the write permission is what the debugger needs.
 	const bool keep_executable = map != current_map();
 
-	if (!dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot, keep_executable)) {
+	int error = dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot, keep_executable);
+	if (error == 3 /* Linux ESRCH */) {
+		// the task died (also while the call was under way): what a message to a dead task's port gets on macOS
+		return MACH_SEND_INVALID_DEST;
+	}
+	if (error != 0) {
 		return KERN_FAILURE;
 	}
 
@@ -2024,7 +2029,7 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
 			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
 			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC) &&
-			    !dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot, false))
+			    dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot, false) != 0)
 				uniform = false; /* could not tighten: fall back, leave it rwx */
 		}
 		*max_protection = VM_PROT_ALL;

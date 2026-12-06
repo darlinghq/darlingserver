@@ -148,6 +148,11 @@ namespace DarlingServer {
 		bool _handlingInterruptedCall = false;
 		dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
 		dtape_semaphore_t* _s2cInterruptExitSemaphore = nullptr;
+		// S2C calls on this thread (and wake-ups of their waits) under way; the S2C semaphores are not destroyed while
+		// there are any (see `_s2cPin()`); guarded by `_rwlock`
+		size_t _s2cPins = 0;
+		// the thread was released: its S2C semaphores are destroyed when the last pin goes; guarded by `_rwlock`
+		bool _s2cRetired = false;
 		bool _deferReplyForS2C = false;
 		std::optional<Message> _deferredReply = std::nullopt;
 
@@ -173,6 +178,12 @@ namespace DarlingServer {
 		friend struct ::DTapeHooks;
 
 		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength = 0, bool staleMappingReusable = false);
+		std::optional<Message> _s2cPerformPinned(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable);
+		bool _s2cPin(bool evenIfDead);
+		void _s2cUnpin();
+		void _s2cRetire();
+		void _s2cWakeForDeath();
+		bool _s2cFailIfDead(dtape_semaphore_t* wokenFrom, bool holdsPerformToken, int& outErrno);
 		void _s2cNoteStaleMapping(const Message& staleReply, size_t length, bool reusable);
 		void _s2cUndoStaleMappings();
 		uintptr_t _takeReusableStaleMapping(size_t length);
