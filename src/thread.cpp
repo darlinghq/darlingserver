@@ -25,10 +25,6 @@
 #include <darlingserver/logging.hpp>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
-#include <cstring>
-#include <cstdlib>
-#include <unistd.h>
 
 #include <sys/mman.h>
 #include <signal.h>
@@ -47,41 +43,10 @@
 #include <assert.h>
 
 #include <limits>
-#include <utility>
 #include <sys/ptrace.h>
 #include <sys/user.h>
 #include <sys/wait.h>
-#if defined(__ANDROID__) || defined(__BIONIC__)
-extern "C" {
-int darling_libucontext_getcontext(ucontext_t*) __asm__("libucontext_getcontext");
-int darling_libucontext_setcontext(const ucontext_t*) __asm__("libucontext_setcontext");
-int darling_libucontext_swapcontext(ucontext_t*, const ucontext_t*) __asm__("libucontext_swapcontext");
-void darling_libucontext_makecontext(ucontext_t*, void (*)(), int, ...) __asm__("libucontext_makecontext");
-}
-#define getcontext(u) darling_libucontext_getcontext(u)
-#if defined(__aarch64__)
-static inline void darling_dserver_makecontext_arm64(ucontext_t* ucp, void (*func)(), ...) {
-	uintptr_t* sp = (uintptr_t*)((uintptr_t)ucp->uc_stack.ss_sp + ucp->uc_stack.ss_size);
-	sp = (uintptr_t*)((uintptr_t)sp & -16L);
-	ucp->uc_mcontext.sp = (uintptr_t)sp;
-	ucp->uc_mcontext.pc = (uintptr_t)func;
-	ucp->uc_mcontext.regs[0] = 0;
-	ucp->uc_mcontext.regs[19] = (uintptr_t)ucp->uc_link;
-	ucp->uc_mcontext.regs[29] = 0;
-	ucp->uc_mcontext.regs[30] = 0;
-}
-#define makecontext(u, fn, ...) darling_dserver_makecontext_arm64(u, (void(*)())fn, __VA_ARGS__)
-#else
-#define makecontext(u, fn, ...) darling_libucontext_makecontext(u, (void(*)())fn, __VA_ARGS__)
-#endif
-#define setcontext(u) darling_libucontext_setcontext(u)
-#define swapcontext(ou, nu) darling_libucontext_swapcontext(ou, nu)
-#endif
 #include <vector>
-#if defined(__aarch64__)
-#include <sys/uio.h>
-#include <elf.h>
-#endif
 
 // 64KiB should be enough for us
 #define THREAD_STACK_SIZE (64 * 1024ULL)
@@ -90,6 +55,9 @@ static inline void darling_dserver_makecontext_arm64(ucontext_t* ucp, void (*fun
 
 static thread_local std::shared_ptr<DarlingServer::Thread> currentThreadVar = nullptr;
 static thread_local bool returningToThreadTop = false;
+static thread_local ucontext_t backToThreadTopContext;
+static thread_local libsimple_lock_t* unlockMeWhenSuspending = nullptr;
+static thread_local std::function<void()> currentContinuation = nullptr;
 
 /**
  * Our microthreads use cooperative multitasking, so we don't really use interrupts per-se.
@@ -101,90 +69,15 @@ static thread_local bool returningToThreadTop = false;
  */
 static thread_local uint64_t interruptDisableCount = 0;
 
+#if DSERVER_ASAN
+	static thread_local void* asanOldFakeStack = nullptr;
+	static thread_local const void* asanOldStackBottom = nullptr;
+	static thread_local size_t asanOldStackSize = 0;
+#endif
+
 static DarlingServer::Log threadLog("thread");
 
 DarlingServer::StackPool DarlingServer::Thread::stackPool(IDLE_THREAD_STACK_COUNT, THREAD_STACK_SIZE, USE_THREAD_GUARD_PAGES);
-
-// Finds which of the given threads (all in the same process) owns the stack containing `stackHint`:
-// the one whose stack pointer is nearest below it. Each thread is briefly ptrace-attached to read
-// its registers and is always detached again. Returns -1 if no thread matches.
-//
-// If no readable thread matches but exactly one thread's registers could not be read, that thread
-// is returned and `guessed` is set: it is the only thread that can still be the one we want.
-// With two or more unreadable threads there is no way to tell them apart, so none is chosen.
-static pid_t findThreadByStackHint(const std::vector<pid_t>& ids, void* stackHint, bool& guessed) {
-	pid_t chosenId = -1;
-	intptr_t nearest = std::numeric_limits<intptr_t>::max();
-	pid_t unreadableId = -1;
-	size_t unreadableCount = 0;
-
-	guessed = false;
-
-	for (auto id : ids) {
-		if (ptrace(PTRACE_ATTACH, id, 0, 0) == -1) {
-			continue;
-		}
-
-		int status;
-		int waitStatus;
-		do {
-			waitStatus = waitpid(id, &status, 0);
-		} while (waitStatus == -1 && errno == EINTR);
-
-		if (waitStatus < 0) {
-			continue;
-		}
-
-		// the thread exited before it stopped; it is gone and no longer traced
-		if (WIFEXITED(status) || WIFSIGNALED(status)) {
-			continue;
-		}
-
-		uintptr_t stackPointer = 0;
-		bool gotStackPointer = false;
-#ifdef __x86_64__
-		struct user_regs_struct regs;
-		if (ptrace(PTRACE_GETREGS, id, 0, &regs) != -1) {
-			stackPointer = regs.rsp;
-			gotStackPointer = true;
-		}
-#elif defined(__aarch64__)
-		struct user_regs_struct regs;
-		struct iovec iov = { &regs, sizeof(regs) };
-		if (ptrace(PTRACE_GETREGSET, id, (void*)NT_PRSTATUS, &iov) != -1) {
-			stackPointer = regs.sp;
-			gotStackPointer = true;
-		}
-#else
-	#error Unsupported architecture
-#endif
-
-		if (gotStackPointer) {
-			intptr_t stackDiff = (intptr_t)stackHint - (intptr_t)stackPointer;
-			if (stackDiff >= 0 && stackDiff < nearest) {
-				chosenId = id;
-				nearest = stackDiff;
-			}
-		}
-		else {
-			// e.g. a thread that has not reached its ptrace stop yet; it is still detached below
-			unreadableId = id;
-			++unreadableCount;
-		}
-
-		// this is critical: we're tracing a process but cannot detach from it, and it'll not run normally.
-		if (ptrace(PTRACE_DETACH, id, 0, 0) == -1) {
-			throw std::system_error(errno, std::generic_category(), "Failed to detach from process.");
-		}
-	}
-
-	if (chosenId == -1 && unreadableCount == 1) {
-		chosenId = unreadableId;
-		guessed = true;
-	}
-
-	return chosenId;
-};
 
 DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void* stackHint):
 	_nstid(nsid),
@@ -192,22 +85,7 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 {
 	_tid = -1;
 
-	auto& scanRegistry = threadRegistry();
 	for (const auto& entry: std::filesystem::directory_iterator("/proc/" + std::to_string(process->id()) + "/task")) {
-		// a thread that is already registered is not the one being created; skipping it keeps the cost of
-		// creating a thread independent of how many threads the process already has (reading every
-		// thread's status file made each creation cost time proportional to the thread count, with the
-		// server's single loop blocked meanwhile)
-		pid_t candidate = 0;
-		try {
-			candidate = std::stoi(entry.path().filename().string());
-		} catch (const std::exception&) {
-			continue;
-		}
-		if (scanRegistry.lookupEntryByID(candidate).has_value()) {
-			continue;
-		}
-
 		std::ifstream statusFile(entry.path() / "status");
 		std::string line;
 
@@ -228,14 +106,10 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 					continue;
 				}
 
-				_tid = candidate;
+				_tid = std::stoi(entry.path().filename().string());
 
 				break;
 			}
-		}
-
-		if (_tid != -1) {
-			break;
 		}
 	}
 
@@ -256,11 +130,44 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 		if (ids.size() == 1) {
 			_tid = ids[0];
 		} else if (stackHint != nullptr) {
-			bool guessed;
-			_tid = findThreadByStackHint(ids, stackHint, guessed);
-			if (guessed) {
-				threadLog.debug() << "Stack hint matched no readable thread; using thread " << _tid << ", the only one whose registers could not be read" << threadLog.endLog;
+			pid_t chosenId = -1;
+			intptr_t nearest = std::numeric_limits<intptr_t>::max();
+
+			for (auto id : ids) {
+				if (ptrace(PTRACE_ATTACH, id, 0, 0) == -1) {
+					continue;
+				}
+
+				int status;
+				int waitStatus = waitpid(id, &status, 0);
+
+				if (waitStatus < 0) {
+					continue;
+				}
+
+				struct user_regs_struct regs;
+				if (ptrace(PTRACE_GETREGS, id, 0, &regs) == -1) {
+					continue;
+				}
+
+#ifdef __x86_64__
+				intptr_t stackDiff = (intptr_t)stackHint - (intptr_t)regs.rsp;
+				if (stackDiff >= 0 && stackDiff < nearest) {
+#else
+	#warning Unsupported architecture
+				if (true) {
+#endif
+					chosenId = id;
+					nearest = stackDiff;
+				}
+
+				// this is critical: we're tracing a process but cannot detach from it, and it'll not run normally.
+				if (ptrace(PTRACE_DETACH, id, 0, 0) == -1) {
+					throw std::system_error(errno, std::generic_category(), "Failed to detach from process.");
+				}
 			}
+
+			_tid = chosenId;
 		}
 	}
 
@@ -382,10 +289,6 @@ void DarlingServer::Thread::makePendingCallActive() {
 	std::unique_lock lock(_rwlock);
 	_activeCall = _pendingCall;
 	_pendingCall = nullptr;
-	// Darwin's BSD syscall dispatch gives every call a fresh `int32_t retval = 0`, and a trap body may leave it
-	// untouched when there is nothing to report (ulock_wake with ULF_NO_ERRNO does). Reset it for every call so
-	// the guest never sees the previous call's value.
-	_bsdReturnValue = 0;
 };
 
 void DarlingServer::Thread::_deactivateCallLocked(std::shared_ptr<Call> expectedCall) {
@@ -410,88 +313,8 @@ void DarlingServer::Thread::setAddress(Address address) {
 	_address = address;
 };
 
-void DarlingServer::Thread::setThreadHandles(uintptr_t pthreadHandle, uintptr_t dispatchQueueAddress, uintptr_t cancelMarkedAddress) {
+void DarlingServer::Thread::setThreadHandles(uintptr_t pthreadHandle, uintptr_t dispatchQueueAddress) {
 	dtape_thread_set_handles(_dtapeThread, pthreadHandle, dispatchQueueAddress);
-
-	std::unique_lock lock(_rwlock);
-	_cancelMarkedAddress = cancelMarkedAddress;
-};
-
-int DarlingServer::Thread::pthreadCanceled(int action) {
-	return -dtape_thread_pthread_canceled(_dtapeThread, action);
-};
-
-bool DarlingServer::Thread::pthreadTestcancel() {
-	return dtape_thread_pthread_testcancel(_dtapeThread);
-};
-
-void DarlingServer::Thread::pthreadMarkcancel(bool interruptUser) {
-	dtape_thread_t* dtapeThread = nullptr;
-	bool interrupt = false;
-
-	{
-		std::shared_lock lock(_rwlock);
-		if (_dead || !_dtapeThread) {
-			return;
-		}
-		// the duct-taped thread is released asynchronously once we're dead,
-		// so keep it alive while we use it outside the lock
-		dtapeThread = _dtapeThread;
-		dtape_thread_retain(dtapeThread);
-	}
-
-	bool marked = dtape_thread_pthread_markcancel(dtapeThread, &interrupt);
-	dtape_thread_release(dtapeThread);
-
-	if (!marked) {
-		return;
-	}
-
-	bool waiting = false;
-
-	{
-		// a thread checks out (which marks it dead) before it unmaps its stack, and with it its TSD.
-		// holding the lock across the accesses keeps it from dying in between, so we never touch freed memory.
-		std::shared_lock lock(_rwlock);
-		if (_dead) {
-			return;
-		}
-		uintptr_t address = _cancelMarkedAddress;
-		auto proc = process();
-
-		// the TSD slot is pointer-sized (4 bytes for i386 processes, 8 bytes otherwise), and the thread zeroes it
-		// when it registers it. its first byte is ours: setting it to 1 lets the thread know that it has to ask us
-		// at cancellation points (the slot then reads as nonzero in either width). its second byte belongs to
-		// the thread, which sets it while it waits at a cancellation point in user space (e.g. in a ulock wait).
-		if (address != 0) {
-			uint8_t flag = 1;
-			if (!proc || !proc->writeMemory(address, &flag, sizeof(flag))) {
-				threadLog.warning() << *this << ": failed to set the cancel flag" << threadLog.endLog;
-			} else if (interrupt && interruptUser) {
-				// the thread sets its byte before it checks ours, and we check its byte after we set ours,
-				// so either it sees our flag before it waits, or we see that it waits (or both)
-				std::atomic_thread_fence(std::memory_order_seq_cst);
-
-				uint8_t threadWaiting = 0;
-				if (proc->readMemory(address + 1, &threadWaiting, sizeof(threadWaiting))) {
-					waiting = threadWaiting != 0;
-				}
-			}
-		}
-	}
-
-	// in xnu, a ulock wait is an abort-safe kernel wait that thread_abort_safely() ends with EINTR.
-	// here, it is a futex wait in the thread itself, out of reach of the duct-taped thread_abort_safely().
-	// interrupt it with the signal that thread_hold() uses: with no suspension pending, its handler only tells us
-	// about the interruption, and libsystem_kernel makes the cancelable wait return EINTR.
-	if (waiting) {
-		try {
-			sendSignal(LINUX_SIGRTMIN);
-		} catch (const std::system_error& e) {
-			// the thread has exited in the meantime
-			threadLog.debug() << *this << ": failed to interrupt the thread for cancellation: " << e.code() << threadLog.endLog;
-		}
-	}
 };
 
 bool DarlingServer::Thread::waitingForReply() const {
@@ -513,61 +336,58 @@ static const auto microthreadLog = DarlingServer::Log("microthread");
 
 // this runs in the context of the microthread (i.e. with the microthread's stack active)
 void DarlingServer::Thread::microthreadWorker() {
-	// The microthread can move to another host while processing a call. Its
-	// identity and return context belong to Thread, not to the host's TLS.
-	Thread* self = currentThread().get();
 #if DSERVER_ASAN
-	__sanitizer_finish_switch_fiber(self->_asanOldFakeStack, &self->_asanOldStackBottom, &self->_asanOldStackSize);
-	self->_asanOldFakeStack = nullptr;
+	__sanitizer_finish_switch_fiber(asanOldFakeStack, &asanOldStackBottom, &asanOldStackSize);
+	asanOldFakeStack = nullptr;
 #endif
 
-	self->_currentContinuation = nullptr;
-	self->makePendingCallActive();
-	self->_activeCall->processCall();
+	currentContinuation = nullptr;
+	currentThreadVar->makePendingCallActive();
+	currentThreadVar->_activeCall->processCall();
 
-	if (self->_handlingInterruptedCall) {
-		self->_didSyscallReturnDuringInterrupt = true;
+	if (currentThreadVar->_handlingInterruptedCall) {
+		currentThreadVar->_didSyscallReturnDuringInterrupt = true;
 #if DSERVER_ASAN
-		__sanitizer_start_switch_fiber(NULL, self->_stack.base, self->_stack.size);
+		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
 #endif
-		setcontext(&self->_syscallReturnHereDuringInterrupt);
+		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
 	} else {
 #if DSERVER_ASAN
 		// we're exiting normally, so we might not re-enter this microthread; tell ASAN to drop the fake stack
-		__sanitizer_start_switch_fiber(NULL, self->_asanOldStackBottom, self->_asanOldStackSize);
+		__sanitizer_start_switch_fiber(NULL, asanOldStackBottom, asanOldStackSize);
 #endif
 
-		setcontext(&self->_topContext);
+		setcontext(&backToThreadTopContext);
 	}
 	__builtin_unreachable();
 };
 
 void DarlingServer::Thread::microthreadContinuation() {
-	Thread* self = currentThread().get();
 #if DSERVER_ASAN
-	__sanitizer_finish_switch_fiber(self->_asanOldFakeStack, &self->_asanOldStackBottom, &self->_asanOldStackSize);
-	self->_asanOldFakeStack = nullptr;
+	__sanitizer_finish_switch_fiber(asanOldFakeStack, &asanOldStackBottom, &asanOldStackSize);
+	asanOldFakeStack = nullptr;
 #endif
 
-	self->_currentContinuation = std::exchange(self->_continuationCallback, nullptr);
-	// FIXME: we probably should never see `_currentContinuation == nullptr`
-	if (self->_currentContinuation) {
-		self->_currentContinuation();
-		self->_currentContinuation = nullptr;
+	currentContinuation = currentThreadVar->_continuationCallback;
+	// FIXME: we probably should never see `currentContinuation == nullptr`
+	if (currentContinuation) {
+		currentThreadVar->_continuationCallback = nullptr;
+		currentContinuation();
+		currentContinuation = nullptr;
 	}
 
-	if (self->_handlingInterruptedCall) {
-		self->_didSyscallReturnDuringInterrupt = true;
+	if (currentThreadVar->_handlingInterruptedCall) {
+		currentThreadVar->_didSyscallReturnDuringInterrupt = true;
 #if DSERVER_ASAN
-		__sanitizer_start_switch_fiber(NULL, self->_stack.base, self->_stack.size);
+		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
 #endif
-		setcontext(&self->_syscallReturnHereDuringInterrupt);
+		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
 	} else {
 #if DSERVER_ASAN
 		// see microthreadWorker()
-		__sanitizer_start_switch_fiber(NULL, self->_asanOldStackBottom, self->_asanOldStackSize);
+		__sanitizer_start_switch_fiber(NULL, asanOldStackBottom, asanOldStackSize);
 #endif
-		setcontext(&self->_topContext);
+		setcontext(&backToThreadTopContext);
 	}
 	__builtin_unreachable();
 };
@@ -612,15 +432,15 @@ void DarlingServer::Thread::doWork() {
 
 	_runningCondvar.notify_all();
 
-	getcontext(&_topContext);
+	getcontext(&backToThreadTopContext);
 
 	if (returningToThreadTop) {
 		// someone jumped back to the top of the microthread
 		// (that means either the microthread has been suspended or it has finished)
 
 #if DSERVER_ASAN
-		__sanitizer_finish_switch_fiber(_asanOldFakeStack, &_asanOldStackBottom, &_asanOldStackSize);
-		_asanOldFakeStack = nullptr;
+		__sanitizer_finish_switch_fiber(asanOldFakeStack, &asanOldStackBottom, &asanOldStackSize);
+		asanOldFakeStack = nullptr;
 #endif
 
 		_rwlock.lock();
@@ -642,7 +462,6 @@ void DarlingServer::Thread::doWork() {
 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
 			_interrupts.emplace();
 			_interrupts.top().savedStack = _stack;
-			_interrupts.top().savedContinuation = std::exchange(_currentContinuation, nullptr);
 			_stack = StackPool::Stack();
 			_interruptedContinuation = _continuationCallback;
 			_continuationCallback = nullptr;
@@ -652,14 +471,7 @@ void DarlingServer::Thread::doWork() {
 
 		if (_continuationCallback && _pendingCall) {
 			// we can only have one of the two
-			// happens when a process is SIGKILLed while one of its threads waits with a continuation. The thread's
-			// new call wins; its old suspended call can never resume (its stack is gone with a continuation) and is
-			// dropped instead of aborting the server.
-			if (_pendingCallOverride) {
-				throw std::runtime_error("Thread has both a pending call and a pending continuation");
-			}
-			microthreadLog.error() << _tid << "(" << _nstid << "): pending call " << static_cast<int>(_pendingCall->number()) << " and a pending continuation: continuation dropped" << microthreadLog.endLog;
-			_continuationCallback = nullptr;
+			throw std::runtime_error("Thread has both a pending call and a pending continuation");
 		}
 
 		if (_suspended && (_pendingCallOverride || !_pendingCall)) {
@@ -668,7 +480,7 @@ void DarlingServer::Thread::doWork() {
 			}
 			// we were in the middle of processing a call and we need to resume now
 			_suspended = false;
-			_resumeContext.uc_link = &_topContext;
+			_resumeContext.uc_link = &backToThreadTopContext;
 			_rwlock.unlock();
 
 			if (_continuationCallback) {
@@ -680,7 +492,7 @@ void DarlingServer::Thread::doWork() {
 				_resumeContext.uc_stack.ss_sp = _stack.base;
 				_resumeContext.uc_stack.ss_size = _stack.size;
 				_resumeContext.uc_stack.ss_flags = 0;
-				_resumeContext.uc_link = &_topContext;
+				_resumeContext.uc_link = &backToThreadTopContext;
 				makecontext(&_resumeContext, microthreadContinuation, 0);
 			} else {
 				// otherwise, we expect to have a valid stack to continue where we left off
@@ -688,7 +500,7 @@ void DarlingServer::Thread::doWork() {
 			}
 
 #if DSERVER_ASAN
-			__sanitizer_start_switch_fiber(&_asanOldFakeStack, _stack.base, _stack.size);
+			__sanitizer_start_switch_fiber(&asanOldFakeStack, _stack.base, _stack.size);
 #endif
 
 			setcontext(&_resumeContext);
@@ -712,11 +524,11 @@ void DarlingServer::Thread::doWork() {
 			newContext.uc_stack.ss_sp = _stack.base;
 			newContext.uc_stack.ss_size = _stack.size;
 			newContext.uc_stack.ss_flags = 0;
-			newContext.uc_link = &_topContext;
+			newContext.uc_link = &backToThreadTopContext;
 			makecontext(&newContext, microthreadWorker, 0);
 
 #if DSERVER_ASAN
-			__sanitizer_start_switch_fiber(&_asanOldFakeStack, _stack.base, _stack.size);
+			__sanitizer_start_switch_fiber(&asanOldFakeStack, _stack.base, _stack.size);
 #endif
 
 			setcontext(&newContext);
@@ -728,9 +540,6 @@ void DarlingServer::Thread::doWork() {
 
 doneWorking:
 	// we must be holding `_rwlock` when we get here
-	// Detach the unlock before publishing that another host may run us.
-	// Releasing it can wake a host that immediately suspends with a new lock.
-	libsimple_lock_t* unlockMe = std::exchange(_unlockMeWhenSuspending, nullptr);
 	if (_running) {
 		dtape_thread_exiting(_dtapeThread);
 		currentThreadVar = nullptr;
@@ -767,8 +576,9 @@ doneWorking:
 
 		_rwlock.unlock();
 	}
-	if (unlockMe) {
-		libsimple_lock_unlock(unlockMe);
+	if (unlockMeWhenSuspending) {
+		libsimple_lock_unlock(unlockMeWhenSuspending);
+		unlockMeWhenSuspending = nullptr;
 	}
 	_runningCondvar.notify_all();
 	if (canRelease) {
@@ -777,8 +587,8 @@ doneWorking:
 	return;
 };
 
-[[gnu::noinline]] void DarlingServer::Thread::suspend(std::function<void()> continuationCallback, libsimple_lock_t* unlockMe) {
-	if (this != currentThread().get()) {
+void DarlingServer::Thread::suspend(std::function<void()> continuationCallback, libsimple_lock_t* unlockMe) {
+	if (this != currentThreadVar.get()) {
 		throw std::runtime_error("Attempt to suspend thread other than current thread");
 	}
 
@@ -790,7 +600,7 @@ doneWorking:
 	_suspended = true;
 	_rwlock.unlock();
 
-	_unlockMeWhenSuspending = unlockMe;
+	unlockMeWhenSuspending = unlockMe;
 
 	getcontext(&_resumeContext);
 
@@ -798,19 +608,19 @@ doneWorking:
 	if (_suspended) {
 		if (continuationCallback) {
 			// when suspendeding with a continuation, the current continuation and call are discarded (since they can no longer be safely returned to)
-			_currentContinuation = nullptr;
+			currentContinuation = nullptr;
 
-			_continuationCallback = std::move(continuationCallback);
+			_continuationCallback = continuationCallback;
 		}
 		// jump back to the top of the microthread
 		_rwlock.unlock();
 
 #if DSERVER_ASAN
 		// if we have a continuation, we don't expect to come back here
-		__sanitizer_start_switch_fiber((_continuationCallback) ? nullptr : &_asanOldFakeStack, _asanOldStackBottom, _asanOldStackSize);
+		__sanitizer_start_switch_fiber((continuationCallback) ? nullptr : &asanOldFakeStack, asanOldStackBottom, asanOldStackSize);
 #endif
 
-		setcontext(&_topContext);
+		setcontext(&backToThreadTopContext);
 		__builtin_unreachable();
 	} else {
 		// we've been resumed
@@ -822,8 +632,8 @@ doneWorking:
 		_rwlock.unlock();
 
 #if DSERVER_ASAN
-		__sanitizer_finish_switch_fiber(_asanOldFakeStack, &_asanOldStackBottom, &_asanOldStackSize);
-		_asanOldFakeStack = nullptr;
+		__sanitizer_finish_switch_fiber(asanOldFakeStack, &asanOldStackBottom, &asanOldStackSize);
+		asanOldFakeStack = nullptr;
 #endif
 	}
 };
@@ -852,7 +662,7 @@ void DarlingServer::Thread::terminate() {
 	_rwlock.lock();
 	_terminating = true;
 
-	if (currentThread().get() == this) {
+	if (currentThreadVar.get() == this) {
 		// if it's the current thread, just suspend it;
 		// when we return to the "top" of the microthread,
 		// doWork() will see that it's terminating and clean up
@@ -872,9 +682,7 @@ void DarlingServer::Thread::terminate() {
 	}
 };
 
-// Returning a value prevents the compiler from treating this as a pure TLS
-// address computation and reusing that address after a microthread migrates.
-[[gnu::noinline]] std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::currentThread() {
+std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::currentThread() {
 	return currentThreadVar;
 };
 
@@ -937,39 +745,38 @@ void DarlingServer::Thread::interruptEnable() {
 };
 
 void DarlingServer::Thread::syscallReturn(int resultCode) {
-	Thread* self = currentThread().get();
-	if (!self) {
+	if (!currentThreadVar) {
 		throw std::runtime_error("syscallReturn() called with no current thread");
 	}
 
 	{
-		auto call = (self->_interruptedForSignal) ? self->_interrupts.top().interruptedCall : self->_activeCall;
+		auto call = (currentThreadVar->_interruptedForSignal) ? currentThreadVar->_interrupts.top().interruptedCall : currentThreadVar->_activeCall;
 		if (!call || !call->isXNUTrap()) {
 			throw std::runtime_error("Attempt to return from syscall on thread with no active syscall");
 		}
 		if (call->isBSDTrap()) {
-			call->sendBSDReply(resultCode, self->_bsdReturnValue);
+			call->sendBSDReply(resultCode, currentThreadVar->_bsdReturnValue);
 		} else {
 			call->sendBasicReply(resultCode);
 		}
 	}
 
-	if (self->_interruptedForSignal) {
-		self->_didSyscallReturnDuringInterrupt = true;
+	if (currentThreadVar->_interruptedForSignal) {
+		currentThreadVar->_didSyscallReturnDuringInterrupt = true;
 #if DSERVER_ASAN
-		if (self->_handlingInterruptedCall) {
-			__sanitizer_start_switch_fiber(nullptr, self->_stack.base, self->_stack.size);
+		if (currentThreadVar->_handlingInterruptedCall) {
+			__sanitizer_start_switch_fiber(nullptr, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
 		}
 #endif
-		setcontext(&self->_syscallReturnHereDuringInterrupt);
+		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
 		__builtin_unreachable();
 	}
 
 	// jump back to the top of the thread
 #if DSERVER_ASAN
-	__sanitizer_start_switch_fiber(nullptr, self->_asanOldStackBottom, self->_asanOldStackSize);
+	__sanitizer_start_switch_fiber(nullptr, asanOldStackBottom, asanOldStackSize);
 #endif
-	setcontext(&self->_topContext);
+	setcontext(&backToThreadTopContext);
 	__builtin_unreachable();
 };
 
@@ -1075,10 +882,10 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 		{
 			std::unique_lock lock2(mutex);
 			done = true;
-			// The caller can return once it observes done. Notify before it can
-			// acquire the mutex and destroy the condition variable.
-			condvar.notify_all();
 		}
+
+		// notify all, but there should only be one thread waiting
+		condvar.notify_all();
 	});
 
 	{
@@ -1086,61 +893,6 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 		condvar.wait(lock, [&]() {
 			return done;
 		});
-	}
-};
-
-static DarlingServer::WorkQueue<std::function<void()>>& blockingWorkQueue() {
-	static DarlingServer::WorkQueue<std::function<void()>> queue([](std::function<void()> work) {
-		work();
-	});
-	return queue;
-};
-
-void DarlingServer::Thread::runBlocking(std::function<void()> fn) {
-	// not a shared_ptr: like `work`, it would leak with a discarded stack; the queued work keeps us alive
-	Thread* self = currentThread().get();
-	if (!self || interruptDisableCount > 0) {
-		fn();
-		return;
-	}
-
-	// shared with the blocking worker rather than kept on our stack, which can be discarded while the work runs
-	struct Work {
-		std::function<void()> fn;
-		libsimple_lock_t gate = LIBSIMPLE_LOCK_INITIALIZER;
-		bool done = false;
-		std::exception_ptr error;
-	};
-	auto work = std::make_shared<Work>();
-	work->fn = std::move(fn);
-
-	// the gate is held from before the work is queued until we are suspended (the server unlocks it then),
-	// so the worker can't miss us when it finishes
-	libsimple_lock_lock(&work->gate);
-	blockingWorkQueue().push([work, self = self->shared_from_this()]() {
-		try {
-			work->fn();
-		} catch (...) {
-			work->error = std::current_exception();
-		}
-		// what it captured goes now, even if our stack (with the last reference to `work`) is discarded
-		work->fn = nullptr;
-		// with the gate held, we are either suspended below or about to see `done`
-		libsimple_lock_lock(&work->gate);
-		work->done = true;
-		self->resume();
-		libsimple_lock_unlock(&work->gate);
-	});
-
-	// stay suspended until the work is done: we may be woken before that (e.g. to handle a signal)
-	while (!work->done) {
-		self->suspend(nullptr, &work->gate);
-		libsimple_lock_lock(&work->gate);
-	}
-	libsimple_lock_unlock(&work->gate);
-
-	if (work->error) {
-		std::rethrow_exception(work->error);
 	}
 };
 
@@ -1161,15 +913,15 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Thread::threadForPort(uint
 	return thread->shared_from_this();
 };
 
-void DarlingServer::Thread::loadStateFromUser(dserver_rpc_architecture_t callerArchitecture, uint64_t threadState, uint64_t floatState) {
-	int ret = dtape_thread_load_state_from_user(_dtapeThread, callerArchitecture, threadState, floatState);
+void DarlingServer::Thread::loadStateFromUser(uint64_t threadState, uint64_t floatState) {
+	int ret = dtape_thread_load_state_from_user(_dtapeThread, threadState, floatState);
 	if (ret != 0) {
 		throw std::system_error(-ret, std::generic_category());
 	}
 };
 
-void DarlingServer::Thread::saveStateToUser(dserver_rpc_architecture_t callerArchitecture, uint64_t threadState, uint64_t floatState) {
-	int ret = dtape_thread_save_state_to_user(_dtapeThread, callerArchitecture, threadState, floatState);
+void DarlingServer::Thread::saveStateToUser(uint64_t threadState, uint64_t floatState) {
+	int ret = dtape_thread_save_state_to_user(_dtapeThread, threadState, floatState);
 	if (ret != 0) {
 		throw std::system_error(-ret, std::generic_category());
 	}
@@ -1182,32 +934,18 @@ int DarlingServer::Thread::pendingSignal() const {
 
 int DarlingServer::Thread::setPendingSignal(int signal) {
 	std::unique_lock lock(_rwlock);
+	int pendingSignal;
 	if (_interrupts.empty()) {
-		// no interrupt marker to set is not an error: processSignal() tolerates the same state and
-		// pendingSignal() already answers 0 for it
-		static bool reportedMissingInterrupt = false;
-		if (!reportedMissingInterrupt) {
-			reportedMissingInterrupt = true;
-			static DarlingServer::Log log("thread");
-			log.error() << "[set-pending-signal-no-interrupt] setting a pending signal without an "
-				"interrupt context tid=" << _tid << " nstid=" << _nstid << log.endLog;
-		}
-		return 0;
+		throw std::runtime_error("Can't set pending signal with no active interrupts");
+	} else {
+		pendingSignal = _interrupts.top().signal;
+		_interrupts.top().signal = signal;
 	}
-	int pendingSignal = _interrupts.top().signal;
-	_interrupts.top().signal = signal;
 	return pendingSignal;
 };
 
-void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNumber, int code, uintptr_t signalAddress, dserver_rpc_architecture_t callerArchitecture, uintptr_t threadStateAddress, uintptr_t floatStateAddress, const std::optional<dtape_exception_state_t>& exceptionState) {
-	try {
-		loadStateFromUser(callerArchitecture, threadStateAddress, floatStateAddress);
-	} catch (std::system_error e) {
-		// as in waitWhileUserSuspended (process killed meanwhile)
-		threadLog.warning() << *this << ": failed to load state from user in processSignal: " << e.code() << " (" << e.what() << ")" << threadLog.endLog;
-		return;
-	}
-	dtape_thread_set_exception_state(_dtapeThread, exceptionState ? &*exceptionState : nullptr);
+void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNumber, int code, uintptr_t signalAddress, uintptr_t threadStateAddress, uintptr_t floatStateAddress) {
+	loadStateFromUser(threadStateAddress, floatStateAddress);
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -1227,7 +965,7 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 		_processingSignal = false;
 	}
 
-	saveStateToUser(callerArchitecture, threadStateAddress, floatStateAddress);
+	saveStateToUser(threadStateAddress, floatStateAddress);
 };
 
 void DarlingServer::Thread::handleSignal(int signal) {
@@ -1269,81 +1007,20 @@ void DarlingServer::Thread::setPendingCallOverride(bool pendingCallOverride) {
 
 static DarlingServer::Log s2cLog("s2c");
 
-std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable) {
+std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize) {
 	std::optional<Message> reply = std::nullopt;
 	bool usingInterrupt = false;
-
-	// an interrupted wait means a signal is being delivered to the current thread (or it is being suspended or killed).
-	// whatever call it is making is abandoned; let that call be restarted once the signal has been handled
-	// (see the `current_thread_take_s2c_interrupted` duct-tape hook) instead of failing it because of the signal.
-	auto abandonedForInterrupt = [&]() {
-		currentThread()->_s2cInterrupted = true;
-		outErrno = EINTR;
-		return std::nullopt;
-	};
-
-	// a failed or interrupted S2C call must never take the server down: every failure is reported to the caller
-	// as `std::nullopt` plus an errno value, and the caller turns that into an error for the single operation.
-
-	// at least for now, in order to wait for the S2C reply, we need the calling thread to be a microthread,
-	// so that waiting on the duct-taped semaphore will work
-	if (!currentThread()) {
-		s2cLog.error() << *this << ": S2C call attempted outside of a microthread" << s2cLog.endLog;
-		outErrno = EINVAL;
-		return std::nullopt;
-	}
-
-	// a call that is being finished while its thread enters a signal handler (see `_handleInterruptEnterForCurrentThread`)
-	// must not wait: a suspension in that state isn't resumed correctly. its S2C waits have just been interrupted anyway,
-	// so don't send a new call (EAGAIN: nothing was sent); the call is restarted after the handler instead.
-	auto finishingInterruptedCall = [&]() {
-		if (!currentThread()->_interruptedForSignal) {
-			return false;
-		}
-		currentThread()->_s2cInterrupted = true;
-		outErrno = EAGAIN;
-		return true;
-	};
-
-	if (finishingInterruptedCall()) {
-		return std::nullopt;
-	}
-
-	// first get rid of what abandoned mmap calls left behind
-	_s2cUndoStaleMappings();
-
-	// (the signal may have arrived while doing that)
-	if (finishingInterruptedCall()) {
-		return std::nullopt;
-	}
 
 	// make sure we're the only one performing an S2C call on this thread
 	if (!dtape_semaphore_down_simple(_s2cPerformSempahore)) {
 		// got interrupted while waiting
-		return abandonedForInterrupt();
+		return std::nullopt;
 	}
 
 	s2cLog.debug() << *this << ": Going to perform S2C call" << s2cLog.endLog;
 
 	{
 		std::unique_lock lock(_rwlock);
-
-		if (_s2cStaleReplyPending) {
-			// an earlier call was abandoned and the client hasn't answered it yet.
-			// it may be in the middle of servicing it (e.g. it was interrupted by a signal while doing so), in which case
-			// it would answer a new call first; and if we're running on its behalf, it can't answer the old call until we return.
-			// so neither sending a new call nor waiting for the old reply is safe; fail this call instead.
-			lock.unlock();
-			s2cLog.debug() << *this << ": Previous S2C call still unanswered; not sending another one" << s2cLog.endLog;
-			dtape_semaphore_up(_s2cPerformSempahore);
-			if (currentThread().get() == this) {
-				// that call was abandoned for a signal, and the client answers it before it gets the reply to this call;
-				// a call that can be restarted is better restarted (it finds the client caught up) than failed
-				_s2cInterrupted = true;
-			}
-			outErrno = EAGAIN;
-			return std::nullopt;
-		}
 
 		if (!_activeCall) {
 			// signal the thread that we want to perform an S2C call and wait for it to give us the green light
@@ -1352,29 +1029,12 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 			usingInterrupt = true;
 			sendSignal(LINUX_SIGRTMIN + 1);
 			if (!dtape_semaphore_down_simple(_s2cInterruptEnterSemaphore)) {
-				// got interrupted while waiting.
-				// the thread will still run its S2C handler; make sure it isn't kept waiting for us.
-				lock.lock();
-				if (_s2cInterruptEntered) {
-					// the handler already got as far as giving us the green light (it raises the semaphore right after setting the flag),
-					// so it is now waiting for us to let it go. take the green light and let it go.
-					_s2cInterruptEntered = false;
-					lock.unlock();
-					while (!dtape_semaphore_down_simple(_s2cInterruptEnterSemaphore)) {
-						// the handler raises the semaphore without blocking first, so this wait is short; just retry
-					}
-					dtape_semaphore_up(_s2cInterruptExitSemaphore);
-				} else {
-					// the handler hasn't got there yet; it checks this count under the same lock and won't wait for us
-					++_s2cInterruptAbandoned;
-					lock.unlock();
-				}
+				// got interrupted while waiting
 				dtape_semaphore_up(_s2cPerformSempahore);
-				return abandonedForInterrupt();
+				return std::nullopt;
 			}
 			s2cLog.debug() << *this << ": Got green light to perform S2C call" << s2cLog.endLog;
 			lock.lock();
-			_s2cInterruptEntered = false;
 		} else if (currentThread().get() != this) {
 			// we have an active call, so the client is waiting for a reply and is able to perform an S2C call,
 			// but we're not the active thread. thus, in order to guarantee the client doesn't receive a reply
@@ -1383,7 +1043,13 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 		}
 
 		call.setAddress(_address);
-		_s2cCallInFlight = true;
+	}
+
+	// at least for now, in order to wait for the S2C reply, we need the calling thread to be a microthread,
+	// so that waiting on the duct-taped semaphore will work
+	if (!currentThread()) {
+		dtape_semaphore_up(_s2cPerformSempahore);
+		throw std::runtime_error("Must be in a microthread (any microthread) to wait for S2C reply");
 	}
 
 	s2cLog.debug() << *this << ": Going to send S2C message" << s2cLog.endLog;
@@ -1391,45 +1057,27 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 	// send the call
 	Server::sharedInstance().sendMessage(std::move(call));
 
-	// now let's wait for the reply.
-	// the semaphore count is only a wakeup; the reply itself lives in `_s2cReply`, so keep waiting
-	// if we were woken without one (e.g. for a reply we already took after an interrupted wait).
-	while (true) {
-		bool interrupted = !dtape_semaphore_down_simple(_s2cReplySempahore);
+	// now let's wait for the reply
+	if (!dtape_semaphore_down_simple(_s2cReplySempahore)) {
+		// got interrupted while waiting
+		dtape_semaphore_up(_s2cPerformSempahore);
+		return std::nullopt;
+	}
 
+	s2cLog.debug() << *this << ": Received S2C reply" << s2cLog.endLog;
+
+	// extract the reply
+	{
 		std::unique_lock lock(_rwlock);
 
-		if (_s2cReply) {
-			reply = std::move(_s2cReply);
-			_s2cReply = std::nullopt;
-		} else if (interrupted) {
-			// the client has been asked to perform the call (and will still do so), but we're not going to wait for it.
-			// remember that its reply is stale when it arrives, so that it isn't mistaken for the reply to a later call.
-			_s2cStaleReplyPending = true;
-			_s2cStaleReplyUsedInterrupt = usingInterrupt;
-			_s2cStaleMappingLength = staleMappingLength;
-			_s2cStaleMappingReusable = staleMappingReusable;
-			_s2cCallInFlight = false;
-
-			// if we had replies deferred, release them: the client handles the S2C call first (it was sent first),
-			// so it doesn't matter that the reply to the interrupted call is still to come.
-			if (_deferReplyForS2C) {
-				_deferReplyForS2C = false;
-				if (_deferredReply) {
-					Server::sharedInstance().sendMessage(std::move(*_deferredReply));
-					_deferredReply = std::nullopt;
-				}
-			}
-
-			lock.unlock();
-			s2cLog.debug() << *this << ": S2C reply wait interrupted; reply will be discarded" << s2cLog.endLog;
+		if (!_s2cReply) {
+			// impossible, but just in case
 			dtape_semaphore_up(_s2cPerformSempahore);
-			return abandonedForInterrupt();
-		} else {
-			continue;
+			throw std::runtime_error("S2C reply semaphore incremented, but no reply present");
 		}
 
-		_s2cCallInFlight = false;
+		reply = std::move(_s2cReply);
+		_s2cReply = std::nullopt;
 
 		// if we had replies deferred, now's the time to send them
 		if (_deferReplyForS2C) {
@@ -1439,10 +1087,8 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 				_deferredReply = std::nullopt;
 			}
 		}
-		break;
 	}
 
-	s2cLog.debug() << *this << ": Received S2C reply" << s2cLog.endLog;
 	s2cLog.debug() << *this << ": Done performing S2C call" << s2cLog.endLog;
 
 	// we're done performing the call; allow others to have a chance at performing an S2C call on this thread
@@ -1455,71 +1101,18 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 		dtape_semaphore_up(_s2cInterruptExitSemaphore);
 	}
 
-	// partially validate the reply.
-	// a malformed reply can only come from a misbehaving client, so it fails this one call (it is not fatal to the server).
+	// partially validate the reply
 
 	if (reply->data().size() != expectedReplySize) {
-		s2cLog.error() << *this << ": Invalid S2C reply: unexpected size " << reply->data().size() << " (expected " << expectedReplySize << ")" << s2cLog.endLog;
-		outErrno = EPROTO;
-		return std::nullopt;
+		throw std::runtime_error("Invalid S2C reply: unxpected size");
 	}
 
 	auto replyHeader = reinterpret_cast<dserver_s2c_replyhdr_t*>(reply->data().data());
 	if (replyHeader->s2c_number != expectedReplyNumber) {
-		s2cLog.error() << *this << ": Invalid S2C reply: unexpected S2C reply number" << s2cLog.endLog;
-		outErrno = EPROTO;
-		return std::nullopt;
+		throw std::runtime_error("Invalid S2C reply: unexpected S2C reply number");
 	}
 
 	return std::move(*reply);
-};
-
-void DarlingServer::Thread::_s2cNoteStaleMapping(const Message& staleReply, size_t length, bool reusable) {
-	if (staleReply.data().size() != sizeof(dserver_s2c_reply_mmap_t)) {
-		return;
-	}
-
-	auto reply = reinterpret_cast<const dserver_s2c_reply_mmap_t*>(staleReply.data().data());
-	if (reply->header.s2c_number != dserver_s2c_msgnum_mmap || reply->errno_result != 0 || reply->address == (uint64_t)(uintptr_t)MAP_FAILED) {
-		return;
-	}
-
-	std::unique_lock lock(_rwlock);
-	(reusable ? _s2cReusableStaleMappings : _s2cStaleMappings).emplace_back(reply->address, length);
-};
-
-uintptr_t DarlingServer::Thread::_takeReusableStaleMapping(size_t length) {
-	std::unique_lock lock(_rwlock);
-	for (auto it = _s2cReusableStaleMappings.begin(); it != _s2cReusableStaleMappings.end(); ++it) {
-		if (it->second == length) {
-			uintptr_t address = it->first;
-			_s2cReusableStaleMappings.erase(it);
-			return address;
-		}
-	}
-	return 0;
-};
-
-void DarlingServer::Thread::_s2cUndoStaleMappings() {
-	std::vector<std::pair<uintptr_t, size_t>> mappings;
-
-	{
-		std::unique_lock lock(_rwlock);
-		mappings.swap(_s2cStaleMappings);
-		mappings.insert(mappings.end(), _s2cReusableStaleMappings.begin(), _s2cReusableStaleMappings.end());
-		_s2cReusableStaleMappings.clear();
-	}
-
-	// nobody owns these mappings: the calls that made them failed (or were restarted) and the addresses were never handed out
-	for (size_t i = 0; i < mappings.size(); ++i) {
-		int err = 0;
-		if (_munmap(mappings[i].first, mappings[i].second, err) < 0 && (err == EAGAIN || err == EINVAL)) {
-			// the call wasn't sent; try again next time
-			std::unique_lock lock(_rwlock);
-			_s2cStaleMappings.insert(_s2cStaleMappings.end(), mappings.begin() + i, mappings.end());
-			break;
-		}
-	}
 };
 
 uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int protection, int flags, int fd, off_t offset, int& outErrno) {
@@ -1560,13 +1153,10 @@ uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int pro
 
 	s2cLog.debug() << "Performing _mmap with address=" << call->address << ", length=" << call->length << ", protection=" << call->protection << ", flags=" << call->flags << ", fd=" << call->fd << " (" << fd << ")" << ", offset=" << call->offset << s2cLog.endLog;
 
-	// if this call is abandoned, the mapping it makes is unmapped again, unless it replaces memory at a fixed address
-	// (that range belongs to whoever asked for it, and a restarted call maps it again)
-	// (fresh read-write anonymous memory placed by the client may be taken by a restarted call instead; see `_s2cReusableStaleMappings`)
-	bool reusable = address == 0 && fd < 0 && protection == (PROT_READ | PROT_WRITE) && flags == (MAP_PRIVATE | MAP_ANONYMOUS);
-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mmap, sizeof(dserver_s2c_reply_mmap_t), outErrno, (flags & MAP_FIXED) ? 0 : length, reusable);
+	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mmap, sizeof(dserver_s2c_reply_mmap_t));
 	if (!maybeReplyMessage) {
 		s2cLog.debug() << "_mmap call interrupted" << s2cLog.endLog;
+		outErrno = EINTR;
 		return (uintptr_t)MAP_FAILED;
 	}
 
@@ -1576,11 +1166,6 @@ uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int pro
 	s2cLog.debug() << "_mmap returned address=" << reply->address << ", errno_result=" << reply->errno_result << s2cLog.endLog;
 
 	outErrno = reply->errno_result;
-	if (reply->errno_result != 0) {
-		// a 32-bit client reports its failed mmap as 0xffffffff, which is not MAP_FAILED for this 64-bit
-		// comparison; the errno is the same for every client architecture
-		return (uintptr_t)MAP_FAILED;
-	}
 	return reply->address;
 };
 
@@ -1595,9 +1180,10 @@ int DarlingServer::Thread::_munmap(uintptr_t address, size_t length, int& outErr
 
 	s2cLog.debug() << "Performing _munmap with address=" << call->address << ", length=" << call->length << s2cLog.endLog;
 
-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_munmap, sizeof(dserver_s2c_reply_munmap_t), outErrno);
+	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_munmap, sizeof(dserver_s2c_reply_munmap_t));
 	if (!maybeReplyMessage) {
 		s2cLog.debug() << "_munmap call interrupted" << s2cLog.endLog;
+		outErrno = EINTR;
 		return -1;
 	}
 
@@ -1622,9 +1208,10 @@ int DarlingServer::Thread::_mprotect(uintptr_t address, size_t length, int prote
 
 	s2cLog.debug() << "Performing _mprotect with address=" << call->address << ", length=" << call->length << ", protection=" << call->protection << s2cLog.endLog;
 
-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mprotect, sizeof(dserver_s2c_reply_mprotect_t), outErrno);
+	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mprotect, sizeof(dserver_s2c_reply_mprotect_t));
 	if (!maybeReplyMessage) {
 		s2cLog.debug() << "_mprotect call interrupted" << s2cLog.endLog;
+		outErrno = EINTR;
 		return -1;
 	}
 
@@ -1649,9 +1236,10 @@ int DarlingServer::Thread::_msync(uintptr_t address, size_t size, int sync_flags
 
 	s2cLog.debug() << "Performing _msync with address=" << call->address << ", size=" << call->size << ", sync_flags=" << call->sync_flags << s2cLog.endLog;
 
-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_msync, sizeof(dserver_s2c_reply_msync_t), outErrno);
+	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_msync, sizeof(dserver_s2c_reply_msync_t));
 	if (!maybeReplyMessage) {
 		s2cLog.debug() << "_msync call interrupted" << s2cLog.endLog;
+		outErrno = EINTR;
 		return -1;
 	}
 
@@ -1666,10 +1254,7 @@ int DarlingServer::Thread::_msync(uintptr_t address, size_t size, int sync_flags
 
 uintptr_t DarlingServer::Thread::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
 	int err = 0;
-	// As XNU, set no memory aside when mapping: pages are committed as they
-	// are touched (see the BSD mmap() in libsystem_kernel; test:
-	// mmap-large-anonymous.c in Darling's xnu tests).
-	int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+	int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 	if (fixed && overwrite) {
 		flags |= MAP_FIXED;
 	} else if (fixed) {
@@ -1774,31 +1359,18 @@ void DarlingServer::Thread::logToStream(Log::Stream& stream) const {
 };
 
 void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Message&& reply) {
-	// the call is done, so the thread is about to return to user space.
-	// this must happen before the reply is sent (or the thread could be marked again in user space before we clear the abort)
-	// and without `_rwlock` held (the thread lock is taken before `_rwlock` elsewhere).
-	// the duct-taped thread cannot be released while the call is still active.
-	if (expectedCall && _dtapeThread) {
-		dtape_thread_returning_to_user(_dtapeThread);
-	}
-
 	std::unique_lock lock(_rwlock);
-
-	if (expectedCall && expectedCall->armingRefused()) {
-		// This Call never owned a slot. Publish its reply on its own route and leave the
-		// active, pending and interrupt slots untouched; trying to deactivate one would throw
-		// and terminate the server while replying to the refused call.
-		lock.unlock();
-		expectedCall->publishFinalReply(std::move(reply));
-		return;
-	}
 
 	if (expectedCall) {
 		_deactivateCallLocked(expectedCall);
 	}
 
 	if (_interruptedForSignal) {
-		_interrupts.top().savedReplies.push_back(std::move(reply));
+		if (_interrupts.top().savedReply) {
+			throw std::runtime_error("New reply would overwrite existing saved reply");
+		}
+
+		_interrupts.top().savedReply = std::move(reply);
 	} else if (_deferReplyForS2C) {
 		_deferredReply = std::move(reply);
 	} else if (!_dead) {
@@ -1806,82 +1378,10 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	}
 };
 
-bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& userTimeNs, uint64_t& systemTimeNs) const {
-	auto process = this->process();
-	if (!process || isDead() || nameSize == 0) {
-		return false;
-	}
-
-	// the threads of the kernel task are not threads of Linux, so Linux has no times for them
-	// (the CPU time of the server is accounted to the task, see Process::cpuTimes())
-	if (process == Process::kernelProcess()) {
-		userTimeNs = 0;
-		systemTimeNs = 0;
-		name[0] = '\0';
-		return true;
-	}
-
-	std::string base = "/proc/" + std::to_string(process->id()) + "/task/" + std::to_string(id());
-	std::string line;
-
-	{
-		std::ifstream file(base + "/stat");
-		if (!std::getline(file, line)) {
-			return false;
-		}
-	}
-
-	// the command name is parenthesized and may itself contain spaces and parentheses, so parse after the last ')'.
-	// the fields after it start with the state (field 3); utime and stime are fields 14 and 15, in clock ticks.
-	auto endOfComm = line.rfind(')');
-	if (endOfComm == std::string::npos) {
-		return false;
-	}
-
-	std::istringstream fields(line.substr(endOfComm + 1));
-	std::string field;
-	unsigned long long utime = 0;
-	unsigned long long stime = 0;
-	for (int index = 3; index <= 15; ++index) {
-		if (!(fields >> field)) {
-			return false;
-		}
-		if (index == 14) {
-			utime = std::strtoull(field.c_str(), nullptr, 10);
-		} else if (index == 15) {
-			stime = std::strtoull(field.c_str(), nullptr, 10);
-		}
-	}
-
-	long ticksPerSecond = sysconf(_SC_CLK_TCK);
-	if (ticksPerSecond <= 0) {
-		ticksPerSecond = 100;
-	}
-	userTimeNs = utime * (1000000000ULL / ticksPerSecond);
-	systemTimeNs = stime * (1000000000ULL / ticksPerSecond);
-
-	std::string comm;
-	{
-		std::ifstream file(base + "/comm");
-		if (!std::getline(file, comm)) {
-			return false;
-		}
-	}
-	std::strncpy(name, comm.c_str(), nameSize - 1);
-	name[nameSize - 1] = '\0';
-
-	return true;
-};
-
 DarlingServer::Thread::RunState DarlingServer::Thread::getRunState() const {
 	auto process = this->process();
 	if (!process || isDead()) {
 		return RunState::Dead;
-	}
-
-	// the threads of the kernel task are not threads of Linux: they run when the server has work for them
-	if (process == Process::kernelProcess()) {
-		return RunState::Interruptible;
 	}
 
 	std::ifstream file("/proc/" + std::to_string(process->id()) + "/task/" + std::to_string(id()) + "/stat");
@@ -1913,18 +1413,11 @@ DarlingServer::Thread::RunState DarlingServer::Thread::getRunState() const {
 	}
 };
 
-void DarlingServer::Thread::waitWhileUserSuspended(dserver_rpc_architecture_t callerArchitecture, uintptr_t threadStateAddress, uintptr_t floatStateAddress) {
-	try {
-		loadStateFromUser(callerArchitecture, threadStateAddress, floatStateAddress);
-	} catch (std::system_error e) {
-		// the process was killed between its suspension signal and this call (SIGKILL of a task-suspended app):
-		// the read fails. Uncaught, this aborted darlingserver and took the whole container down.
-		threadLog.warning() << *this << ": failed to load state from user in waitWhileUserSuspended: " << e.code() << " (" << e.what() << ")" << threadLog.endLog;
-		return;
-	}
+void DarlingServer::Thread::waitWhileUserSuspended(uintptr_t threadStateAddress, uintptr_t floatStateAddress) {
+	loadStateFromUser(threadStateAddress, floatStateAddress);
 	dtape_thread_wait_while_user_suspended(_dtapeThread);
 	try {
-		saveStateToUser(callerArchitecture, threadStateAddress, floatStateAddress);
+		saveStateToUser(threadStateAddress, floatStateAddress);
 	} catch (std::system_error e) {
 		// if we fail to save the state back to the process, that likely means the process died or was killed while waiting.
 		// it's nothing to worry about. just log it and move on.
@@ -1948,7 +1441,7 @@ void DarlingServer::Thread::sendSignal(int signal) const {
 
 void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
 #if DSERVER_ASAN
-	__sanitizer_start_switch_fiber(&_asanOldFakeStack, stack, stackSize);
+	__sanitizer_start_switch_fiber(&asanOldFakeStack, stack, stackSize);
 #endif
 	setcontext(&_resumeContext);
 	__builtin_unreachable();
@@ -1965,9 +1458,6 @@ void DarlingServer::Thread::notifyDead() {
 
 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
 		_dead = true;
-
-		// the thread's TSD may be unmapped from now on
-		_cancelMarkedAddress = 0;
 
 		if (!_activeCall) {
 			// if we have no active call, we won't ever need to run again,
@@ -2027,63 +1517,65 @@ void DarlingServer::Thread::_scheduleRelease() {
 	});
 };
 
-void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transparent) {
+static thread_local std::function<void()> interruptedContinuation = nullptr;
+
+void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
 	// FIXME: this currently does not work properly if the thread was suspended waiting for a lock
-	Thread* self = currentThread().get();
-	auto& interrupt = self->_interrupts.top();
 
 	{
-		std::unique_lock lock(self->_rwlock);
+		std::unique_lock lock(currentThreadVar->_rwlock);
 
-		// replies the client pushed back before this interrupt was entered were sent before anything saved since
-		auto& savedReplies = interrupt.savedReplies;
-		while (!self->_pendingSavedReplies.empty()) {
-			savedReplies.push_front(std::move(self->_pendingSavedReplies.back()));
-			self->_pendingSavedReplies.pop_back();
+		if (currentThreadVar->_pendingSavedReply) {
+			if (currentThreadVar->_interrupts.top().savedReply) {
+				throw std::runtime_error("Pending saved reply would overwrite saved reply");
+			}
+
+			currentThreadVar->_interrupts.top().savedReply = std::move(*currentThreadVar->_pendingSavedReply);
+			currentThreadVar->_pendingSavedReply = std::nullopt;
 		}
 
-		self->_interruptedForSignal = true;
+		currentThreadVar->_interruptedForSignal = true;
 
-		interrupt.continuation = std::exchange(self->_interruptedContinuation, nullptr);
+		interruptedContinuation = currentThreadVar->_interruptedContinuation;
+		currentThreadVar->_interruptedContinuation = nullptr;
 	}
 
-	dtape_thread_sigexc_enter(self->_dtapeThread, transparent);
+	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread);
 
-	self->_didSyscallReturnDuringInterrupt = false;
-	getcontext(&self->_syscallReturnHereDuringInterrupt);
+	currentThreadVar->_didSyscallReturnDuringInterrupt = false;
+	getcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
 
-	if (!self->_didSyscallReturnDuringInterrupt) {
-		if (interrupt.continuation) {
-			interrupt.continuation();
-		} else if (interrupt.interruptedCall) {
-			self->_handlingInterruptedCall = true;
-			self->_pendingCallOverride = true;
-			self->jumpToResume(interrupt.savedStack.base, interrupt.savedStack.size);
+	if (!currentThreadVar->_didSyscallReturnDuringInterrupt) {
+		if (interruptedContinuation) {
+			interruptedContinuation();
+		} else if (currentThreadVar->_interrupts.top().interruptedCall) {
+			currentThreadVar->_handlingInterruptedCall = true;
+			currentThreadVar->_pendingCallOverride = true;
+			currentThreadVar->jumpToResume(currentThreadVar->_interrupts.top().savedStack.base, currentThreadVar->_interrupts.top().savedStack.size);
 		}
-	} else if (self->_handlingInterruptedCall) {
+	} else if (currentThreadVar->_handlingInterruptedCall) {
 #if DSERVER_ASAN
 		const void* dummy;
 		size_t dummy2;
 		__sanitizer_finish_switch_fiber(nullptr, &dummy, &dummy2);
 #endif
 
-		self->_handlingInterruptedCall = false;
-		self->_pendingCallOverride = false;
+		currentThreadVar->_handlingInterruptedCall = false;
+		currentThreadVar->_pendingCallOverride = false;
 	}
 
-	interrupt.continuation = nullptr;
+	interruptedContinuation = nullptr;
 
 	{
-		std::unique_lock lock(self->_rwlock);
+		std::unique_lock lock(currentThreadVar->_rwlock);
 
-		if (interrupt.savedStack.isValid()) {
-			stackPool.free(interrupt.savedStack);
+		if (currentThreadVar->_interrupts.top().savedStack.isValid()) {
+			stackPool.free(currentThreadVar->_interrupts.top().savedStack);
 		}
-		interrupt.savedContinuation = nullptr;
 
-		self->_interruptedForSignal = false;
-		interrupt.interruptedCall = nullptr;
+		currentThreadVar->_interruptedForSignal = false;
+		currentThreadVar->_interrupts.top().interruptedCall = nullptr;
 	}
 
-	dtape_thread_sigexc_enter2(self->_dtapeThread);
+	dtape_thread_sigexc_enter2(currentThreadVar->_dtapeThread);
 };

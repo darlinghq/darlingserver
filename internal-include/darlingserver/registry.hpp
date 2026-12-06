@@ -28,8 +28,6 @@
 #include <shared_mutex>
 #include <optional>
 #include <functional>
-#include <array>
-#include <tuple>
 
 #include <sys/types.h>
 
@@ -47,68 +45,18 @@ namespace DarlingServer {
 		std::unordered_map<typename Entry::NSID, std::shared_ptr<Entry>> _nsmap;
 		std::unordered_map<EternalID, std::shared_ptr<Entry>> _emap;
 		// this is only accessed with the lock held, so no need for atomics
-		uint64_t _eternalCounter = 0;
+		uint64_t _eternalCounter;
 		mutable std::shared_mutex _rwlock;
 
 		// sometimes, the factory used with registerIfAbsent needs to be able to look up other entries
 		// (and the factory is called with the lock held, so trying to acquire the lock again would be a deadlock)
-		struct FactoryScope;
-		static thread_local const FactoryScope* _factoryScope;
-		struct FactoryScope {
-			const Registry* registry;
-			const FactoryScope* previous;
-			explicit FactoryScope(const Registry* owner): registry(owner), previous(_factoryScope) {
-				_factoryScope = this;
-			}
-			~FactoryScope() { _factoryScope = previous; }
-			FactoryScope(const FactoryScope&) = delete;
-			FactoryScope& operator=(const FactoryScope&) = delete;
-		};
-
-		bool _factoryOwnsLock() const {
-			for (auto scope = _factoryScope; scope; scope = scope->previous) {
-				if (scope->registry == this) return true;
-			}
-			return false;
-		}
-
-		using RetiredEntries = std::array<std::shared_ptr<Entry>, 3>;
-		void _publishEntry(const std::shared_ptr<Entry>& entry, RetiredEntries& retired) {
-			auto byID = _map.end();
-			auto byNSID = _nsmap.end();
-			auto byEternalID = _emap.end();
-			bool addedID = false, addedNSID = false, addedEternalID = false;
-			try {
-				// Prepare every potentially allocating slot before changing an old
-				// value or the entry's identity. No lookup can observe these empty
-				// slots while the caller holds the registry's exclusive lock.
-				std::tie(byID, addedID) = _map.try_emplace(entry->id(), nullptr);
-				std::tie(byNSID, addedNSID) = _nsmap.try_emplace(entry->nsid(), nullptr);
-				std::tie(byEternalID, addedEternalID) = _emap.try_emplace(_eternalCounter, nullptr);
-			} catch (...) {
-				if (addedEternalID) _emap.erase(byEternalID);
-				if (addedNSID) _nsmap.erase(byNSID);
-				if (addedID) _map.erase(byID);
-				throw;
-			}
-
-			// Process and Thread identity setters are scalar assignments. The
-			// remaining pointer moves/copies cannot allocate. Keep any displaced
-			// owners alive until the caller has released the registry lock.
-			entry->_setEternalID(_eternalCounter++);
-			retired = {std::move(byID->second), std::move(byNSID->second), std::move(byEternalID->second)};
-			byID->second = entry;
-			byNSID->second = entry;
-			byEternalID->second = entry;
-		}
+		static thread_local bool _registeringWithLockHeld;
 
 	public:
 		using ID = typename Entry::ID;
 		using NSID = typename Entry::NSID;
 
 		std::shared_ptr<Entry> registerIfAbsent(NSID nsid, std::function<std::shared_ptr<Entry>()> entryFactory) {
-			std::shared_ptr<Entry> entry;
-			RetiredEntries retired;
 			std::unique_lock lock(_rwlock);
 
 			auto it2 = _nsmap.find(nsid);
@@ -116,29 +64,35 @@ namespace DarlingServer {
 				return (*it2).second;
 			}
 
-			{
-				FactoryScope registration(this);
-				entry = entryFactory();
-			}
+			_registeringWithLockHeld = true;
+			auto entry = entryFactory();
+			_registeringWithLockHeld = false;
 
 			if (!entry) {
 				return nullptr;
 			}
 
-			_publishEntry(entry, retired);
+			entry->_setEternalID(_eternalCounter++);
+
+			_map[entry->id()] = entry;
+			_nsmap[entry->nsid()] = entry;
+			_emap[entry->eternalID()] = entry;
 
 			return entry;
 		};
 
 		bool registerEntry(std::shared_ptr<Entry> entry, bool replace = false) {
-			RetiredEntries retired;
 			std::unique_lock lock(_rwlock);
 
 			if (!replace && (_map.find(entry->id()) != _map.end() || _nsmap.find(entry->nsid()) != _nsmap.end())) {
 				return false;
 			}
 
-			_publishEntry(entry, retired);
+			entry->_setEternalID(_eternalCounter++);
+
+			_map[entry->id()] = entry;
+			_nsmap[entry->nsid()] = entry;
+			_emap[entry->eternalID()] = entry;
 			return true;
 		};
 
@@ -258,7 +212,7 @@ namespace DarlingServer {
 		std::optional<std::shared_ptr<Entry>> lookupEntryByID(ID id) {
 			std::shared_lock lock(_rwlock, std::defer_lock);
 
-			if (!_factoryOwnsLock()) {
+			if (!_registeringWithLockHeld) {
 				lock.lock();
 			}
 
@@ -273,7 +227,7 @@ namespace DarlingServer {
 		std::optional<std::shared_ptr<Entry>> lookupEntryByNSID(ID nsid) {
 			std::shared_lock lock(_rwlock, std::defer_lock);
 
-			if (!_factoryOwnsLock()) {
+			if (!_registeringWithLockHeld) {
 				lock.lock();
 			}
 
@@ -288,7 +242,7 @@ namespace DarlingServer {
 		std::optional<std::shared_ptr<Entry>> lookupEntryByEternalID(EternalID eid) {
 			std::shared_lock lock(_rwlock, std::defer_lock);
 
-			if (!_factoryOwnsLock()) {
+			if (!_registeringWithLockHeld) {
 				lock.lock();
 			}
 
@@ -347,7 +301,7 @@ namespace DarlingServer {
 };
 
 template<class T>
-thread_local const typename DarlingServer::Registry<T>::FactoryScope* DarlingServer::Registry<T>::_factoryScope = nullptr;
+thread_local bool DarlingServer::Registry<T>::_registeringWithLockHeld = false;
 
 #include <darlingserver/process.hpp>
 #include <darlingserver/thread.hpp>

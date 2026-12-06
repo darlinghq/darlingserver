@@ -24,10 +24,6 @@ struct dtape_task {
 	dtape_mutex_t dyld_info_lock;
 	dtape_condvar_t dyld_info_condvar;
 	struct proc_ident p_ident;
-	// role set with task_policy_set(TASK_CATEGORY_POLICY); TASK_UNSPECIFIED until set
-	_Atomic int category_role;
-	// the task's shared message queue region (see mach_sq.h); NULL until it asks for one
-	struct dtape_sq_region* sq_region;
 	struct task xnu_task;
 };
 
@@ -40,8 +36,5 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 };
 
 void dtape_task_init(void);
-
-// nanoseconds as the mach absolute time unit of the asking task (125/3 ns ticks for arm64)
-uint64_t dtape_current_task_ns_to_mach_units(uint64_t ns);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_

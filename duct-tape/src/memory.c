@@ -10,7 +10,6 @@
 #include <vm/vm_kern.h>
 
 #include <stdlib.h>
-#include <sys/errno.h>
 
 #include <mach_debug/mach_debug.h>
 
@@ -28,21 +27,7 @@ struct kalloc_heap KHEAP_DATA_BUFFERS[1];
 vm_size_t kalloc_max_prerounded = 0;
 
 void* calloc(size_t count, size_t size);
-#if defined(__ANDROID__)
-static inline void* darling_aligned_alloc(size_t alignment, size_t size) {
-	void* ptr = NULL;
-	if (alignment < sizeof(void*)) {
-		alignment = sizeof(void*);
-	}
-	if (posix_memalign(&ptr, alignment, size) != 0) {
-		return NULL;
-	}
-	return ptr;
-}
-#define aligned_alloc darling_aligned_alloc
-#else
 void* aligned_alloc(size_t alignment, size_t size);
-#endif
 
 void* mmap(void* addr, size_t length, int prot, int flags, int fd, long int offset);
 int munmap(void* addr, size_t length);
@@ -57,7 +42,6 @@ int ftruncate(int fd, off_t length);
 #define MAP_SHARED 0x01
 #define MAP_PRIVATE 0x02
 
-#define PROT_NONE 0x0
 #define PROT_READ 0x1
 #define PROT_WRITE 0x2
 #define PROT_EXEC 0x4
@@ -68,30 +52,8 @@ int ftruncate(int fd, off_t length);
 
 #define MFD_CLOEXEC 0x1
 
-// Descriptors whose memfd is mapped by tasks, looked up by the identity the host reports for such a mapping.
-// This lets a named entry be made for memory that is already a mapping of an entry's object (in this task or
-// in a task it was forked from), so the new entry shares that object instead of a snapshot of it.
-// A descriptor leaves the tree when its last reference is dropped, under the same lock as lookups.
-static dtape_mutex_t dtape_descriptor_identity_lock;
-
-static int dtape_map_shared_descriptor_compare(dtape_map_shared_descriptor_t* first, dtape_map_shared_descriptor_t* second) {
-	if (first->device != second->device) {
-		return first->device < second->device ? -1 : 1;
-	}
-	if (first->inode != second->inode) {
-		return first->inode < second->inode ? -1 : 1;
-	}
-	return 0;
-};
-
-RB_HEAD(dtape_map_shared_descriptor_head, dtape_map_shared_descriptor);
-static struct dtape_map_shared_descriptor_head dtape_descriptors_by_identity;
-RB_PROTOTYPE_SC(static, dtape_map_shared_descriptor_head, dtape_map_shared_descriptor, identity_link, dtape_map_shared_descriptor_compare);
-RB_GENERATE(dtape_map_shared_descriptor_head, dtape_map_shared_descriptor, identity_link, dtape_map_shared_descriptor_compare);
-
 void dtape_memory_init(void) {
-	RB_INIT(&dtape_descriptors_by_identity);
-	dtape_mutex_init(&dtape_descriptor_identity_lock);
+
 };
 
 static uint64_t dtape_byte_count_to_page_count_round_up(uint64_t byte_count) {
@@ -144,37 +106,8 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
 
 	desc->memfd = memfd;
 	desc->size = size;
-	desc->identified = false;
-
-	if (dtape_hooks->fd_identity && dtape_hooks->fd_identity(memfd, &desc->device, &desc->inode)) {
-		dtape_mutex_lock(&dtape_descriptor_identity_lock);
-		desc->identified = RB_INSERT(dtape_map_shared_descriptor_head, &dtape_descriptors_by_identity, desc) == NULL;
-		dtape_mutex_unlock(&dtape_descriptor_identity_lock);
-	}
 
 	return desc;
-};
-
-// returns a retained descriptor for the memfd with the given identity, or NULL
-static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_find(uint64_t device, uint64_t inode) {
-	dtape_map_shared_descriptor_t key;
-	dtape_map_shared_descriptor_t* found;
-
-	if (inode == 0) {
-		return NULL;
-	}
-
-	key.device = device;
-	key.inode = inode;
-
-	dtape_mutex_lock(&dtape_descriptor_identity_lock);
-	found = RB_FIND(dtape_map_shared_descriptor_head, &dtape_descriptors_by_identity, &key);
-	if (found) {
-		os_ref_retain(&found->refcount);
-	}
-	dtape_mutex_unlock(&dtape_descriptor_identity_lock);
-
-	return found;
 };
 
 static void dtape_map_shared_descriptor_retain(dtape_map_shared_descriptor_t* desc) {
@@ -182,16 +115,9 @@ static void dtape_map_shared_descriptor_retain(dtape_map_shared_descriptor_t* de
 };
 
 static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* desc) {
-	// dropping the last reference and leaving the identity tree are one step for lookups
-	dtape_mutex_lock(&dtape_descriptor_identity_lock);
 	if (os_ref_release(&desc->refcount) != 0) {
-		dtape_mutex_unlock(&dtape_descriptor_identity_lock);
 		return;
 	}
-	if (desc->identified) {
-		RB_REMOVE(dtape_map_shared_descriptor_head, &dtape_descriptors_by_identity, desc);
-	}
-	dtape_mutex_unlock(&dtape_descriptor_identity_lock);
 
 	close(desc->memfd);
 	free(desc);
@@ -243,9 +169,7 @@ static size_t dtape_map_find_shared_entries_locked(dtape_map_t* map, uint64_t ad
 	}
 
 	RB_FOREACH(entry, dtape_map_shared_entry_head, &map->shared_entries) {
-		// entries and the region are half-open ranges: an entry that ends where the region starts,
-		// or starts where it ends, is only adjacent to it
-		if (entry->address + entry->size <= address || entry->address >= address + size) {
+		if (entry->address + entry->size < address || entry->address > address + size) {
 			continue;
 		}
 
@@ -281,17 +205,10 @@ void dtape_vm_map_destroy(vm_map_t map) {
 };
 
 void vm_map_reference(vm_map_t map) {
-	if (map == VM_MAP_NULL) {
-		return;
-	}
 	os_ref_retain(&map->map_refcnt);
 };
 
 void vm_map_deallocate(vm_map_t map) {
-	// the generated Mach server stubs release every converted map, and a port that is not a task port converts to a null one
-	if (map == VM_MAP_NULL) {
-		return;
-	}
 	os_ref_release_live(&map->map_refcnt);
 };
 
@@ -438,25 +355,21 @@ kern_return_t copyinmap(vm_map_t map, vm_map_offset_t fromaddr, void* todata, vm
 };
 
 int (copyin)(const user_addr_t user_addr, void* kernel_addr, vm_size_t nbytes) {
-	return (copyinmap(current_map(), user_addr, kernel_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
+	return (copyinmap(current_map(), user_addr, kernel_addr, nbytes) == KERN_SUCCESS) ? 0 : 1;
 };
 
 int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
 	// it doesn't actually modify kernel_addr
-	return (copyoutmap(current_map(), (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
+	return (copyoutmap(current_map(), (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : 1;
 };
 
-#ifndef copyinmsg
 int copyinmsg(const user_addr_t user_addr, char* kernel_addr, mach_msg_size_t nbytes) {
 	return (copyin)(user_addr, kernel_addr, nbytes);
 };
-#endif
 
-#ifndef copyoutmsg
 int copyoutmsg(const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
 	return (copyout)(kernel_addr, user_addr, nbytes);
 };
-#endif
 
 kern_return_t kmem_suballoc(vm_map_t parent, vm_offset_t* addr, vm_size_t size, boolean_t pageable, int flags, vm_map_kernel_flags_t vmk_flags, vm_tag_t tag, vm_map_t* new_map) {
 	// this is enough to satisfy ipc_init
@@ -497,11 +410,7 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr, 
 	kr = copyinmap(src_map, src_addr, copy->cpy_kdata, (vm_size_t)len);
 	if (kr != KERN_SUCCESS) {
 		free(copy);
-		// as vm_map_copyin_kernel_buffer() does: a source that cannot be read is an invalid address. macOS 26.7.3 and
-		// 10.14.4 answer KERN_INVALID_ADDRESS from mach_vm_read_overwrite() for page zero and for an address
-		// with bit 60 set (a Swift async frame pointer). Crash reporters walking a stack end the walk on it;
-		// any other error makes them give up the whole report.
-		return KERN_INVALID_ADDRESS;
+		return kr;
 	}
 
 	if (src_destroy) {
@@ -524,11 +433,7 @@ static kern_return_t vm_map_copyout_kernel_buffer(vm_map_t map, vm_map_address_t
 				return KERN_RESOURCE_SHORTAGE;
 			}
 		} else {
-			// a message being received may have had its region mapped already (see dtape_kmsg_reserve_out_of_line())
-			*addr = dtape_thread_take_reserved_region(copy);
-			if (*addr == 0) {
-				*addr = dtape_hooks->task_allocate_pages(map->dtape_task->context, dtape_byte_count_to_page_count_round_up(copy_size), PROT_READ | PROT_WRITE, 0, 0);
-			}
+			*addr = dtape_hooks->task_allocate_pages(map->dtape_task->context, dtape_byte_count_to_page_count_round_up(copy_size), PROT_READ | PROT_WRITE, 0, 0);
 			if (*addr == 0) {
 				return KERN_RESOURCE_SHORTAGE;
 			}
@@ -621,490 +526,32 @@ kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach
 	}
 };
 
-static bool is_named_entry_port(ipc_port_t port) {
-	return IP_VALID(port) && ip_kotype(port) == IKOT_NAMED_ENTRY;
-};
-
-kern_return_t mach_memory_entry_allocate(vm_named_entry_t* user_entry_p, ipc_port_t* user_handle_p) {
-	vm_named_entry_t user_entry = kalloc(sizeof(*user_entry));
-	if (user_entry == NULL) {
-		return KERN_FAILURE;
-	}
-	bzero(user_entry, sizeof(*user_entry));
-
-	named_entry_lock_init(user_entry);
-	user_entry->backing.copy = NULL;
-	user_entry->protection = VM_PROT_NONE;
-	user_entry->ref_count = 1;
-	user_entry->dtape_descriptor = NULL;
-
-	ipc_port_t user_handle = ipc_kobject_alloc_port((ipc_kobject_t)user_entry, IKOT_NAMED_ENTRY, IPC_KOBJECT_ALLOC_MAKE_SEND | IPC_KOBJECT_ALLOC_NSREQUEST);
-	if (user_handle == IP_NULL) {
-		named_entry_lock_destroy(user_entry);
-		kfree(user_entry, sizeof(*user_entry));
-		return KERN_FAILURE;
-	}
-
-	*user_entry_p = user_entry;
-	*user_handle_p = user_handle;
-	return KERN_SUCCESS;
-};
-
-static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor(ipc_port_t port) {
-	if (!is_named_entry_port(port)) {
-		return NULL;
-	}
-	vm_named_entry_t entry = (vm_named_entry_t)ip_get_kobject(port);
-	return entry->dtape_descriptor;
-};
-
-// creates a zero-filled memfd of `size` bytes and, if asked, maps it in the server so it can be filled
-static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor_create(uint64_t size, void** out_server_mapping) {
-	int memfd = memfd_create("darling-memory-entry", MFD_CLOEXEC);
-	if (memfd < 0) {
-		return NULL;
-	}
-
-	if (ftruncate(memfd, size) < 0) {
-		close(memfd);
-		return NULL;
-	}
-
-	if (out_server_mapping) {
-		*out_server_mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
-		if (*out_server_mapping == MAP_FAILED) {
-			close(memfd);
-			return NULL;
-		}
-	}
-
-	dtape_map_shared_descriptor_t* descriptor = dtape_map_shared_descriptor_create(memfd, size);
-	if (!descriptor) {
-		if (out_server_mapping) {
-			munmap(*out_server_mapping, size);
-		}
-		close(memfd);
-	}
-	return descriptor;
-};
-
-// the VM_PROT_* bits of the protection of a region as the task's memory hooks report it
-static vm_prot_t dtape_prot_from_region(int protection) {
-	vm_prot_t prot = VM_PROT_NONE;
-	if (protection & dtape_memory_protection_read) {
-		prot |= VM_PROT_READ;
-	}
-	if (protection & dtape_memory_protection_write) {
-		prot |= VM_PROT_WRITE;
-	}
-	if (protection & dtape_memory_protection_execute) {
-		prot |= VM_PROT_EXECUTE;
-	}
-	return prot;
-};
-
-static int dtape_linux_protection(vm_prot_t protection) {
-	int prot = 0;
-	if (protection & VM_PROT_READ) {
-		prot |= PROT_READ;
-	}
-	if (protection & VM_PROT_WRITE) {
-		prot |= PROT_WRITE;
-	}
-	if (protection & VM_PROT_EXECUTE) {
-		prot |= PROT_EXEC;
-	}
-	return prot;
-};
-
-/*
- * Named entries made here are backed by a memfd (a dtape_map_shared_descriptor_t held by the entry).
- * Every mapping of the entry (mach_vm_map_external) maps that memfd shared, so all tasks that map it
- * see the same pages. Submaps, pagers and caching modes are not supported.
- */
-kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t* size, memory_object_offset_t offset, vm_prot_t permission, ipc_port_t* object_handle, ipc_port_t parent_handle) {
-	const uint64_t page_mask = sysconf(_SC_PAGESIZE) - 1;
-	kern_return_t kr = KERN_SUCCESS;
-	dtape_map_shared_descriptor_t* descriptor = NULL;
-	dtape_map_shared_descriptor_t* parent_descriptor = dtape_memory_entry_descriptor(parent_handle);
-	vm_named_entry_t parent_entry = parent_descriptor ? (vm_named_entry_t)ip_get_kobject(parent_handle) : NULL;
-	vm_named_entry_t user_entry = NULL;
-	ipc_port_t user_handle = IP_NULL;
-	vm_prot_t protections = permission & VM_PROT_ALL;
-	bool mask_protections = (permission & VM_PROT_IS_MASK) != 0;
-	bool use_data_addr = (permission & MAP_MEM_USE_DATA_ADDR) != 0;
-	uint64_t entry_offset = 0;
-	uint64_t offset_in_page = 0;
-	uint64_t map_start;
-	uint64_t map_size;
-	void* staged = NULL;
-
-	if ((permission & MAP_MEM_FLAGS_MASK) & ~MAP_MEM_FLAGS_ALL) {
-		// unknown flags are rejected for forward compatibility, like XNU does
-		return KERN_INVALID_VALUE;
-	}
-
-	if (permission & MAP_MEM_4K_DATA_ADDR) {
-		// 4K-compatible data addresses are only meaningful on 16K-page systems
-		return KERN_NOT_SUPPORTED;
-	}
-
-	if (offset + *size < offset) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	if (permission & MAP_MEM_ONLY) {
-		// only changes the caching mode of an existing entry, which has no meaning here
-		if (use_data_addr || !parent_entry) {
-			return KERN_INVALID_ARGUMENT;
-		}
-		*object_handle = IP_NULL;
-		return KERN_SUCCESS;
-	}
-
-	if (permission & MAP_MEM_NAMED_CREATE) {
-		if (use_data_addr) {
-			return KERN_INVALID_ARGUMENT;
-		}
-		if ((permission & MAP_MEM_PURGABLE) && !(permission & VM_PROT_WRITE)) {
-			return KERN_INVALID_ARGUMENT;
-		}
-
-		map_start = offset & ~page_mask;
-		map_size = ((offset + *size + page_mask) & ~page_mask) - map_start;
-		if (map_size == 0) {
-			*size = 0;
-			*object_handle = IP_NULL;
-			return KERN_SUCCESS;
-		}
-
-		// a new memfd is zero-filled, like a new VM object.
-		// MAP_MEM_PURGABLE entries are never purged (nothing here can purge memory).
-		descriptor = dtape_memory_entry_descriptor_create(map_size, NULL);
-		if (!descriptor) {
-			return KERN_RESOURCE_SHORTAGE;
-		}
-	} else if (parent_entry && !(permission & (MAP_MEM_VM_COPY | MAP_MEM_VM_SHARE | MAP_MEM_NAMED_REUSE))) {
-		// a sub-range of an existing entry, sharing its object
-		named_entry_lock(parent_entry);
-		if (use_data_addr) {
-			if (offset + *size + parent_entry->data_offset > parent_entry->size) {
-				kr = KERN_INVALID_ARGUMENT;
-			}
-			map_start = (offset + parent_entry->data_offset) & ~page_mask;
-			offset_in_page = offset + parent_entry->data_offset - map_start;
-			map_size = ((offset + parent_entry->data_offset + *size + page_mask) & ~page_mask) - map_start;
-		} else {
-			map_start = offset & ~page_mask;
-			map_size = ((offset + *size + page_mask) & ~page_mask) - map_start;
-			if (offset + map_size > parent_entry->size) {
-				kr = KERN_INVALID_ARGUMENT;
-			}
-		}
-		if (mask_protections) {
-			protections &= parent_entry->protection;
-		}
-		if (kr == KERN_SUCCESS && (protections & parent_entry->protection) != protections) {
-			kr = KERN_PROTECTION_FAILURE;
-		}
-		entry_offset = parent_entry->offset + map_start;
-		if (kr == KERN_SUCCESS) {
-			descriptor = parent_entry->dtape_descriptor;
-			dtape_map_shared_descriptor_retain(descriptor);
-		}
-		named_entry_unlock(parent_entry);
-		if (kr != KERN_SUCCESS) {
-			return kr;
-		}
-	} else {
-		// an entry for a range of the target map's memory
-		dtape_memory_region_info_t region_info;
-		vm_prot_t region_protection = VM_PROT_NONE;
-
-		if (target_map == VM_MAP_NULL) {
-			return KERN_INVALID_TASK;
-		}
-
-		map_start = offset & ~page_mask;
-		map_size = ((offset + *size + page_mask) & ~page_mask) - map_start;
-		offset_in_page = use_data_addr ? offset - map_start : 0;
-		if (map_size == 0) {
-			return KERN_INVALID_ARGUMENT;
-		}
-
-		if (!dtape_hooks->task_get_memory_region_info(target_map->dtape_task->context, map_start, &region_info) ||
-		    region_info.start_address > map_start) {
-			return KERN_INVALID_ADDRESS;
-		}
-		if (region_info.start_address + region_info.page_count * (page_mask + 1) < map_start + map_size) {
-			// a range spanning several host mappings is not supported
-			return KERN_NOT_SUPPORTED;
-		}
-		region_protection = dtape_prot_from_region(region_info.protection);
-		if (mask_protections) {
-			protections &= region_protection;
-		}
-		if ((protections & region_protection) != protections) {
-			return KERN_PROTECTION_FAILURE;
-		}
-
-		if (!(permission & MAP_MEM_VM_COPY) && region_info.shared) {
-			// A range that is a mapping of a descriptor's memfd (an entry mapped by mach_vm_map or a range
-			// shared by mach_vm_remap, here or in the task this one was forked from) is shared through that
-			// object, at the offset the mapping has in it.
-			descriptor = dtape_map_shared_descriptor_find(region_info.device, region_info.inode);
-			if (descriptor) {
-				uint64_t object_offset = region_info.map_offset + (map_start - region_info.start_address);
-				if (object_offset + map_size > descriptor->size) {
-					dtape_map_shared_descriptor_release(descriptor);
-					descriptor = NULL;
-				} else {
-					entry_offset = object_offset;
-				}
-			}
-		}
-
-		if (!descriptor && !(permission & MAP_MEM_VM_COPY)) {
-			// a range that is already shared (by mach_vm_remap) is shared through its existing object
-			dtape_map_shared_entry_t* existing[8];
-			size_t existing_count;
-
-			dtape_mutex_lock(&target_map->shared_entry_lock);
-			existing_count = dtape_map_find_shared_entries_locked(target_map, map_start, map_size, existing, sizeof(existing) / sizeof(*existing));
-			for (size_t i = 0; i < existing_count; ++i) {
-				dtape_map_shared_entry_t* candidate = existing[i];
-				if (candidate->address + candidate->size <= map_start || candidate->address >= map_start + map_size) {
-					// only adjacent
-					continue;
-				}
-				if (candidate->address <= map_start && candidate->address + candidate->size >= map_start + map_size) {
-					descriptor = candidate->descriptor;
-					dtape_map_shared_descriptor_retain(descriptor);
-					entry_offset = candidate->page_offset * (page_mask + 1) + (map_start - candidate->address);
-				} else {
-					kr = KERN_NOT_SUPPORTED;
-				}
-				break;
-			}
-			dtape_mutex_unlock(&target_map->shared_entry_lock);
-			if (kr != KERN_SUCCESS) {
-				return kr;
-			}
-		}
-
-		if (!descriptor) {
-			descriptor = dtape_memory_entry_descriptor_create(map_size, &staged);
-			if (!descriptor) {
-				return KERN_RESOURCE_SHORTAGE;
-			}
-
-			kr = copyinmap(target_map, map_start, staged, map_size);
-			if (kr != KERN_SUCCESS) {
-				goto out;
-			}
-
-			if (!(permission & MAP_MEM_VM_COPY) && !region_info.shared) {
-				// The entry shares the range with the task, so the task's pages are replaced
-				// by a shared mapping of the entry's object, keeping their contents and protection.
-				// Like the race in mach_vm_remap_external_shared(), writes by other threads between
-				// the copy above and this replacement are lost.
-				//
-				// Pages extracted into a named entry are inherited shared, not copied, across fork:
-				// the child maps the same memfd.
-				//
-				// A range that is already a shared host mapping (a file, or a mapping of another
-				// named entry) keeps its mapping, and the entry gets a snapshot of its contents.
-				if (dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, map_size / (page_mask + 1), dtape_linux_protection(region_protection), map_start, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != map_start) {
-					// The mapping may still have been made (e.g. when the call to map it was interrupted by a signal
-					// and the request is restarted after it). Keep the object until this thread's next message is sent,
-					// so that a new request for the range finds it through that mapping (see above)
-					// instead of making an entry that doesn't share the task's memory.
-					dtape_thread_t* dthread = dtape_thread_for_xnu_thread(current_thread());
-					if (dthread) {
-						dtape_thread_release_kept_descriptor(dthread);
-						dthread->kept_descriptor = descriptor;
-						descriptor = NULL;
-					}
-					kr = KERN_FAILURE;
-					goto out;
-				}
-			}
-		}
-	}
-
-	kr = mach_memory_entry_allocate(&user_entry, &user_handle);
-	if (kr != KERN_SUCCESS) {
-		goto out;
-	}
-
-	user_entry->dtape_descriptor = descriptor;
-	descriptor = NULL; // the entry now owns the reference
-	user_entry->size = map_size;
-	user_entry->offset = entry_offset;
-	user_entry->data_offset = offset_in_page;
-	user_entry->protection = protections;
-	user_entry->internal = (permission & MAP_MEM_NAMED_CREATE) != 0;
-
-	*size = map_size - offset_in_page;
-	*object_handle = user_handle;
-
-out:
-	if (staged) {
-		munmap(staged, map_size);
-	}
-	if (descriptor) {
-		dtape_map_shared_descriptor_release(descriptor);
-	}
-	return kr;
-};
-
-kern_return_t dtape_thread_reserve_region(vm_map_t map, const void* key, vm_size_t size) {
-	dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
-	if (!thread || map == kernel_map) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	for (size_t i = 0; i < thread->reserved_region_count; ++i) {
-		if (thread->reserved_regions[i].key == key && thread->reserved_regions[i].size == size) {
-			// reserved by an earlier attempt to receive the same message
-			return KERN_SUCCESS;
-		}
-	}
-
-	struct dtape_reserved_region* regions = realloc(thread->reserved_regions, (thread->reserved_region_count + 1) * sizeof(*regions));
-	if (!regions) {
-		return KERN_RESOURCE_SHORTAGE;
-	}
-	thread->reserved_regions = regions;
-
-	// an earlier attempt to receive this message may have been interrupted while the memory was being mapped.
-	// the client still mapped it; take that memory, so that every attempt gets further even if each one is interrupted
-	size_t page_count = dtape_byte_count_to_page_count_round_up(size);
-	uintptr_t address = 0;
-	if (map->dtape_task == dtape_task_for_thread(thread)) {
-		address = dtape_hooks->current_thread_take_stale_mapping(page_count * sysconf(_SC_PAGESIZE));
-	}
-	if (address == 0) {
-		address = dtape_hooks->task_allocate_pages(map->dtape_task->context, page_count, PROT_READ | PROT_WRITE, 0, 0);
-	}
-	if (address == 0) {
-		return KERN_RESOURCE_SHORTAGE;
-	}
-
-	regions[thread->reserved_region_count].key = key;
-	regions[thread->reserved_region_count].address = address;
-	regions[thread->reserved_region_count].size = size;
-	++thread->reserved_region_count;
-	return KERN_SUCCESS;
-};
-
-uintptr_t dtape_thread_take_reserved_region(const void* key) {
-	dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
-	if (!thread) {
-		return 0;
-	}
-
-	for (size_t i = 0; i < thread->reserved_region_count; ++i) {
-		if (thread->reserved_regions[i].key == key) {
-			uintptr_t address = thread->reserved_regions[i].address;
-			thread->reserved_regions[i] = thread->reserved_regions[--thread->reserved_region_count];
-			return address;
-		}
-	}
-	return 0;
-};
-
-void dtape_thread_release_reserved_regions(dtape_thread_t* thread, vm_map_t map) {
-	if (map) {
-		for (size_t i = 0; i < thread->reserved_region_count; ++i) {
-			uintptr_t address = thread->reserved_regions[i].address;
-			vm_map_remove(map, address, vm_map_round_page(address + thread->reserved_regions[i].size, VM_MAP_PAGE_MASK(map)), 0);
-		}
-	}
-	free(thread->reserved_regions);
-	thread->reserved_regions = NULL;
-	thread->reserved_region_count = 0;
-};
-
-void dtape_thread_release_kept_descriptor(dtape_thread_t* thread) {
-	dtape_map_shared_descriptor_t* descriptor = thread->kept_descriptor;
-	thread->kept_descriptor = NULL;
-	if (descriptor) {
-		dtape_map_shared_descriptor_release(descriptor);
-	}
+kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t* size, memory_object_offset_t offset, vm_prot_t permission, ipc_port_t* object_handle, ipc_port_t parent_entry) {
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_memory_entry_access_tracking(ipc_port_t entry_port, int* access_tracking, uint32_t* access_tracking_reads, uint32_t* access_tracking_writes) {
-	if (!is_named_entry_port(entry_port)) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	// access tracking is not available (as on release XNU kernels)
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
-#ifndef VM_LEDGER_TAG_UNCHANGED
-#define VM_LEDGER_TAG_UNCHANGED ((int)-1) // newer SDKs; this tree's imported headers lack it
-#endif
-
 kern_return_t mach_memory_entry_ownership(ipc_port_t entry_port, task_t owner, int ledger_tag, int ledger_flags) {
-	if (ledger_flags & ~VM_LEDGER_FLAGS) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	// VM_LEDGER_TAG_UNCHANGED (-1, defined in the public <mach/vm_statistics.h> of newer SDKs) keeps the tag and
-	// changes only the owner. VM_LEDGER_TAG_NONE is accepted too.
-	if (ledger_tag != VM_LEDGER_TAG_NONE && ledger_tag != VM_LEDGER_TAG_UNCHANGED && (ledger_tag < 0 || ledger_tag > VM_LEDGER_TAG_MAX)) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	if (!is_named_entry_port(entry_port)) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	// there are no memory ledgers; ownership has no observable effect
-	dtape_stub_safe();
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_memory_entry_purgable_control(ipc_port_t entry_port, vm_purgable_t control, int* state) {
-	// XNU answers a port that is not a named entry with KERN_INVALID_ARGUMENT,
-	// and so does every control (GET_STATE included) on a non-purgeable object;
-	// neither kind of entry exists here
-	return KERN_INVALID_ARGUMENT;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_memory_info(host_priv_t host, mach_zone_name_array_t* namesp, mach_msg_type_number_t* namesCntp, mach_zone_info_array_t* infop, mach_msg_type_number_t* infoCntp, mach_memory_info_array_t* memoryInfop, mach_msg_type_number_t* memoryInfoCntp) {
-	// guest-reachable through MIG.
-	// No zone allocator here; XNU answers this way when its zone info is unavailable to the caller.
-	if (host == HOST_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_memory_object_memory_entry(host_t host, boolean_t internal, vm_size_t size, vm_prot_t permission, memory_object_t pager, ipc_port_t* entry_handle) {
-	// guest-reachable through MIG.
-	// There are no pagers (convert_port_to_memory_object() gives none); mach_make_memory_entry_64() makes entries.
-	if (host == HOST_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	if (pager != MEMORY_OBJECT_NULL || !internal) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	dtape_stub_safe("anonymous entry without a map");
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_memory_object_memory_entry_64(host_t host, boolean_t internal, vm_object_offset_t size, vm_prot_t permission, memory_object_t pager, ipc_port_t* entry_handle) {
-	// guest-reachable through MIG.
-	// There are no pagers (convert_port_to_memory_object() gives none); mach_make_memory_entry_64() makes entries.
-	if (host == HOST_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	if (pager != MEMORY_OBJECT_NULL || !internal) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	dtape_stub_safe("anonymous entry without a map");
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 void pmap_require(pmap_t pmap) {
@@ -1112,282 +559,43 @@ void pmap_require(pmap_t pmap) {
 };
 
 kern_return_t vm_allocate_cpm(host_priv_t host_priv, vm_map_t map, vm_address_t* addr, vm_size_t size, int flags) {
-	// guest-reachable through MIG.
-	// XNU builds without VM_CPM answer KERN_FAILURE.
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t vm32_mapped_pages_info(vm_map_t map, page_address_array_t* pages, mach_msg_type_number_t* pages_count) {
-	// guest-reachable through MIG.
-	// XNU without MACH_VM_DEBUG.
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t vm32_region_info(vm_map_t map, vm32_offset_t address, vm_info_region_t* regionp, vm_info_object_array_t* objectsp, mach_msg_type_number_t* objectsCntp) {
-	// guest-reachable through MIG.
-	// XNU without MACH_VM_DEBUG.
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t vm32_region_info_64(vm_map_t map, vm32_offset_t address, vm_info_region_64_t* regionp, vm_info_object_array_t* objectsp, mach_msg_type_number_t* objectsCntp) {
-	// guest-reachable through MIG.
-	// XNU without MACH_VM_DEBUG.
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 memory_object_t convert_port_to_memory_object(mach_port_t port) {
-	// called by the mach_memory_object_memory_entry(_64) MIG routines for their pager argument.
-	// There are no memory object (pager) ports here.
-	return MEMORY_OBJECT_NULL;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_behavior_set(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, vm_behavior_t new_behavior) {
-	// guest-reachable through MIG.
-	// The hints are only advice (Linux pages them as it likes); accepted after XNU's argument checks.
-	if (map == VM_MAP_NULL || start + size < start) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	if (size == 0) {
-		return KERN_SUCCESS;
-	}
-	switch (new_behavior) {
-		case VM_BEHAVIOR_DEFAULT: case VM_BEHAVIOR_RANDOM: case VM_BEHAVIOR_SEQUENTIAL: case VM_BEHAVIOR_RSEQNTL:
-		case VM_BEHAVIOR_ZERO_WIRED_PAGES: case VM_BEHAVIOR_WILLNEED: case VM_BEHAVIOR_DONTNEED: case VM_BEHAVIOR_FREE:
-		case VM_BEHAVIOR_REUSABLE: case VM_BEHAVIOR_REUSE: case VM_BEHAVIOR_CAN_REUSE: case VM_BEHAVIOR_PAGEOUT:
-			return KERN_SUCCESS;
-		default:
-			return KERN_INVALID_ARGUMENT;
-	}
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_inherit(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, vm_inherit_t new_inheritance) {
-	// Inheritance is not tracked: a Darling fork is a Linux fork, which copies private mappings. VM_INHERIT_COPY
-	// is therefore what every mapping already does and is accepted (after XNU's argument checks); sharing the
-	// range with a child, or leaving it out of the child, cannot be done and is refused rather than ignored.
-	if (map == VM_MAP_NULL || start + size < start || new_inheritance > VM_INHERIT_LAST_VALID) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	return new_inheritance == VM_INHERIT_COPY ? KERN_SUCCESS : KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, mach_vm_size_t size, vm_machine_attribute_t attribute, vm_machine_attribute_val_t* value) {
-	// guest-reachable through MIG.
-	// x86 keeps caches coherent: XNU's pmap_attribute() on Intel answers KERN_INVALID_ARGUMENT for everything but
-	// MATTR_CACHE, which needs no work.
-	if (map == VM_MAP_NULL || addr + size < addr) {
-		return KERN_INVALID_ADDRESS;
-	}
-	if (attribute == MATTR_CACHE) {
-		return KERN_SUCCESS;
-	}
-	return KERN_INVALID_ARGUMENT;
-};
-
-// maps `page_count` pages in the task: anonymous memory if `descriptor` is NULL, otherwise its memfd (shared) from `page_offset`
-static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_t* descriptor, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
-	if (descriptor) {
-		return dtape_hooks->task_map_file(map->dtape_task->context, descriptor->memfd, page_count, prot, address, page_offset, flags);
-	} else {
-		return dtape_hooks->task_allocate_pages(map->dtape_task->context, page_count, prot, address, flags);
-	}
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance) {
-	const uint64_t page_size = sysconf(_SC_PAGESIZE);
-	const uint64_t page_mask = page_size - 1;
-	bool mask_cur_protection = (cur_protection & VM_PROT_IS_MASK) != 0;
-	bool mask_max_protection = (max_protection & VM_PROT_IS_MASK) != 0;
-	dtape_map_shared_descriptor_t* descriptor = NULL;
-	uint64_t object_offset = 0;
-	kern_return_t kr = KERN_SUCCESS;
-
-	cur_protection &= ~VM_PROT_IS_MASK;
-	max_protection &= ~VM_PROT_IS_MASK;
-
-	if (target_map == VM_MAP_NULL || address == NULL || (flags & ~VM_FLAGS_USER_MAP) ||
-	    (cur_protection & ~VM_PROT_ALL) || (max_protection & ~VM_PROT_ALL) ||
-	    inheritance > VM_INHERIT_LAST_VALID || initial_size == 0) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	if (flags & VM_FLAGS_RETURN_4K_DATA_ADDR) {
-		// only meaningful on 16K-page systems
-		return KERN_NOT_SUPPORTED;
-	}
-
-	// The inheritance is not recorded: every mapping is inherited across fork the way Linux does it,
-	// i.e. anonymous memory is copied and named-entry memory is shared.
-	// VM_FLAGS_PURGABLE memory is never purged (nothing here can purge memory).
-	// VM_FLAGS_TPRO is otherwise accepted and has no further effect: the mapping stays as requested.
-	if ((flags & VM_FLAGS_TPRO) &&
-	    ((max_protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE) || !(cur_protection & VM_PROT_READ))) {
-		return KERN_PROTECTION_FAILURE;
-	}
-
-	if (IP_VALID(port)) {
-		vm_named_entry_t entry;
-
-		if (ip_kotype(port) != IKOT_NAMED_ENTRY) {
-			// memory object (pager) ports are not supported
-			return KERN_INVALID_OBJECT;
-		}
-
-		entry = (vm_named_entry_t)ip_get_kobject(port);
-
-		named_entry_lock(entry);
-		if (!entry->dtape_descriptor) {
-			kr = KERN_INVALID_OBJECT;
-		} else {
-			if (flags & VM_FLAGS_RETURN_DATA_ADDR) {
-				offset += entry->data_offset;
-			}
-			if (mask_max_protection) {
-				max_protection &= entry->protection;
-			}
-			if (mask_cur_protection) {
-				cur_protection &= entry->protection;
-			}
-			// XNU refuses rights the entry does not grant (e.g. writable mappings of a read-only entry)
-			if ((entry->protection & max_protection) != max_protection ||
-			    (entry->protection & cur_protection) != cur_protection) {
-				kr = KERN_INVALID_RIGHT;
-			} else if (offset + initial_size < offset || entry->size < offset + initial_size) {
-				kr = KERN_INVALID_ARGUMENT;
-			} else {
-				descriptor = entry->dtape_descriptor;
-				dtape_map_shared_descriptor_retain(descriptor);
-				object_offset = entry->offset + offset;
-			}
-		}
-		named_entry_unlock(entry);
-
-		if (kr != KERN_SUCCESS) {
-			return kr;
-		}
-	}
-
-	uint64_t offset_in_page = object_offset & page_mask;
-	if (initial_size > UINT64_MAX - offset_in_page - page_mask) {
-		if (descriptor) {
-			dtape_map_shared_descriptor_release(descriptor);
-		}
-		return KERN_INVALID_ARGUMENT;
-	}
-	uint64_t page_count = (offset_in_page + initial_size + page_mask) / page_size;
-	uint64_t page_offset = object_offset / page_size;
-	int prot = dtape_linux_protection(cur_protection);
-	uintptr_t mapped = 0;
-
-	// A copy of an entry (copy TRUE) is private memory that starts with the entry's contents, the way macOS maps
-	// it copy-on-write: anonymous pages, writable while the contents are put in, then given the protection asked
-	// for. Later changes on either side are not seen by the other. (Crash reporters map pages of the crashed task
-	// this way, to read the pages of an image.)
-	dtape_map_shared_descriptor_t* copy_source = (copy && descriptor) ? descriptor : NULL;
-	dtape_map_shared_descriptor_t* map_descriptor = copy_source ? NULL : descriptor;
-	int map_prot = copy_source ? (PROT_READ | PROT_WRITE) : prot;
-
-	if (!(flags & VM_FLAGS_ANYWHERE)) {
-		if (((*address & ~page_mask) & mask) != 0) {
-			kr = KERN_NO_SPACE;
-		} else {
-			dtape_memory_flags_t memflags = dtape_memory_flag_fixed;
-			if (flags & VM_FLAGS_OVERWRITE) {
-				memflags |= dtape_memory_flag_overwrite;
-			}
-			mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, memflags);
-			if (!mapped) {
-				kr = KERN_NO_SPACE;
-			}
-		}
-	} else if ((mask | page_mask) == page_mask) {
-		// *address is only a hint for where to start looking
-		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, dtape_memory_flag_none);
-		if (!mapped) {
-			kr = KERN_NO_SPACE;
-		}
-	} else {
-		// the address must be aligned to (mask + 1): reserve enough space to find an aligned
-		// address in it, map there, and give back the rest of the reservation
-		uint64_t alignment_mask = mask | page_mask;
-		// page_mask is part of alignment_mask, so this equals (alignment_mask + 1) / page_size without overflowing
-		uint64_t alignment_pages = alignment_mask / page_size + 1;
-		uint64_t max_pages = (target_map->max_offset < SIZE_MAX ? target_map->max_offset : SIZE_MAX) / page_size;
-		if (page_count > max_pages || alignment_pages - 1 > max_pages - page_count) {
-			kr = KERN_NO_SPACE;
-		} else {
-			uint64_t reserved_pages = page_count + alignment_pages - 1;
-			uintptr_t reserved = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, reserved_pages, PROT_NONE, *address & ~page_mask, dtape_memory_flag_none);
-			if (!reserved) {
-				kr = KERN_NO_SPACE;
-			} else {
-				uintptr_t aligned = (reserved + alignment_mask) & ~(uintptr_t)alignment_mask;
-				uintptr_t reserved_end = reserved + reserved_pages * page_size;
-				uintptr_t mapped_end = aligned + page_count * page_size;
-
-				mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
-				if (!mapped) {
-					kr = KERN_NO_SPACE;
-					dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, reserved_pages);
-				} else {
-					if (aligned > reserved) {
-						dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, (aligned - reserved) / page_size);
-					}
-					if (reserved_end > mapped_end) {
-						dtape_hooks->task_free_pages(target_map->dtape_task->context, mapped_end, (reserved_end - mapped_end) / page_size);
-					}
-				}
-			}
-		}
-	}
-
-	if (kr == KERN_SUCCESS && copy_source) {
-		// the entry's bytes from its memfd; pages past its end stay zero (mapping them would fault)
-		uint64_t start = page_offset * page_size;
-		uint64_t length = page_count * page_size;
-		uint64_t available = copy_source->size > start ? copy_source->size - start : 0;
-		uint64_t copied = available < length ? available : length;
-		if (copied > 0) {
-			void* contents = mmap(NULL, copied, PROT_READ, MAP_SHARED, copy_source->memfd, start);
-			if (contents == (void*)-1) {
-				kr = KERN_RESOURCE_SHORTAGE;
-			} else {
-				if (!dtape_hooks->task_write_memory(target_map->dtape_task->context, mapped, contents, copied)) {
-					kr = KERN_FAILURE;
-				}
-				munmap(contents, copied);
-			}
-		}
-		if (kr == KERN_SUCCESS && map_prot != prot &&
-		    !dtape_hooks->task_change_protection(target_map->dtape_task->context, mapped, page_count, prot)) {
-			kr = KERN_FAILURE;
-		}
-		if (kr != KERN_SUCCESS) {
-			dtape_hooks->task_free_pages(target_map->dtape_task->context, mapped, page_count);
-		}
-	}
-
-	// the task's mapping keeps the memfd open; the server does not need it any longer
-	if (descriptor) {
-		dtape_map_shared_descriptor_release(descriptor);
-	}
-
-	if (kr != KERN_SUCCESS) {
-		return kr;
-	}
-
-	*address = mapped;
-	if (flags & VM_FLAGS_RETURN_DATA_ADDR) {
-		*address += offset_in_page;
-	}
+	dtape_stub_safe();
 	return KERN_SUCCESS;
 };
 
 kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, vm_sync_t sync_flags) {
-	if (map == VM_MAP_NULL) {
-		// the port did not name a task whose memory the caller may look at
-		return KERN_INVALID_ARGUMENT;
-	}
-
 	int linux_flags = 0;
 
 	// TODO: give the Linux bits names/macros
@@ -1412,55 +620,19 @@ kern_return_t mach_vm_msync(vm_map_t map, mach_vm_offset_t address, mach_vm_size
 };
 
 kern_return_t mach_vm_page_info(vm_map_t map, mach_vm_address_t address, vm_page_info_flavor_t flavor, vm_page_info_t info, mach_msg_type_number_t* count) {
-	if (map == VM_MAP_NULL) {
-		// the port did not name a task whose memory the caller may look at
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	if (!count) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	// validate the request as XNU does, so unknown flavors keep their usual error
-	switch (flavor) {
-		case VM_PAGE_INFO_BASIC:
-			// XNU also accepts one int less (the structure was once unpadded)
-			if (*count != VM_PAGE_INFO_BASIC_COUNT && *count != VM_PAGE_INFO_BASIC_COUNT - 1) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			break;
-		default:
-			return KERN_INVALID_ARGUMENT;
-	}
-
-	// Page accounting is not implemented; let the caller handle unsupported queries.
-	*count = 0;
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_page_query(vm_map_t map, mach_vm_offset_t offset, int* disposition, int* ref_count) {
-	return vm_map_page_query_internal(map, offset, disposition, ref_count);
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_page_range_query(vm_map_t map, mach_vm_offset_t address, mach_vm_size_t size, mach_vm_address_t dispositions_addr, mach_vm_size_t* dispositions_count) {
-	// Page accounting is not implemented; let the caller handle unsupported queries.
-	if (dispositions_count) *dispositions_count = 0;
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection) {
-	if (map == VM_MAP_NULL) {
-		// the port did not name a task whose memory the caller may look at
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	// XNU's vm_map_protect with set_maximum only lowers (current &= new max) and never grants a
-	// right; this set the current protection to the new maximum (vm_protect(t, a, n, TRUE, VM_PROT_ALL) made a guard
-	// page RWX). There is no maximum on Linux and the current protection of another task isn't known here cheaply:
-	// a maximum that is everything changes nothing, anything else is left as is (the in-process trap does it exactly).
-	if (set_maximum) {
-		return KERN_SUCCESS;
-	}
+	// we ignore `set_maximum`
 
 	int prot = 0;
 
@@ -1486,97 +658,32 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 };
 
 kern_return_t mach_vm_purgable_control(vm_map_t map, mach_vm_offset_t address, vm_purgable_t control, int* state) {
-	// the MIG path (another task's map, or the trap's fallback) aborted darlingserver and with it
-	// every process. Same answer as the in-process trap (libsystem_kernel mach_traps.c): nothing is ever purged here.
-	if (!state && control != VM_PURGABLE_PURGE_ALL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	switch (control) {
-		case VM_PURGABLE_SET_STATE:
-		case VM_PURGABLE_GET_STATE:
-			*state = VM_PURGABLE_NONVOLATILE;
-			return KERN_SUCCESS;
-		case VM_PURGABLE_PURGE_ALL:
-			return KERN_SUCCESS;
-		default:
-			return KERN_INVALID_ARGUMENT;
-	}
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_read_list(vm_map_t map, mach_vm_read_entry_t data_list, natural_t count) {
-	// guest-reachable through MIG (also vm32 read_list). XNU's own body
-	// (xnu://7195.141.2/osfmk/vm/vm_user.c) on our vm_map_copyin / vm_map_copyout.
-	mach_msg_type_number_t i;
-	kern_return_t error;
-	vm_map_copy_t copy;
-
-	if (map == VM_MAP_NULL || count > VM_MAP_ENTRY_MAX) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	error = KERN_SUCCESS;
-	for (i = 0; i < count; i++) {
-		vm_map_address_t map_addr = (vm_map_address_t)(data_list[i].address);
-		vm_map_size_t map_size = (vm_map_size_t)(data_list[i].size);
-
-		if (map_size != 0) {
-			error = vm_map_copyin(map, map_addr, map_size, FALSE, &copy);
-			if (KERN_SUCCESS == error) {
-				error = vm_map_copyout(current_task()->map, &map_addr, copy);
-				if (KERN_SUCCESS == error) {
-					data_list[i].address = map_addr;
-					continue;
-				}
-				vm_map_copy_discard(copy);
-			}
-		}
-		data_list[i].address = (mach_vm_address_t)0;
-		data_list[i].size = (mach_vm_size_t)0;
-	}
-	return error;
-};
-
-// the end of the task's user address space. Linux lists the x86_64 vsyscall page (at 0xffffffffff600000) among the
-// mappings of a 64-bit process, but it lies in the kernel half of the address space and is not part of the task's memory.
-// user space is the lower half of the address space for 64-bit processes (x86_64 and arm64) and the low 4 GiB for 32-bit ones.
-static uint64_t region_lookup_end(vm_map_t map) {
-	return (map->max_offset > VM_MAX_ADDRESS) ? (1ULL << 63) : (1ULL << 32);
-};
-
-// finds the region containing `address`, else the next one above it, as XNU's region lookups do.
-// returns false if there is no region at or above `address` in the user address space.
-static bool region_at_or_above(vm_map_t map, uint64_t address, dtape_memory_region_info_t* region_info) {
-	const uint64_t end = region_lookup_end(map);
-
-	if (address >= end) {
-		return false;
-	}
-
-	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, address, region_info)) {
-		uintptr_t next = dtape_hooks->task_get_next_region(map->dtape_task->context, address);
-		if (next == 0 || next >= end || !dtape_hooks->task_get_memory_region_info(map->dtape_task->context, next, region_info)) {
-			return false;
-		}
-	}
-
-	return region_info->start_address < end;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_vm_region(vm_map_t map, mach_vm_offset_t* address, mach_vm_size_t* size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t* count, mach_port_t* object_name) {
-	if (map == VM_MAP_NULL) {
-		// the port did not name a task whose memory the caller may look at
-		return KERN_INVALID_ARGUMENT;
-	}
-
 	switch (flavor) {
 		case VM_REGION_BASIC_INFO:
 		case VM_REGION_BASIC_INFO_64: {
 			kern_return_t kr = KERN_FAILURE;
 			dtape_memory_region_info_t region_info;
 
-			if (!region_at_or_above(map, *address, &region_info)) {
-				kr = KERN_INVALID_ADDRESS;
-				goto region_info_out;
+			uintptr_t addr_to_check = *address;
+
+			if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
+				addr_to_check = dtape_hooks->task_get_next_region(map->dtape_task->context, addr_to_check);
+				if (addr_to_check == 0) {
+					kr = KERN_NO_SPACE;
+					goto region_info_out;
+				}
+				if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
+					kr = KERN_FAILURE;
+					goto region_info_out;
+				}
 			}
 
 			*address = region_info.start_address;
@@ -1648,72 +755,12 @@ region_info_out:
 
 			return kr;
 		};
-		case VM_REGION_TOP_INFO: {
-			dtape_memory_region_info_t region_info;
-			uint64_t private_pages = 0;
-			uint64_t shared_pages = 0;
-			vm_region_top_info_t out = (vm_region_top_info_t)info;
-
-			if (object_name)
-				*object_name = IP_NULL;
-
-			if (*count < VM_REGION_TOP_INFO_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			if (!region_at_or_above(map, *address, &region_info)) {
-				return KERN_INVALID_ADDRESS;
-			}
-
-			if (!dtape_hooks->task_get_region_residency(map->dtape_task->context, region_info.start_address, &private_pages, &shared_pages)) {
-				private_pages = 0;
-				shared_pages = 0;
-			}
-
-			*address = region_info.start_address;
-			*size = region_info.page_count * sysconf(_SC_PAGESIZE);
-			*count = VM_REGION_TOP_INFO_COUNT;
-
-			memset(out, 0, sizeof(*out));
-			// an identifier of the memory object: the backing file or shared memory object, else the region itself
-			out->obj_id = (unsigned int)((region_info.inode != 0) ? (region_info.device ^ region_info.inode) : (region_info.start_address >> 12));
-			if (region_info.shared) {
-				// shared memory (a mapped memory entry or file mapped shared): all its resident pages count as shared
-				out->share_mode = SM_SHARED;
-				out->ref_count = 2;
-				out->shared_pages_resident = (unsigned int)(private_pages + shared_pages);
-			} else if (region_info.inode != 0) {
-				// a private file mapping: copy-on-write of the file's pages
-				out->share_mode = SM_COW;
-				out->ref_count = 2;
-				out->private_pages_resident = (unsigned int)private_pages;
-				out->shared_pages_resident = (unsigned int)shared_pages;
-			} else if (private_pages + shared_pages == 0) {
-				// anonymous memory that was never touched has no memory object yet
-				out->share_mode = SM_EMPTY;
-				out->obj_id = 0;
-			} else {
-				out->share_mode = SM_PRIVATE;
-				out->ref_count = 1;
-				out->private_pages_resident = (unsigned int)(private_pages + shared_pages);
-			}
-			return KERN_SUCCESS;
-		};
 		default:
-			// the flavor is guest-controlled: reject it as XNU does, never abort the server
-			dtape_log_debug("%s: unsupported flavor %d", __FUNCTION__, flavor);
-			if (object_name)
-				*object_name = IP_NULL;
-			return KERN_INVALID_ARGUMENT;
+			dtape_stub_unsafe("Unimplemented flavor");
 	}
 };
 
 kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, mach_vm_size_t* size, uint32_t* depth, vm_region_recurse_info_t info, mach_msg_type_number_t* infoCnt) {
-	if (map == VM_MAP_NULL) {
-		// the port did not name a task whose memory the caller may look at
-		return KERN_INVALID_ARGUMENT;
-	}
-
 	kern_return_t kr = KERN_FAILURE;
 	dtape_memory_region_info_t region_info;
 
@@ -1721,9 +768,18 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
 		*depth = 0;
 	}
 
-	if (!region_at_or_above(map, *address, &region_info)) {
-		kr = KERN_INVALID_ADDRESS;
-		goto out;
+	uintptr_t addr_to_check = *address;
+
+	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
+		addr_to_check = dtape_hooks->task_get_next_region(map->dtape_task->context, addr_to_check);
+		if (addr_to_check == 0) {
+			kr = KERN_NO_SPACE;
+			goto out;
+		}
+		if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, addr_to_check, &region_info)) {
+			kr = KERN_FAILURE;
+			goto out;
+		}
 	}
 
 	*address = region_info.start_address;
@@ -1808,10 +864,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 		goto src_setup_done;
 	} else if (src_existing_entry_count != 0) {
 		// TODO: handle this case gracefully
-		dtape_mutex_unlock(&src_map->shared_entry_lock);
-		dtape_stub_safe("Cannot complexly remap existing shared regions yet");
-		kr = KERN_NOT_SUPPORTED;
-		goto out;
+		dtape_stub_unsafe("Cannot complexly remap existing shared regions yet");
 	}
 
 	dtape_mutex_unlock(&src_map->shared_entry_lock);
@@ -1869,21 +922,9 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 	src_shared_entry = NULL; // the map now owns the shared entry
 
 src_setup_done:
-	{
-		dtape_memory_flags_t target_flags = dtape_memory_flag_none;
-		vm_map_address_t req_addr = 0;
-		if (!(flags & VM_FLAGS_ANYWHERE)) {
-			target_flags |= dtape_memory_flag_fixed;
-			req_addr = mach_vm_trunc_page(*address);
-			if (flags & VM_FLAGS_OVERWRITE) {
-				target_flags |= dtape_memory_flag_overwrite;
-			}
-		}
-		target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, req_addr, 0, target_flags);
-	}
+	target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, 0, 0, dtape_memory_flag_none);
 	if (!target_addr) {
-		// a fixed address that cannot be mapped (the range is in use and VM_FLAGS_OVERWRITE is not set) is KERN_NO_SPACE
-		kr = (flags & VM_FLAGS_ANYWHERE) ? KERN_FAILURE : KERN_NO_SPACE;
+		kr = KERN_FAILURE;
 		goto out;
 	}
 
@@ -1936,11 +977,6 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	vm_map_address_t addr = 0;
 	bool dealloc = false;
 
-	// a port that is not a task port converts to a null map
-	if (target_map == VM_MAP_NULL || src_map == VM_MAP_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
 	if (!copy) {
 		return mach_vm_remap_external_shared(target_map, address, size, mask, flags, src_map, memory_address, cur_protection, max_protection, inheritance);
 	}
@@ -1957,22 +993,6 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	if (flags & VM_FLAGS_OVERWRITE) {
 		memflags |= dtape_memory_flag_overwrite;
 	}
-
-	// read the source region's protection BEFORE allocating the
-	// destination. A fixed-overwrite copy can remap a page onto itself, so the
-	// allocation below would replace the source's protection with rwx and a
-	// later query would read rwx. The source must be one region spanning the
-	// whole copied range; otherwise the copy keeps the old rwx/report-rw
-	// behaviour. See the protection step after the copy.
-	const uintptr_t src_page = (uintptr_t) sysconf(_SC_PAGESIZE);
-	dtape_memory_region_info_t src_region;
-	vm_prot_t src_prot = VM_PROT_NONE;
-	bool src_uniform = size != 0 &&
-	    dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, (uintptr_t) memory_address, &src_region) &&
-	    src_region.start_address <= (uintptr_t) memory_address &&
-	    src_region.start_address + src_region.page_count * src_page >= (uintptr_t) memory_address + size;
-	if (src_uniform)
-		src_prot = dtape_prot_from_region(src_region.protection);
 
 	int prot = PROT_READ | PROT_WRITE;
 
@@ -1998,31 +1018,11 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	// a successful copy-out consumes the copy
 	mem_copy = NULL;
 
-	// XNU's copy keeps the source's current protection and
-	// reports it as cur_protection, with the full maximum (measured on macOS
-	// 15: a copy of r-x __TEXT comes back cur r-x, max rwx). The destination
-	// was allocated rwx so the data could be written; tighten it to the
-	// source's protection, captured above before the allocation. Only the
-	// single uniform-region source is handled (libobjc's block trampolines
-	// copy an r-x template and only execute it; mach_vm_read-style copies take
-	// one segment). The protection is applied to exactly the destination
-	// allocation [addr, addr + round_up(size)), never beyond it. Anything else
-	// (a split source, an unreadable region, a failed change) keeps the old
-	// behaviour: left rwx, reported rw.
-	{
-		const size_t dest_pages = dtape_byte_count_to_page_count_round_up(size);
-		bool uniform = src_uniform;
-		if (uniform) {
-			int linux_prot = ((src_prot & VM_PROT_READ) ? PROT_READ : 0) |
-			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
-			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
-			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC) &&
-			    !dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot))
-				uniform = false; /* could not tighten: fall back, leave it rwx */
-		}
-		*max_protection = VM_PROT_ALL;
-		*cur_protection = uniform ? src_prot : (VM_PROT_READ | VM_PROT_WRITE);
-	}
+	dtape_stub_safe("Determine correct protections for copied memory");
+	*max_protection = VM_PROT_ALL;
+	// LLDB doesn't like it when we tell it that memory is executable;
+	// so don't tell it that it's executable, even if it is
+	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
 	*address = addr;
 
 out:
@@ -2079,7 +1079,7 @@ kern_return_t mach_vm_remap_new_external(vm_map_t target_map, mach_vm_offset_t* 
 	}
 
 	map_addr = (vm_map_offset_t)*address;
-
+	
 	// I wasn't able to find an reimplementation of vm_map_remap in darlingserver,
 	// so we will use mach_vm_remap_external for the time being.
 	kr = mach_vm_remap_external(target_map,
@@ -2104,24 +1104,11 @@ kern_return_t mach_vm_remap_new_external(vm_map_t target_map, mach_vm_offset_t* 
 };
 
 kern_return_t mach_vm_wire_external(host_priv_t host_priv, vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, vm_prot_t access) {
-	// guest-reachable through MIG.
-	// Nothing is paged out of a guest's processes in a way they could notice, so wiring is accepted (as
-	// vm_map_wire_kernel and vm32__task_wire here) after XNU's checks.
-	if (host_priv == HOST_PRIV_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	if (map == VM_MAP_NULL || (access & ~VM_PROT_ALL) != 0 || start + size < start) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_zone_force_gc(host_t host) {
-	// guest-reachable through MIG.
-	if (host == HOST_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_zone_get_btlog_records(host_priv_t host, mach_zone_name_t name, zone_btrecord_array_t* recsp, mach_msg_type_number_t* recsCntp) {
@@ -2135,52 +1122,31 @@ kern_return_t mach_zone_get_zlog_zones(host_priv_t host, mach_zone_name_array_t*
 };
 
 kern_return_t mach_zone_info(host_priv_t host, mach_zone_name_array_t* namesp, mach_msg_type_number_t* namesCntp, mach_zone_info_array_t* infop, mach_msg_type_number_t* infoCntp) {
-	// guest-reachable through MIG.
-	// No zone allocator to describe.
-	if (host == HOST_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_zone_info_for_largest_zone(host_priv_t host, mach_zone_name_t* namep, mach_zone_info_t* infop) {
-	// guest-reachable through MIG.
-	// No zone allocator to describe.
-	if (host == HOST_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t mach_zone_info_for_zone(host_priv_t host, mach_zone_name_t name, mach_zone_info_t* infop) {
-	// guest-reachable through MIG.
-	// No zone allocator to describe.
-	if (host == HOST_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t vm_map_page_query_internal(vm_map_t target_map, vm_map_offset_t offset, int* disposition, int* ref_count) {
-	// Page accounting is not implemented; let the caller handle unsupported queries.
-	if (disposition) *disposition = 0;
-	if (ref_count) *ref_count = 0;
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t vm_map_purgable_control(vm_map_t map, vm_map_offset_t address, vm_purgable_t control, int* state) {
-	// reached from vm32 purgable_control (MIG). Same answer as mach_vm_purgable_control().
-	return mach_vm_purgable_control(map, address, control, state);
+	dtape_stub_unsafe();
 };
 
 kern_return_t vm_map_region(vm_map_t map, vm_map_offset_t* address, vm_map_size_t* size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t* count, mach_port_t* object_name) {
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t vm_map_region_recurse_64(vm_map_t map, vm_map_offset_t* address, vm_map_size_t* size, natural_t* nesting_depth, vm_region_submap_info_64_t submap_info, mach_msg_type_number_t* count) {
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t vm_map_unwire(vm_map_t map, vm_map_offset_t start, vm_map_offset_t end, boolean_t user_wire) {
@@ -2199,12 +1165,7 @@ kern_return_t vm32__task_wire(vm_map_t map, boolean_t must_wire) {
 };
 
 kern_return_t vm32__map_exec_lockdown(vm_map_t map) {
-	// guest-reachable through MIG.
-	// Nothing to lock down: accepted, as XNU does for a valid map.
-	if (map == VM_MAP_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 // <copied from="xnu://7195.141.2/osfmk/vm/vm_user.c">
@@ -2480,10 +1441,6 @@ mach_destroy_memory_entry(
 	named_entry->ref_count -= 1;
 
 	if (named_entry->ref_count == 0) {
-		if (named_entry->dtape_descriptor) {
-			dtape_map_shared_descriptor_release(named_entry->dtape_descriptor);
-			named_entry->dtape_descriptor = NULL;
-		}
 		if (named_entry->is_sub_map) {
 			vm_map_deallocate(named_entry->backing.map);
 		} else if (named_entry->is_copy) {
