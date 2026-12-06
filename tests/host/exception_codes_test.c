@@ -22,6 +22,18 @@ typedef int mach_msg_type_number_t;
 typedef int exception_type_t;
 
 typedef struct thread { int unused; } *thread_t;
+#if defined(__aarch64__)
+// ARM_DEBUG_STATE64 (<mach/arm/_structs.h>)
+typedef struct arm_debug_state64 {
+	uint64_t bvr[16];
+	uint64_t bcr[16];
+	uint64_t wvr[16];
+	uint64_t wcr[16];
+	uint64_t mdscr_el1;
+} arm_debug_state64_t;
+#define thread_lock(thread) ((void)(thread))
+#define thread_unlock(thread) ((void)(thread))
+#endif
 typedef struct dtape_thread {
 	bool processing_signal;
 	void* context;
@@ -29,6 +41,9 @@ typedef struct dtape_thread {
 	int suspension_mutex, suspension_condvar;
 	bool debug_state_set;
 	uint64_t debug_state[8];
+#if defined(__aarch64__)
+	arm_debug_state64_t arm_debug_state;
+#endif
 } dtape_thread_t;
 #define dtape_mutex_lock(mutex) ((void)(mutex))
 #define dtape_mutex_unlock(mutex) ((void)(mutex))
@@ -74,6 +89,7 @@ static const struct {
 static const typeof(hooks)* dtape_hooks = &hooks;
 
 #define dtape_log_debug(...) ((void)0)
+#define dtape_log_warning(...) ((void)0)
 #define dtape_stub(...) ((void)0)
 
 #include EXCEPTION_CODES_INC
@@ -175,7 +191,8 @@ static void test_arming(void) {
 	static const struct { int error; kern_return_t kr; } errors[] = {
 		{ 13 /* EACCES */, KERN_NOT_SUPPORTED }, { 1 /* EPERM */, KERN_NOT_SUPPORTED }, { 2 /* ENOENT */, KERN_NOT_SUPPORTED },
 		{ 95 /* EOPNOTSUPP */, KERN_NOT_SUPPORTED }, { 28 /* ENOSPC */, KERN_NO_SPACE }, { 22 /* EINVAL */, KERN_INVALID_ARGUMENT },
-		{ 3 /* ESRCH */, KERN_FAILURE },
+		// a thread that is gone, as XNU's thread_set_state() answers for a thread that is no longer active
+		{ 3 /* ESRCH */, KERN_TERMINATED }, { 5 /* EIO */, KERN_FAILURE },
 	};
 	for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
 		dtape_thread_t other = {0};
@@ -217,6 +234,28 @@ static void test_debug_traps(void) {
 	check_thread(&plain, "single step without debug state", LINUX_SIGTRAP, TRAP_TRACE_, 0, EXC_BREAKPOINT, EXC_I386_SGL, 0, SIGTRAP);
 	CHECK(plain.debug_state[6] == 0, "dr6 set for a thread without debug state: %llx", (unsigned long long)plain.debug_state[6]);
 }
+#else
+// a hit of a hardware breakpoint or watchpoint armed through ARM_DEBUG_STATE64 (the event's SIGTRAP carries the
+// slot's address): EXC_BREAKPOINT with EXC_ARM_BREAKPOINT and the pc, or EXC_ARM_DA_DEBUG and the watched address,
+// as XNU's handle_breakpoint() and handle_watchpoint() (osfmk/arm64/sleh.c) report them
+static void test_arm64_debug_traps(void) {
+	enum { TRAP_PERF_ = 6 };
+	dtape_thread_t thread = {0};
+	// breakpoint register 3 at 0x4000 (enabled, EL0, BAS 0b1111)
+	thread.arm_debug_state.bvr[3] = 0x4000;
+	thread.arm_debug_state.bcr[3] = 0x1e0 | (2 << 1) | 1;
+	// watchpoint register 1 on the upper word of the doubleword at 0x8000 (BAS 0b11110000, store)
+	thread.arm_debug_state.wvr[1] = 0x8000;
+	thread.arm_debug_state.wcr[1] = (0xf0 << 5) | (2 << 3) | (2 << 1) | 1;
+
+	check_thread(&thread, "arm64 breakpoint hit", LINUX_SIGTRAP, TRAP_PERF_, 0x4000, EXC_BREAKPOINT, EXC_ARM_BREAKPOINT, 0x4000, SIGTRAP);
+	check_thread(&thread, "arm64 watchpoint hit", LINUX_SIGTRAP, TRAP_PERF_, 0x8004, EXC_BREAKPOINT, EXC_ARM_DA_DEBUG, 0x8004, SIGTRAP);
+
+	// no enabled register claims the address (disarmed after the host queued the signal): no exception
+	raised = 0;
+	dtape_thread_process_signal(&thread, 0, LINUX_SIGTRAP, TRAP_PERF_, 0x8000);
+	CHECK(raised == 0, "an unclaimed hardware breakpoint trap raised an exception");
+}
 #endif
 
 int main(void) {
@@ -241,6 +280,8 @@ int main(void) {
 	test_validate();
 	test_arming();
 	test_debug_traps();
+#else
+	test_arm64_debug_traps();
 #endif
 
 	if (failures == 0)

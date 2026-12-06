@@ -391,6 +391,34 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 	return 0;
 };
 
+// Arms the thread's hardware breakpoints and watchpoints as given (darlingserver's thread_set_hw_breakpoints hook,
+// which logs why they could not be armed; the previous ones then stay armed).
+static kern_return_t dtape_thread_arm_hw_breakpoints(dtape_thread_t* thread, const dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT]) {
+	int error = dtape_hooks->thread_set_hw_breakpoints(thread->context, slots);
+	switch (-error) {
+		case 0:
+			return KERN_SUCCESS;
+		case LINUX_ESRCH:
+			// the thread is gone
+			return KERN_TERMINATED;
+		case LINUX_EINVAL:
+			return KERN_INVALID_ARGUMENT;
+		case LINUX_ENOSPC:
+			// the CPU's debug registers are taken (by a debugger or perf on the host), or it has fewer than were asked for
+			return KERN_NO_SPACE;
+		case LINUX_EACCES:
+		case LINUX_EPERM:
+		case LINUX_ENOENT:
+		case LINUX_ENODEV:
+		case LINUX_EOPNOTSUPP:
+		case LINUX_ENOSYS:
+			// the host does not allow hardware breakpoint events, or has none
+			return KERN_NOT_SUPPORTED;
+		default:
+			return KERN_FAILURE;
+	}
+};
+
 #if __aarch64__
 // The ARM_DEBUG_STATE64 registers (ARM Architecture Reference Manual, "AArch64 Debug registers"; XNU osfmk/arm64/status.c,
 // machine_thread_set_state() and osfmk/arm/proc_reg.h)
@@ -406,15 +434,17 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 #define DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK 0x1FE0ull
 #define DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK (3ull << 3)
 
-// the slot of a breakpoint register or a watchpoint register in dtape_hw_debug_slot_t arrays
+// the slot of a breakpoint register or a watchpoint register in dtape_hw_breakpoint_t arrays
 #define DTAPE_ARM_BREAKPOINT_SLOT(i) (i)
 #define DTAPE_ARM_WATCHPOINT_SLOT(i) (DTAPE_ARM_DEBUG_REGISTERS + (i))
+
+_Static_assert(DTAPE_HW_BREAKPOINT_COUNT == 2 * DTAPE_ARM_DEBUG_REGISTERS, "a slot per breakpoint and watchpoint register");
 
 // What the host can arm of a state that XNU accepts. Hardware breakpoints are for A64 instructions (BAS 0b1111) and
 // the watched bytes of a watchpoint are one run of the bytes of a doubleword (DBGWVR is the doubleword's address),
 // which is what a perf breakpoint event expresses. Anything else fails loudly instead of being armed differently.
-static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* state, dtape_hw_debug_slot_t* slots) {
-	memset(slots, 0, sizeof(*slots) * DTAPE_HW_DEBUG_SLOTS);
+static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* state, dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT]) {
+	memset(slots, 0, sizeof(*slots) * DTAPE_HW_BREAKPOINT_COUNT);
 
 	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
 		uint64_t bcr = state->bcr[i];
@@ -424,7 +454,8 @@ static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* s
 			if ((bcr & DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK) != DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK) {
 				return KERN_NOT_SUPPORTED;
 			}
-			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].kind = dtape_hw_debug_kind_exec;
+			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].enabled = true;
+			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].condition = dtape_hw_breakpoint_execute;
 			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].address = state->bvr[i];
 			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].length = 4;
 		}
@@ -440,7 +471,8 @@ static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* s
 			if ((wcr & DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK) != 0 || bas == 0 || lsc == 0 || (bas >> offset) != ((1ull << length) - 1) || (state->wvr[i] & 7) != 0) {
 				return KERN_NOT_SUPPORTED;
 			}
-			slots[DTAPE_ARM_WATCHPOINT_SLOT(i)].kind = (lsc == 1) ? dtape_hw_debug_kind_read : (lsc == 2) ? dtape_hw_debug_kind_write : dtape_hw_debug_kind_read_write;
+			slots[DTAPE_ARM_WATCHPOINT_SLOT(i)].enabled = true;
+			slots[DTAPE_ARM_WATCHPOINT_SLOT(i)].condition = (lsc == 1) ? dtape_hw_breakpoint_read : (lsc == 2) ? dtape_hw_breakpoint_write : dtape_hw_breakpoint_read_write;
 			slots[DTAPE_ARM_WATCHPOINT_SLOT(i)].address = state->wvr[i] + offset;
 			slots[DTAPE_ARM_WATCHPOINT_SLOT(i)].length = length;
 		}
@@ -450,10 +482,12 @@ static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* s
 };
 
 // XNU's machine_thread_set_state() for ARM_DEBUG_STATE64: validate, mask the registers and keep them with the thread
-// (a state with nothing enabled is not kept: get then returns zeros). What is enabled is armed on the host.
+// (a state with nothing enabled is not kept: get then returns zeros). What is enabled is armed on the host; when that
+// fails, the previous state stays armed and kept.
 static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, const arm_debug_state64_t* state) {
 	arm_debug_state64_t masked;
-	dtape_hw_debug_slot_t slots[DTAPE_HW_DEBUG_SLOTS];
+	arm_debug_state64_t previous;
+	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
 	bool enabled = false;
 
 	memset(&masked, 0, sizeof(masked));
@@ -489,33 +523,17 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 
 	// the state is in place before the host arms anything, so that a trap on a slot that has just been armed finds it
 	thread_lock(&thread->xnu_thread);
+	previous = thread->arm_debug_state;
 	thread->arm_debug_state = masked;
-	bool was_armed = thread->arm_debug_armed;
-	thread->arm_debug_armed = enabled;
 	thread_unlock(&thread->xnu_thread);
 
-	if (enabled || was_armed) {
-		int err = dtape_hooks->thread_set_hw_debug(thread->context, slots);
-		if (err != 0) {
-			// every slot is disarmed (see the hook)
-			thread_lock(&thread->xnu_thread);
-			memset(&thread->arm_debug_state, 0, sizeof(thread->arm_debug_state));
-			thread->arm_debug_armed = false;
-			thread_unlock(&thread->xnu_thread);
-			dtape_log_warning("arming the hardware breakpoints and watchpoints failed: %d", err);
-			switch (-err) {
-				case LINUX_ESRCH:
-					return KERN_TERMINATED;
-				case LINUX_EINVAL:
-					return KERN_INVALID_ARGUMENT;
-				default:
-					// ENOSPC (more slots than the host has), or no host support for them (EOPNOTSUPP, EACCES, ...)
-					return KERN_NOT_SUPPORTED;
-			}
-		}
+	kr = dtape_thread_arm_hw_breakpoints(thread, slots);
+	if (kr != KERN_SUCCESS) {
+		thread_lock(&thread->xnu_thread);
+		thread->arm_debug_state = previous;
+		thread_unlock(&thread->xnu_thread);
 	}
-
-	return KERN_SUCCESS;
+	return kr;
 };
 
 // A hardware breakpoint or watchpoint of the thread triggered (the host reports the address of the slot, for a watchpoint
@@ -634,26 +652,9 @@ kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_
 	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
 	debug_state_slots(dr, slots);
 
-	// darlingserver logs why breakpoints could not be armed
-	int error = dtape_hooks->thread_set_hw_breakpoints(thread->context, slots);
-	switch (-error) {
-		case 0:
-			break;
-		case LINUX_EINVAL:
-			return KERN_INVALID_ARGUMENT;
-		case LINUX_ENOSPC:
-			// the CPU's debug registers are taken (by a debugger or perf on the host)
-			return KERN_NO_SPACE;
-		case LINUX_EACCES:
-		case LINUX_EPERM:
-		case LINUX_ENOENT:
-		case LINUX_ENODEV:
-		case LINUX_EOPNOTSUPP:
-		case LINUX_ENOSYS:
-			// the host does not allow hardware breakpoint events, or has none
-			return KERN_NOT_SUPPORTED;
-		default:
-			return KERN_FAILURE;
+	kern_return_t kr = dtape_thread_arm_hw_breakpoints(thread, slots);
+	if (kr != KERN_SUCCESS) {
+		return kr;
 	}
 
 	memcpy(thread->debug_state, dr, sizeof(thread->debug_state));
