@@ -5,8 +5,6 @@
 
 #include <libsimple/lock.h>
 
-#include <darlingserver/duct-tape/processor.h>
-
 // Linux sysinfo (from the sysinfo man page)
 struct sysinfo {
 	long uptime;
@@ -29,85 +27,6 @@ int sysinfo(struct sysinfo *info);
 long sysconf(int name);
 #define _SC_NPROCESSORS_CONF 83
 #define _SC_NPROCESSORS_ONLN 84
-#define _SC_PAGESIZE 30
-
-// Linux file access
-int open(const char* path, int flags, ...);
-long read(int fd, void* buffer, unsigned long count);
-int close(int fd);
-#define LINUX_O_RDONLY 0
-#define LINUX_O_CLOEXEC 02000000
-
-// reads the first CPU number from cpu<N>/topology/thread_siblings_list.
-// returns false if the CPU has no topology information (e.g. it's offline).
-static bool first_thread_sibling(unsigned long cpu, unsigned long* first) {
-	static const char prefix[] = "/sys/devices/system/cpu/cpu";
-	static const char suffix[] = "/topology/thread_siblings_list";
-	char path[sizeof(prefix) + 20 + sizeof(suffix)];
-	char digits[20];
-	size_t digit_count = 0;
-	size_t length = 0;
-	char buffer[32];
-	long result;
-	int fd;
-
-	do {
-		digits[digit_count++] = '0' + (cpu % 10);
-		cpu /= 10;
-	} while (cpu != 0);
-
-	memcpy(path, prefix, sizeof(prefix) - 1);
-	length = sizeof(prefix) - 1;
-	while (digit_count > 0) {
-		path[length++] = digits[--digit_count];
-	}
-	memcpy(&path[length], suffix, sizeof(suffix));
-
-	fd = open(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC);
-	if (fd < 0) {
-		return false;
-	}
-	result = read(fd, buffer, sizeof(buffer) - 1);
-	close(fd);
-
-	if (result <= 0 || buffer[0] < '0' || buffer[0] > '9') {
-		return false;
-	}
-	buffer[result] = '\0';
-
-	*first = 0;
-	for (const char* ptr = buffer; *ptr >= '0' && *ptr <= '9'; ++ptr) {
-		*first = (*first * 10) + (*ptr - '0');
-	}
-	return true;
-};
-
-// counts the physical cores that have at least one online CPU.
-// returns 0 if the topology can't be determined.
-static uint32_t count_online_cores(uint32_t max_cpus) {
-	uint32_t cores = 0;
-
-	for (uint32_t cpu = 0; cpu < max_cpus; ++cpu) {
-		unsigned long first;
-
-		if (!first_thread_sibling(cpu, &first)) {
-			continue;
-		}
-
-		// the sibling list only contains online CPUs, so each core with an online
-		// CPU has exactly one CPU that is the first entry in its own sibling list
-		if (first == cpu) {
-			++cores;
-		}
-	}
-
-	return cores;
-};
-
-static void cache_core_count(void* context) {
-	uint32_t* cached_core_count = context;
-	*cached_core_count = count_online_cores(sysconf(_SC_NPROCESSORS_CONF));
-};
 
 static void cache_sysinfo(void* context) {
 	struct sysinfo* cached_sysinfo = context;
@@ -117,18 +36,9 @@ static void cache_sysinfo(void* context) {
 	}
 };
 
-// the configured memory size (`MemorySize` in the platform identity), or 0 for the host's
-static uint64_t configured_memory_size = 0;
-
-void dtape_host_set_memory_size(uint64_t memory_size) {
-	__atomic_store_n(&configured_memory_size, memory_size, __ATOMIC_RELAXED);
-};
-
 kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_number_t* count) {
 	static libsimple_once_t once_token = LIBSIMPLE_ONCE_INITIALIZER;
 	static struct sysinfo cached_sysinfo;
-	static libsimple_once_t core_count_once_token = LIBSIMPLE_ONCE_INITIALIZER;
-	static uint32_t cached_core_count;
 
 	if (host == HOST_NULL) {
 		return KERN_INVALID_ARGUMENT;
@@ -145,10 +55,7 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
 
 			libsimple_once(&once_token, cache_sysinfo, &cached_sysinfo);
 
-			uint64_t memsize = __atomic_load_n(&configured_memory_size, __ATOMIC_RELAXED);
-			if (memsize == 0) {
-				memsize = cached_sysinfo.totalram * cached_sysinfo.mem_unit;
-			}
+			uint64_t memsize = cached_sysinfo.totalram * cached_sysinfo.mem_unit;
 
 			basic_info->memory_size = memsize;
 #if __x86_64__ || __i386__
@@ -158,9 +65,6 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
 #else
 			basic_info->cpu_subtype = CPU_SUBTYPE_I386_ALL;
 #endif
-#elif __aarch64__
-			basic_info->cpu_type = CPU_TYPE_ARM64;
-			basic_info->cpu_subtype = CPU_SUBTYPE_ARM64_ALL;
 #else
 			#error Unknown CPU type
 #endif
@@ -169,23 +73,11 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
 
 			// if there's room for the modern structure, fill in some additional info
 			if (*count >= HOST_BASIC_INFO_COUNT) {
-				libsimple_once(&core_count_once_token, cache_core_count, &cached_core_count);
-
+				// TODO: properly differentiate physical vs. logical cores
+				dtape_stub_safe("modern HOST_BASIC_INFO");
 				basic_info->cpu_threadtype = CPU_THREADTYPE_NONE;
-
-				if (cached_core_count != 0 && cached_core_count <= basic_info->avail_cpus) {
-					basic_info->physical_cpu = cached_core_count;
-					// offline CPUs have no topology information; assume they have
-					// the same number of threads per core as the online ones
-					basic_info->physical_cpu_max = (uint32_t)(((uint64_t)basic_info->max_cpus * cached_core_count) / basic_info->avail_cpus);
-					if (basic_info->physical_cpu_max < basic_info->physical_cpu) {
-						basic_info->physical_cpu_max = basic_info->physical_cpu;
-					}
-				} else {
-					basic_info->physical_cpu = basic_info->avail_cpus;
-					basic_info->physical_cpu_max = basic_info->max_cpus;
-				}
-
+				basic_info->physical_cpu = basic_info->avail_cpus;
+				basic_info->physical_cpu_max = basic_info->max_cpus;
 				basic_info->logical_cpu = basic_info->avail_cpus;
 				basic_info->logical_cpu_max = basic_info->max_cpus;
 
@@ -256,41 +148,14 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
 			return KERN_SUCCESS;
 		};
 
-		// Answers as XNU's
-		// host_info() (duct-tape/xnu/osfmk/kern/host.c) gives them.
-		case HOST_SCHED_INFO: {
-			if (*count < HOST_SCHED_INFO_COUNT) {
-				return KERN_FAILURE;
-			}
-			host_sched_info_t sched_info = (host_sched_info_t)info;
-			// XNU: the initial quantum in ms (10 ms for the timeshare scheduler)
-			sched_info->min_timeout = sched_info->min_quantum = 10;
-			*count = HOST_SCHED_INFO_COUNT;
-			return KERN_SUCCESS;
-		}
+		case HOST_SCHED_INFO:
+			dtape_stub_unsafe("HOST_SCHED_INFO");
 		case HOST_RESOURCE_SIZES:
-			if (*count < HOST_RESOURCE_SIZES_COUNT) {
-				return KERN_FAILURE;
-			}
-			// XNU: "Fail until ledgers are implemented"
-			return KERN_INVALID_ARGUMENT;
-		case HOST_CAN_HAS_DEBUGGER: {
-			if (*count < HOST_CAN_HAS_DEBUGGER_COUNT) {
-				return KERN_FAILURE;
-			}
-			// debugging is allowed: Darling does not restrict it
-			((host_can_has_debugger_info_t)info)->can_has_debugger = 1;
-			*count = HOST_CAN_HAS_DEBUGGER_COUNT;
-			return KERN_SUCCESS;
-		}
+			dtape_stub_unsafe("HOST_RESOURCE_SIZES");
+		case HOST_CAN_HAS_DEBUGGER:
+			dtape_stub_unsafe("HOST_CAN_HAS_DEBUGGER");
 		case HOST_VM_PURGABLE:
-			if (*count < HOST_VM_PURGABLE_COUNT) {
-				return KERN_FAILURE;
-			}
-			// no purgeable memory accounting: every queue is empty
-			memset(info, 0, HOST_VM_PURGABLE_COUNT * sizeof(integer_t));
-			*count = HOST_VM_PURGABLE_COUNT;
-			return KERN_SUCCESS;
+			dtape_stub_unsafe("HOST_VM_PURGABLE");
 
 		case HOST_MACH_MSG_TRAP:
 		case HOST_SEMAPHORE_TRAPS:
@@ -303,45 +168,27 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
 };
 
 kern_return_t host_default_memory_manager(host_priv_t host_priv, memory_object_default_t* default_manager, memory_object_cluster_size_t cluster_size) {
-	// guest-reachable through MIG. No default pager.
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t host_get_boot_info(host_priv_t host_priv, kernel_boot_info_t boot_info) {
-	// guest-reachable (host_priv MIG). XNU copies PE_boot_args(): there are none.
-	if (host_priv == HOST_PRIV_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	boot_info[0] = '\0';
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t host_get_UNDServer(host_priv_t host_priv, UNDServerRef* serverp) {
-	// guest-reachable (host_priv MIG). No user notification daemon is registered.
-	if (host_priv == HOST_PRIV_NULL) {
-		return KERN_INVALID_HOST;
-	}
-	*serverp = IP_NULL;
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t host_set_UNDServer(host_priv_t host_priv, UNDServerRef server) {
-	// guest-reachable through MIG. No user notification daemon.
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t host_lockgroup_info(host_t host, lockgroup_info_array_t* lockgroup_infop, mach_msg_type_number_t* lockgroup_infoCntp) {
-	// guest-reachable through MIG. No lock group statistics.
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t host_reboot(host_priv_t host_priv, int options) {
-	// guest-reachable through MIG. The container is not rebooted from inside.
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t host_security_create_task_token(host_security_t host_security, task_t parent_task, security_token_t sec_token, audit_token_t audit_token, host_priv_t host_priv, ledger_port_array_t ledger_ports, mach_msg_type_number_t num_ledger_ports, boolean_t inherit_memory, task_t* child_task) {
@@ -350,39 +197,16 @@ kern_return_t host_security_create_task_token(host_security_t host_security, tas
 };
 
 kern_return_t host_security_set_task_token(host_security_t host_security, task_t task, security_token_t sec_token, audit_token_t audit_token, host_priv_t host_priv) {
-	// guest-reachable through MIG. Task tokens come from the process credentials (Uidgid RPC).
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t host_virtual_physical_table_info(host_t host, hash_info_bucket_array_t* infop, mach_msg_type_number_t* countp) {
-	// guest-reachable (mach_host MIG). XNU without MACH_VM_DEBUG answers this.
-	return KERN_FAILURE;
-};
-
-// The page counts of vm_statistics(64) that Linux can tell us, in pages of the size guests see
-// (mldr publishes the host's page size in the commpage, which vm_page_size comes from).
-// Linux has no count of wired memory; its buffer memory (kernel block-device buffers) is the
-// nearest thing and is reported as wired. Everything that is neither free nor buffers, page cache
-// included, is reported as active. The inactive, speculative and compressor counts stay 0.
-static void linux_vm_page_counts(natural_t* free_count, natural_t* active_count, natural_t* wire_count) {
-	struct sysinfo si;
-	if (sysinfo(&si) != 0) {
-		return;
-	}
-
-	uint64_t mem_unit = si.mem_unit ? si.mem_unit : 1;
-	uint64_t page_size = sysconf(_SC_PAGESIZE);
-	uint64_t used = si.totalram - si.freeram;
-	uint64_t buffers = si.bufferram < used ? si.bufferram : used;
-
-	*free_count = (natural_t)(si.freeram * mem_unit / page_size);
-	*active_count = (natural_t)((used - buffers) * mem_unit / page_size);
-	*wire_count = (natural_t)(buffers * mem_unit / page_size);
+	dtape_stub_unsafe();
 };
 
 kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_number_t* count) {
 	switch (flavor) {
+		// we can get away with not implementing it
 		case HOST_VM_INFO: {
 			vm_statistics_t stat32 = (vm_statistics_t)info;
 
@@ -390,68 +214,18 @@ kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t inf
 				return KERN_FAILURE;
 			}
 
-			mach_msg_type_number_t returned_count = *count;
-			if (returned_count > HOST_VM_INFO_COUNT) {
-				returned_count = HOST_VM_INFO_COUNT;
-			}
-			memset(stat32, 0, returned_count * sizeof(integer_t));
-			*count = returned_count;
-
-			linux_vm_page_counts(&stat32->free_count, &stat32->active_count, &stat32->wire_count);
+			dtape_stub_safe("HOST_VM_INFO");
+			memset(stat32, 0, (*count) * sizeof(integer_t));
 
 			return KERN_SUCCESS;
 		}
 
-		case HOST_CPU_LOAD_INFO: {
-			host_cpu_load_info_t load_info = (host_cpu_load_info_t)info;
-			uint32_t ticks[4];
-
-			if (*count < HOST_CPU_LOAD_INFO_COUNT) {
-				return KERN_FAILURE;
-			}
-
-			if (!dtape_cpu_load_ticks(-1, ticks)) {
-				return KERN_FAILURE;
-			}
-
-			load_info->cpu_ticks[CPU_STATE_USER] = ticks[CPU_STATE_USER];
-			load_info->cpu_ticks[CPU_STATE_SYSTEM] = ticks[CPU_STATE_SYSTEM];
-			load_info->cpu_ticks[CPU_STATE_IDLE] = ticks[CPU_STATE_IDLE];
-			load_info->cpu_ticks[CPU_STATE_NICE] = ticks[CPU_STATE_NICE];
-
-			*count = HOST_CPU_LOAD_INFO_COUNT;
-
-			return KERN_SUCCESS;
-		}
-
-		// guest-reachable (host_statistics MIG); the default case aborted the server
-		case HOST_LOAD_INFO: {
-			if (*count < HOST_LOAD_INFO_COUNT) {
-				return KERN_FAILURE;
-			}
-			host_load_info_t load_info = (host_load_info_t)info;
-			struct sysinfo si;
-			long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-			if (sysinfo(&si) < 0) {
-				memset(&si, 0, sizeof(si));
-			}
-			if (ncpu < 1) {
-				ncpu = 1;
-			}
-			for (int i = 0; i < 3; i++) {
-				// Linux: 16-bit fixed point; Darwin: LOAD_SCALE (1000)
-				uint64_t load = ((uint64_t)si.loads[i] * LOAD_SCALE) >> 16;
-				uint64_t cap = (uint64_t)ncpu * LOAD_SCALE;
-				load_info->avenrun[i] = (integer_t)load;
-				load_info->mach_factor[i] = (integer_t)(load < cap ? cap - load : 0);
-			}
-			*count = HOST_LOAD_INFO_COUNT;
-			return KERN_SUCCESS;
-		}
+		case HOST_CPU_LOAD_INFO:
+			dtape_stub_safe("HOST_CPU_LOAD_INFO");
+			return KERN_INVALID_ARGUMENT;
 
 		default:
-			// XNU: an unknown flavor (HOST_EXPIRED_TASK_INFO is host_statistics64's)
-			return KERN_INVALID_ARGUMENT;
+			dtape_stub_unsafe();
 	}
 };
 
@@ -463,7 +237,7 @@ kern_return_t vm_stats(void* info, unsigned int* count) {
 
 	memset(stat, 0, sizeof(*stat));
 
-	linux_vm_page_counts(&stat->free_count, &stat->active_count, &stat->wire_count);
+	dtape_stub("TODO: actually fill in the values with something useful");
 
 	*count = HOST_VM_INFO64_COUNT;
 

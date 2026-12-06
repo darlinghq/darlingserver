@@ -8,7 +8,6 @@
 #include <darlingserver/duct-tape/psynch.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
 #include <darlingserver/duct-tape/log.h>
-#include <darlingserver/duct-tape/mach_sq.h>
 
 #include <kern/task.h>
 #include <kern/ipc_tt.h>
@@ -21,9 +20,6 @@
 #include <ipc/ipc_hash.h>
 
 #include <stdlib.h>
-
-// memory.c (XNU vm_map.c in a real kernel)
-extern void vm_map_copy_discard(vm_map_copy_t copy);
 
 task_t kernel_task = NULL;
 
@@ -47,15 +43,6 @@ void dtape_task_init(void) {
 		panic("Failed to create kernel task");
 	}
 };
-
-// nanoseconds as the mach absolute time unit of the asking task, which reads the result with its own
-// mach_timebase_info (see libsystem_kernel): an arm64 task counts ticks of 125/3 ns, the others nanoseconds
-uint64_t dtape_current_task_ns_to_mach_units(uint64_t ns) {
-	if (dtape_task_for_xnu_task(current_task())->architecture == dserver_rpc_architecture_arm64) {
-		return (ns / 125) * 3 + (ns % 125) * 3 / 125;
-	}
-	return ns;
-}
 
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture) {
 	if (parent_task == NULL && nsid == 0 && kernel_task) {
@@ -82,8 +69,6 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->saved_pid = nsid;
 	task->architecture = architecture;
 	task->has_sigexc = false;
-	task->category_role = TASK_UNSPECIFIED;
-	task->sq_region = NULL;
 	task->dyld_info_addr = 0;
 	task->dyld_info_length = 0;
 	task->p_ident.eid = dtape_hooks->task_eternal_id(context);
@@ -135,10 +120,6 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
 		task_set_64Bit_addr(&task->xnu_task);
 		task_set_64Bit_data(&task->xnu_task);
-	} else {
-		// the IPC code tells a 32-bit task from a 64-bit one by the size of its map,
-		// and lays out out-of-line message descriptors (and their user-space size) to match
-		task->xnu_task.map->max_offset = VM_MAX_ADDRESS;
 	}
 
 	ipc_task_enable(&task->xnu_task);
@@ -164,17 +145,13 @@ void dtape_task_destroy(dtape_task_t* task) {
 	// this next section uses code adapted from XNU's task_deallocate() in osfmk/kern/task.c
 
 	task_lock(&task->xnu_task);
-	if (task->xnu_task.active) {
-		task->xnu_task.active = false;
-		ipc_task_disable(&task->xnu_task);
-	}
+	task->xnu_task.active = false;
+	ipc_task_disable(&task->xnu_task);
 	task_unlock(&task->xnu_task);
 
 	semaphore_destroy_all(&task->xnu_task);
 
 	ipc_space_terminate(task->xnu_task.itk_space);
-
-	dtape_sq_task_destroy(task);
 
 	ipc_task_terminate(&task->xnu_task);
 
@@ -184,7 +161,7 @@ void dtape_task_destroy(dtape_task_t* task) {
 
 	lck_mtx_destroy(&task->xnu_task.lock, LCK_GRP_NULL);
 
-	dtape_hooks->task_context_dispose(task->context, task);
+	dtape_hooks->task_context_dispose(task->context);
 
 	free(task);
 };
@@ -197,19 +174,13 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 	if (old_gid) {
 		*old_gid = task->xnu_task.audit_token.val[2];
 	}
-	// -1 leaves an id unchanged. other negative values are real ids (e.g. -2 is `nobody`), since uid_t and gid_t are unsigned.
-	if (new_uid != -1) {
+	if (new_uid >= 0) {
 		task->xnu_task.audit_token.val[1] = new_uid;
 	}
-	if (new_gid != -1) {
+	if (new_gid >= 0) {
 		task->xnu_task.audit_token.val[2] = new_gid;
 	}
 	task_unlock(&task->xnu_task);
-
-	if (new_uid != -1 || new_gid != -1) {
-		// messages the task queues itself from now on carry the new token
-		dtape_sq_task_tokens_changed(task);
-	}
 };
 
 void dtape_task_retain(dtape_task_t* task) {
@@ -221,16 +192,7 @@ void dtape_task_release(dtape_task_t* task) {
 };
 
 void dtape_task_dying(dtape_task_t* task) {
-	// As XNU's task_terminate_internal() does, tear the IPC space down when the task dies, not when its last
-	// reference goes. A dead process's send rights must die with it: while anything else still references the
-	// task, its receivers otherwise never get their no-senders notifications. ipc_space_terminate() ignores an
-	// already inactive space, so dtape_task_destroy() may run it again.
-	task_lock(&task->xnu_task);
-	task->xnu_task.active = false;
-	ipc_task_disable(&task->xnu_task);
-	task_unlock(&task->xnu_task);
-
-	ipc_space_terminate(task->xnu_task.itk_space);
+	// nothing for now
 };
 
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length) {
@@ -240,15 +202,6 @@ void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t len
 	task->dyld_info_length = length;
 	dtape_mutex_unlock(&task->dyld_info_lock);
 	dtape_condvar_signal(&task->dyld_info_condvar, SIZE_MAX);
-};
-
-void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task) {
-	// a forked child runs the image its parent runs, with dyld's image information at the same address, and its dyld
-	// never starts again to report it; without this, TASK_DYLD_INFO for the child would wait forever.
-	// the new task is not visible to anyone else yet. the parent's dyld reported its information before the parent's
-	// own code (which is what forks) ran, so it no longer changes.
-	task->dyld_info_addr = __atomic_load_n(&parent_task->dyld_info_addr, __ATOMIC_ACQUIRE);
-	task->dyld_info_length = __atomic_load_n(&parent_task->dyld_info_length, __ATOMIC_ACQUIRE);
 };
 
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
@@ -265,10 +218,6 @@ bool dtape_task_try_resume(dtape_task_t* task) {
 };
 
 void task_deallocate(task_t xtask) {
-	if (xtask == TASK_NULL) {
-		return;
-	}
-
 	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
 	os_ref_count_t count = os_ref_release(&xtask->ref_count);
 	if (count > 0) {
@@ -327,128 +276,45 @@ void task_watchport_elem_deallocate(struct task_watchport_elem* watchport_elem) 
 };
 
 kern_return_t task_create_suid_cred(task_t task, suid_cred_path_t path, suid_cred_uid_t uid, suid_cred_t* sc_p) {
-	// guest-reachable through MIG.
-	// No setuid credentials here (guest setuid is emulated through the Uidgid RPC).
-	if (task == TASK_NULL || task != current_task()) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	return KERN_NO_ACCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_dyld_process_info_notify_deregister(task_t task, mach_port_name_t rcv_name) {
-	// guest-reachable through MIG.
-	// Registration is refused (below), so nothing is ever registered.
-	if (task == TASK_NULL) {
-		return KERN_INVALID_TASK;
-	}
-	return KERN_INVALID_ARGUMENT;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_dyld_process_info_notify_register(task_t task, ipc_port_t sright) {
-	// guest-reachable through MIG.
-	// dyld image notifications to another process are not implemented; on failure the MIG server destroys the
-	// send right.
-	if (task == TASK_NULL) {
-		return KERN_INVALID_TASK;
-	}
-	if (!IP_VALID(sright)) {
-		return KERN_INVALID_RIGHT;
-	}
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_generate_corpse(task_t task, ipc_port_t* corpse_task_port) {
-	// guest-reachable through MIG.
-	// XNU answers this when corpses are disabled.
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_get_assignment(task_t task, processor_set_t* pset) {
-	// guest-reachable through MIG.
-	// XNU: every task is in pset0.
-	if (task == TASK_NULL) {
-		return KERN_FAILURE;
-	}
-	*pset = &pset0;
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mach_msg_type_number_t* state_count) {
-	// guest-reachable through MIG.
-	// XNU (x86 machine_task_get_state): the task-wide debug state new threads inherit. None is ever set here.
-	if (task == TASK_NULL || !state || !state_count) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	switch (flavor) {
-#if __x86_64__ || __i386__
-		case x86_DEBUG_STATE32:
-			if (*state_count < x86_DEBUG_STATE32_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			memset(state, 0, x86_DEBUG_STATE32_COUNT * sizeof(natural_t));
-			*state_count = x86_DEBUG_STATE32_COUNT;
-			return KERN_SUCCESS;
-		case x86_DEBUG_STATE64:
-			if (*state_count < x86_DEBUG_STATE64_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			memset(state, 0, x86_DEBUG_STATE64_COUNT * sizeof(natural_t));
-			*state_count = x86_DEBUG_STATE64_COUNT;
-			return KERN_SUCCESS;
-		case x86_DEBUG_STATE: {
-			if (*state_count < x86_DEBUG_STATE_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			x86_debug_state_t* ds = (x86_debug_state_t*)state;
-			memset(ds, 0, sizeof(*ds));
-			ds->dsh.flavor = x86_DEBUG_STATE64;
-			ds->dsh.count = x86_DEBUG_STATE64_COUNT;
-			*state_count = x86_DEBUG_STATE_COUNT;
-			return KERN_SUCCESS;
-		}
-#endif
-		default:
-			return KERN_INVALID_ARGUMENT;
-	}
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
-	if (xtask == TASK_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
 	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
 
 	switch (flavor) {
 		case TASK_BASIC_INFO_32:
 		case TASK_BASIC_INFO_64:
-#ifdef TASK_BASIC_INFO_64_2
-		case TASK_BASIC_INFO_64_2:
-#endif
 		case MACH_TASK_BASIC_INFO: {
 			uint64_t utimeus;
 			uint64_t stimeus;
 			dtape_memory_info_t mem_info;
 
-			if (!dtape_hooks->task_get_memory_info(task->context, &mem_info)) {
-				// the process is gone; XNU rejects queries on inactive tasks the same way
-				return KERN_INVALID_ARGUMENT;
-			}
+			dtape_hooks->task_get_memory_info(task->context, &mem_info);
 
-			// like on macOS, these are the times of the threads of the task that have terminated;
-			// those of the threads that are still there are what thread_info() returns
-			{
-				dtape_task_cpu_times_t cpu_times;
-
-				if (dtape_hooks->task_get_cpu_times(task->context, &cpu_times)) {
-					utimeus = cpu_times.terminated_user_ns / NSEC_PER_USEC;
-					stimeus = cpu_times.terminated_system_ns / NSEC_PER_USEC;
-				} else {
-					utimeus = 0;
-					stimeus = 0;
-				}
-			}
+			dtape_log_debug("%s: TODO: fetch utimeus and stimeus somehow", __FUNCTION__);
+			utimeus = 0;
+			stimeus = 0;
 
 			if (flavor == TASK_BASIC_INFO_32) {
 				struct task_basic_info_32* info = (void*)task_info_out;
@@ -484,25 +350,6 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
 				info->policy = 0;
-#ifdef TASK_BASIC_INFO_64_2
-			} else if (flavor == TASK_BASIC_INFO_64_2) {
-				struct task_basic_info_64_2* info = (void*)task_info_out;
-
-				if (*task_info_count < TASK_BASIC_INFO_64_2_COUNT) {
-					return KERN_INVALID_ARGUMENT;
-				}
-
-				*task_info_count = TASK_BASIC_INFO_64_2_COUNT;
-
-				info->suspend_count = task->xnu_task.user_stop_count;
-				info->virtual_size = mem_info.virtual_size;
-				info->resident_size = mem_info.resident_size;
-				info->user_time.seconds = utimeus / USEC_PER_SEC;
-				info->user_time.microseconds = utimeus % USEC_PER_SEC;
-				info->system_time.seconds = stimeus / USEC_PER_SEC;
-				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
-#endif
 			} else {
 				struct mach_task_basic_info* info = (void*)task_info_out;
 
@@ -533,100 +380,15 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			}
 			*task_info_count = TASK_THREAD_TIMES_INFO_COUNT;
 
-			// the times of the threads of the task that are still there
+			dtape_log_debug("%s: TODO: fetch utimeus and stimeus somehow", __FUNCTION__);
 			uint64_t utimeus = 0;
 			uint64_t stimeus = 0;
-			dtape_task_cpu_times_t cpu_times;
-
-			if (dtape_hooks->task_get_cpu_times(task->context, &cpu_times)) {
-				utimeus = cpu_times.live_user_ns / NSEC_PER_USEC;
-				stimeus = cpu_times.live_system_ns / NSEC_PER_USEC;
-			}
 
 			info->user_time.seconds = utimeus / USEC_PER_SEC;
 			info->user_time.microseconds = utimeus % USEC_PER_SEC;
 			info->system_time.seconds = stimeus / USEC_PER_SEC;
 			info->system_time.microseconds = stimeus % USEC_PER_SEC;
 
-			return KERN_SUCCESS;
-		};
-
-		case TASK_EXTMOD_INFO: {
-			task_extmod_info_t info = (task_extmod_info_t)task_info_out;
-
-			if (*task_info_count < TASK_EXTMOD_INFO_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			// The task's UUID is not tracked here (macOS reports the main executable's UUID): it reads as zero.
-			memset(info->task_uuid, 0, sizeof(info->task_uuid));
-			info->extmod_statistics = xtask->extmod_statistics;
-			*task_info_count = TASK_EXTMOD_INFO_COUNT;
-
-			return KERN_SUCCESS;
-		};
-
-		case TASK_EVENTS_INFO: {
-			task_events_info_t info = (task_events_info_t)task_info_out;
-			dtape_task_event_counts_t counts;
-
-			if (*task_info_count < TASK_EVENTS_INFO_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			if (!dtape_hooks->task_get_event_counts(task->context, &counts)) {
-				// the process is gone; XNU rejects queries on inactive tasks the same way
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			memset(info, 0, sizeof(*info));
-
-			// the faults, page-ins and context switches are those Linux counts for the process; Linux has
-			// no counter of copy-on-write faults or of system calls, so these stay 0
-			info->faults = (int32_t)MIN(counts.faults, INT32_MAX);
-			info->pageins = (int32_t)MIN(counts.pageins, INT32_MAX);
-			info->messages_sent = task->xnu_task.messages_sent;
-			info->messages_received = task->xnu_task.messages_received;
-			info->csw = (int32_t)MIN(counts.context_switches, INT32_MAX);
-
-			*task_info_count = TASK_EVENTS_INFO_COUNT;
-			return KERN_SUCCESS;
-		};
-
-		case TASK_POWER_INFO: {
-			task_power_info_t info = (task_power_info_t)task_info_out;
-			dtape_task_cpu_times_t cpu_times;
-
-			if (*task_info_count < TASK_POWER_INFO_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			memset(info, 0, sizeof(*info));
-
-			// the CPU time of all threads of the task, in the units of mach_absolute_time() of the task: an arm64
-			// task counts ticks of 125/3 ns (libsystem_kernel reports that timebase), the others nanoseconds (see dtape_current_task_ns_to_mach_units);
-			// Linux does not count wakeups from idle or timer wakeups the way macOS does, they stay 0
-			if (dtape_hooks->task_get_cpu_times(task->context, &cpu_times)) {
-				info->total_user = dtape_current_task_ns_to_mach_units(cpu_times.terminated_user_ns + cpu_times.live_user_ns);
-				info->total_system = dtape_current_task_ns_to_mach_units(cpu_times.terminated_system_ns + cpu_times.live_system_ns);
-			}
-
-			*task_info_count = TASK_POWER_INFO_COUNT;
-			return KERN_SUCCESS;
-		};
-
-		case TASK_KERNELMEMORY_INFO: {
-			task_kernelmemory_info_t info = (task_kernelmemory_info_t)task_info_out;
-
-			if (*task_info_count < TASK_KERNELMEMORY_INFO_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			// there is no kernel memory that is allocated on behalf of a task: the server's memory is not
-			// accounted per task, and what Linux allocates for a process can not be told apart
-			memset(info, 0, sizeof(*info));
-
-			*task_info_count = TASK_KERNELMEMORY_INFO_COUNT;
 			return KERN_SUCCESS;
 		};
 
@@ -692,9 +454,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			return KERN_SUCCESS;
 		};
 
-		case TASK_VM_INFO:
-		// the purgeable memory fields of both flavors are 0 (see below)
-		case TASK_VM_INFO_PURGEABLE: {
+		case TASK_VM_INFO: {
 			task_vm_info_t info = (task_vm_info_t)task_info_out;
 			mach_msg_type_number_t orig_info_count = *task_info_count;
 
@@ -705,32 +465,20 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			memset(info, 0, orig_info_count * sizeof(natural_t));
 
 			dtape_memory_info_t meminfo;
-			if (!dtape_hooks->task_get_memory_info(task->context, &meminfo)) {
-				// the process is gone; XNU rejects queries on inactive tasks the same way
-				return KERN_INVALID_ARGUMENT;
-			}
+			dtape_hooks->task_get_memory_info(task->context, &meminfo);
 
 			info->page_size = meminfo.page_size;
 			info->resident_size = meminfo.resident_size;
-			info->resident_size_peak = meminfo.resident_size_peak;
+			info->resident_size_peak = meminfo.resident_size;
 			info->virtual_size = meminfo.virtual_size;
 
-			// The breakdown follows Mach's meaning of the fields; the sources are the Rss*/VmSwap
-			// counters of /proc/<pid>/status (see Process::memoryInfo()). There is no compressor,
-			// so `compressed` stays 0 and swapped-out pages count towards the footprint instead.
-			// The other fields (device, reusable, purgeable_*, the per-tag ledgers) have no Linux
-			// counterpart and are 0.
-			info->internal = meminfo.internal_size;
-			info->external = meminfo.external_size;
+			// TODO: fill in other stuff
 
 			*task_info_count = TASK_VM_INFO_REV0_COUNT;
 
 			if (orig_info_count >= TASK_VM_INFO_REV1_COUNT) {
 
 				*task_info_count = TASK_VM_INFO_REV1_COUNT;
-
-				// only revisions the caller's buffer has room for are filled
-				info->phys_footprint = meminfo.phys_footprint;
 
 				if (orig_info_count >= TASK_VM_INFO_REV2_COUNT) {
 
@@ -739,7 +487,6 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 					if (orig_info_count >= TASK_VM_INFO_REV3_COUNT) {
 
 						*task_info_count = TASK_VM_INFO_REV3_COUNT;
-						info->ledger_phys_footprint_peak = (int64_t)meminfo.phys_footprint_peak;
 
 						if (orig_info_count >= TASK_VM_INFO_REV4_COUNT) {
 
@@ -774,9 +521,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 		};
 
 		default:
-			// the flavor is guest-controlled: reject it as XNU does, never abort the server
-			dtape_log_debug("%s: unsupported flavor %u", __FUNCTION__, flavor);
-			return KERN_INVALID_ARGUMENT;
+			dtape_stub_unsafe("unimplemented flavor");
 	}
 };
 
@@ -791,120 +536,28 @@ bool task_is_driver(task_t task) {
 };
 
 kern_return_t task_map_corpse_info(task_t task, task_t corpse_task, vm_address_t* kcd_addr_begin, uint32_t* kcd_size) {
-	// guest-reachable through MIG.
-	// There are no corpses (task_generate_corpse() fails), so corpse_task never is one.
-	return KERN_INVALID_ARGUMENT;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_map_corpse_info_64(task_t task, task_t corpse_task, mach_vm_address_t* kcd_addr_begin, mach_vm_size_t* kcd_size) {
-	// guest-reachable through MIG.
-	// There are no corpses (task_generate_corpse() fails), so corpse_task never is one.
-	return KERN_INVALID_ARGUMENT;
+	dtape_stub_unsafe();
 };
 
 void task_name_deallocate(task_name_t task_name) {
-	return task_deallocate((task_t)task_name);
+	dtape_stub_unsafe();
 };
 
-// Task scheduling policies are not enforced: the server does not schedule guest processes, so only the
-// state a guest can observe through task_policy_get() is kept. That is the category role (set through
-// task_policy_set()); every other flavour reads back as its default (nothing requested, nothing suppressed).
-kern_return_t task_policy_get(task_t xtask, task_policy_flavor_t flavor, task_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
-	if (xtask == TASK_NULL || xtask == kernel_task) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
-
-	switch (flavor) {
-		case TASK_CATEGORY_POLICY: {
-			task_category_policy_t info = (task_category_policy_t)policy_info;
-
-			if (*count < TASK_CATEGORY_POLICY_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			info->role = *get_default ? TASK_UNSPECIFIED : task->category_role;
-			*count = TASK_CATEGORY_POLICY_COUNT;
-			return KERN_SUCCESS;
-		};
-
-		case TASK_BASE_QOS_POLICY:
-		case TASK_OVERRIDE_QOS_POLICY: {
-			task_qos_policy_t info = (task_qos_policy_t)policy_info;
-
-			if (*count < TASK_QOS_POLICY_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			info->task_latency_qos_tier = LATENCY_QOS_TIER_UNSPECIFIED;
-			info->task_throughput_qos_tier = THROUGHPUT_QOS_TIER_UNSPECIFIED;
-			*count = TASK_QOS_POLICY_COUNT;
-			return KERN_SUCCESS;
-		};
-
-		case TASK_POLICY_STATE: {
-			if (*count < TASK_POLICY_STATE_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			// macOS restricts this flavour to privileged callers; there is nothing to protect here
-			memset(policy_info, 0, TASK_POLICY_STATE_COUNT * sizeof(integer_t));
-			*count = TASK_POLICY_STATE_COUNT;
-			return KERN_SUCCESS;
-		};
-
-		case TASK_SUPPRESSION_POLICY: {
-			task_suppression_policy_t info = (task_suppression_policy_t)policy_info;
-
-			if (*count < TASK_SUPPRESSION_POLICY_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			memset(info, 0, sizeof(*info));
-			info->timer_throttle = LATENCY_QOS_TIER_UNSPECIFIED;
-			*count = TASK_SUPPRESSION_POLICY_COUNT;
-			return KERN_SUCCESS;
-		};
-
-		default:
-			// includes TASK_BASE_LATENCY_QOS_POLICY and TASK_BASE_THROUGHPUT_QOS_POLICY, which are settable only
-			return KERN_INVALID_ARGUMENT;
-	}
+kern_return_t task_policy_get(task_t task, task_policy_flavor_t flavor, task_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
+	dtape_stub_unsafe();
 };
 
 void task_policy_get_deallocate(task_policy_get_t task_policy_get) {
-	return task_deallocate((task_t)task_policy_get);
+	dtape_stub_unsafe();
 };
 
-kern_return_t task_policy_set(task_t xtask, task_policy_flavor_t flavor, task_policy_t policy_info, mach_msg_type_number_t count) {
-	if (xtask == TASK_NULL || xtask == kernel_task) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	if (flavor != TASK_CATEGORY_POLICY) {
-		// the other flavours are accepted but not acted upon
-		dtape_stub_safe();
-		return KERN_SUCCESS;
-	}
-
-	if (count < TASK_CATEGORY_POLICY_COUNT) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	task_role_t role = ((task_category_policy_t)policy_info)->role;
-
-	switch (role) {
-		case TASK_FOREGROUND_APPLICATION:
-		case TASK_BACKGROUND_APPLICATION:
-		case TASK_DEFAULT_APPLICATION:
-		case TASK_CONTROL_APPLICATION:
-		case TASK_GRAPHICS_SERVER:
-			dtape_task_for_xnu_task(xtask)->category_role = role;
-			return KERN_SUCCESS;
-		default:
-			return KERN_INVALID_ARGUMENT;
-	}
+kern_return_t task_policy_set(task_t task, task_policy_flavor_t flavor, task_policy_t policy_info, mach_msg_type_number_t count) {
+	dtape_stub_safe();
+	return KERN_SUCCESS;
 };
 
 void task_policy_set_deallocate(task_policy_set_t task_policy_set) {
@@ -912,158 +565,59 @@ void task_policy_set_deallocate(task_policy_set_t task_policy_set) {
 };
 
 kern_return_t task_purgable_info(task_t task, task_purgable_info_t* stats) {
-	// guest-reachable through MIG.
-	// Nothing is purgeable here: every queue is empty (XNU fills them from vm_purgeable_stats()).
-	if (task == TASK_NULL || stats == NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	memset(stats, 0, sizeof(*stats));
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_register_dyld_image_infos(task_t task, dyld_kernel_image_info_array_t infos_copy, mach_msg_type_number_t infos_len) {
-	// guest-reachable through MIG.
-	// XNU with kdebug tracing off: the out-of-line copy is consumed and dropped.
-	if (!infos_copy) {
-		return KERN_INVALID_ADDRESS;
-	}
-	vm_map_copy_discard((vm_map_copy_t)infos_copy);
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_register_dyld_shared_cache_image_info(task_t task, dyld_kernel_image_info_t cache_img, boolean_t no_cache, boolean_t private_cache) {
-	// guest-reachable through MIG.
-	// XNU only traces it (kdebug).
-	if (task == TASK_NULL || task != current_task()) {
-		return KERN_INVALID_TASK;
-	}
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
-// Restartable ranges are accepted but not acted upon: darlingserver does not see a thread being
-// preempted or interrupted, so it never moves one back to a range's recovery address.
-// task_restartable_ranges_synchronize therefore has nothing to wait for.
 kern_return_t task_restartable_ranges_register(task_t task, task_restartable_range_t* ranges, mach_msg_type_number_t count) {
-	// guest-reachable through MIG.
-	// Accepted (with XNU's checks) but not enforced; a thread interrupted
-	// inside a range is not sent to its recovery address. Same as before for every caller that got this far.
-	if (task != current_task()) {
-		return KERN_FAILURE;
-	}
-	if (count == 0) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	for (mach_msg_type_number_t i = 0; i < count; i++) {
-		if (ranges[i].length > TASK_RESTARTABLE_OFFSET_MAX || ranges[i].recovery_offs > TASK_RESTARTABLE_OFFSET_MAX || ranges[i].flags) {
-			return KERN_INVALID_ARGUMENT;
-		}
-		if (ranges[i].location + ranges[i].length < ranges[i].location) {
-			return KERN_INVALID_ARGUMENT;
-		}
-	}
-	dtape_stub_safe("not enforced");
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_restartable_ranges_synchronize(task_t task) {
-	// guest-reachable through MIG.
-	// See task_restartable_ranges_register.
-	if (task != current_task()) {
-		return KERN_FAILURE;
-	}
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_set_exc_guard_behavior(task_t task, task_exc_guard_behavior_t behavior) {
-	if (task == TASK_NULL) {
-		return KERN_INVALID_TASK;
-	}
-	if (behavior & ~TASK_EXC_GUARD_ALL) {
-		return KERN_INVALID_VALUE;
-	}
-	task->task_exc_guard = behavior;
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_info_in, mach_msg_type_number_t task_info_count) {
-	// guest-reachable through MIG.
-	// XNU: no flavor is settable (TASK_TRACE_MEMORY_INFO is KERN_NOT_SUPPORTED with CONFIG_ATM).
-	if (task == TASK_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	return flavor == TASK_TRACE_MEMORY_INFO ? KERN_NOT_SUPPORTED : KERN_INVALID_ARGUMENT;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_set_phys_footprint_limit(task_t task, int new_limit_mb, int* old_limit_mb) {
-	// memorystatus is not implemented here, so mirror XNU's !CONFIG_MEMORYSTATUS stub (xnu task.c:6949-6957)
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
-	// guest-reachable through MIG.
-	// Task-wide debug state (hardware breakpoints for every new thread) is not implemented: clearing it (all zero,
-	// what task_get_state() reports) succeeds, setting a breakpoint fails.
-	if (task == TASK_NULL || !state) {
-		return KERN_INVALID_ARGUMENT;
-	}
-#if __x86_64__ || __i386__
-	mach_msg_type_number_t want;
-	switch (flavor) {
-		case x86_DEBUG_STATE32: want = x86_DEBUG_STATE32_COUNT; break;
-		case x86_DEBUG_STATE64: want = x86_DEBUG_STATE64_COUNT; break;
-		case x86_DEBUG_STATE: want = x86_DEBUG_STATE_COUNT; break;
-		default: return KERN_INVALID_ARGUMENT;
-	}
-	if (state_count != want) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	// x86_DEBUG_STATE starts with its header (flavor and count words)
-	for (mach_msg_type_number_t i = (flavor == x86_DEBUG_STATE) ? 2 : 0; i < state_count; i++) {
-		if (state[i] != 0) {
-			return KERN_NOT_SUPPORTED;
-		}
-	}
-	return KERN_SUCCESS;
-#else
-	// the x86 debug state exists only on an Intel host
-	(void)flavor;
-	(void)state;
-	(void)state_count;
-	return KERN_INVALID_ARGUMENT;
-#endif
+	dtape_stub_unsafe();
 };
 
 void task_suspension_token_deallocate(task_suspension_token_t token) {
-	//; task_resume2() (and the task_suspend2 MIG routine) reached it. As XNU: these are task references.
-	task_deallocate((task_t)token);
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_terminate(task_t task) {
-	// guest-reachable through MIG.
-	// XNU refuses BSD tasks (all of them here); a process is ended with kill().
-	if (task == TASK_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	return KERN_FAILURE;
+	dtape_stub_unsafe();
 };
 
 kern_return_t task_unregister_dyld_image_infos(task_t task, dyld_kernel_image_info_array_t infos_copy, mach_msg_type_number_t infos_len) {
-	// guest-reachable through MIG.
-	// XNU with kdebug tracing off: the out-of-line copy is consumed and dropped.
-	if (!infos_copy) {
-		return KERN_INVALID_ADDRESS;
-	}
-	vm_map_copy_discard((vm_map_copy_t)infos_copy);
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
-static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pid, uintptr_t t, mach_task_flavor_t flavor) {
+static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pid, uintptr_t t, bool task_name) {
 	kern_return_t kr = KERN_FAILURE;
 	task_t receiving_task = TASK_NULL;
 	dtape_task_t* looked_up_task = NULL;
 	ipc_port_t right = IPC_PORT_NULL;
 	mach_port_name_t out_name = MACH_PORT_NULL;
-	dtape_task_port_flavor_t hook_flavor;
 
 	receiving_task = port_name_to_task(target_tport);
 	if (receiving_task == TASK_NULL) {
@@ -1075,46 +629,17 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
 		goto out;
 	}
 
-	switch (flavor) {
-	case TASK_FLAVOR_NAME:
-		hook_flavor = dtape_task_port_flavor_name;
-		break;
-	case TASK_FLAVOR_READ:
-		hook_flavor = dtape_task_port_flavor_read;
-		break;
-	case TASK_FLAVOR_INSPECT:
-		hook_flavor = dtape_task_port_flavor_inspect;
-		break;
-	default:
-		hook_flavor = dtape_task_port_flavor_control;
-		break;
-	}
-
-	// the server decides, according to the code signing policy of the target
-	if (!dtape_hooks->task_port_allowed(dtape_task_for_xnu_task(current_task())->context, looked_up_task->context, hook_flavor)) {
-		goto out;
-	}
-
-	switch (flavor) {
-	case TASK_FLAVOR_NAME:
+	if (task_name) {
 		right = convert_task_name_to_port(&looked_up_task->xnu_task);
-		break;
-	case TASK_FLAVOR_READ:
-		right = convert_task_read_to_port(&looked_up_task->xnu_task);
-		break;
-	case TASK_FLAVOR_INSPECT:
-		right = convert_task_inspect_to_port(&looked_up_task->xnu_task);
-		break;
-	default:
+	} else {
 		if (&looked_up_task->xnu_task == current_task()) {
 			right = convert_task_to_port_pinned(&looked_up_task->xnu_task);
 		} else {
 			right = convert_task_to_port(&looked_up_task->xnu_task);
 		}
-		break;
 	}
 
-	// consumed by convert_task{,_name,_read,_inspect}_to_port{,_pinned}
+	// consumed by convert_task{,_name}_to_port{,_pinned}
 	looked_up_task = NULL;
 
 	if (right == IPC_PORT_NULL) {
@@ -1156,19 +681,11 @@ out:
 };
 
 kern_return_t task_for_pid(struct task_for_pid_args* args) {
-	return task_for_pid_internal(args->target_tport, args->pid, args->t, TASK_FLAVOR_CONTROL);
+	return task_for_pid_internal(args->target_tport, args->pid, args->t, false);
 };
 
 kern_return_t task_name_for_pid(struct task_name_for_pid_args* args) {
-	return task_for_pid_internal(args->target_tport, args->pid, args->t, TASK_FLAVOR_NAME);
-};
-
-int dtape_task_read_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
-	return task_for_pid_internal(target_tport, pid, t, TASK_FLAVOR_READ);
-};
-
-int dtape_task_inspect_for_pid(uint32_t target_tport, int32_t pid, uint64_t t) {
-	return task_for_pid_internal(target_tport, pid, t, TASK_FLAVOR_INSPECT);
+	return task_for_pid_internal(args->target_tport, args->pid, args->t, true);
 };
 
 kern_return_t pid_for_task(struct pid_for_task_args* args) {

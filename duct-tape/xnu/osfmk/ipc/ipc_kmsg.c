@@ -141,12 +141,6 @@
 
 #include <libkern/crypto/sha2.h>
 
-#ifdef __DARLING__
-#include <darlingserver/duct-tape/thread.h>
-#include <darlingserver/duct-tape/memory.h>
-#include <darlingserver/duct-tape/mach_sq.h>
-#endif /* __DARLING__ */
-
 #include <ptrauth.h>
 #if __has_feature(ptrauth_calls)
 #include <libkern/ptrauth_utils.h>
@@ -2067,87 +2061,6 @@ ipc_kmsg_get(
 	return MACH_MSG_SUCCESS;
 }
 
-#ifdef __DARLING__
-/*
- *	Routine:	dtape_kmsg_from_shared
- *	Purpose:
- *		Makes the kmsg of a simple message a task queued in its shared
- *		region (see duct-tape/mach_sq.h): the result is what ipc_kmsg_get()
- *		and ipc_kmsg_copyin() would have made of it, with the tokens the
- *		sender had when it sent it. `msg` is a private copy of the user
- *		message (mach_msg_legacy_header_t and body); it is validated here.
- *		The destination right is a COPY_SEND or (`made_send`) MAKE_SEND
- *		of `port`; the make-send count of the latter is accounted for by
- *		the caller.
- *	Conditions:
- *		The port and its mqueue locked; the port is active.
- *	Returns:
- *		IKM_NULL if the message is not one the task may queue itself.
- */
-ipc_kmsg_t
-dtape_kmsg_from_shared(
-	ipc_port_t              port,
-	mach_port_name_t        name,
-	const void              *msg,
-	mach_msg_size_t         size,
-	boolean_t               made_send,
-	const security_token_t  *sec_token,
-	const audit_token_t     *audit_token)
-{
-	mach_msg_legacy_header_t header;
-	mach_msg_max_trailer_t *trailer;
-	mach_msg_bits_t expected;
-	mach_msg_size_t ksize;
-	ipc_kmsg_t kmsg;
-
-	if (size < sizeof(header) || (size & 3) || size > ipc_kmsg_max_body_space) {
-		return IKM_NULL;
-	}
-	memcpy(&header, msg, sizeof(header));
-
-	expected = MACH_MSGH_BITS(made_send ? MACH_MSG_TYPE_MAKE_SEND : MACH_MSG_TYPE_COPY_SEND, 0);
-	if (header.msgh_bits != expected ||
-	    header.msgh_size != size ||
-	    header.msgh_remote_port != name ||
-	    header.msgh_local_port != MACH_PORT_NULL ||
-	    header.msgh_voucher_port != MACH_PORT_NULL) {
-		return IKM_NULL;
-	}
-
-	ksize = size;
-#if defined(__LP64__)
-	ksize += LEGACY_HEADER_SIZE_DELTA;
-#endif
-	kmsg = ipc_kmsg_alloc(ksize + MAX_TRAILER_SIZE);
-	if (kmsg == IKM_NULL) {
-		return IKM_NULL;
-	}
-
-	kmsg->ikm_header->msgh_size = ksize;
-	kmsg->ikm_header->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND, 0);
-	kmsg->ikm_header->msgh_remote_port = port;
-	kmsg->ikm_header->msgh_local_port = IP_NULL;
-	kmsg->ikm_header->msgh_voucher_port = MACH_PORT_NULL;
-	kmsg->ikm_header->msgh_id = header.msgh_id;
-	memcpy(kmsg->ikm_header + 1, (const char *)msg + sizeof(header), size - sizeof(header));
-
-	trailer = (mach_msg_max_trailer_t *)((vm_offset_t)kmsg->ikm_header + ksize);
-	bzero(trailer, sizeof(*trailer));
-	trailer->msgh_sender = *sec_token;
-	trailer->msgh_audit = *audit_token;
-	trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
-	trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
-	trailer->msgh_labels.sender = 0;
-
-	/* the destination right the message carries, as ipc_object_copyin() of it gives */
-	port->ip_srights++;
-	ip_reference(port);
-
-	ikm_sign(kmsg);
-	return kmsg;
-}
-#endif /* __DARLING__ */
-
 /*
  *	Routine:	ipc_kmsg_get_from_kernel
  *	Purpose:
@@ -2374,13 +2287,6 @@ retry:
 		 */
 		kmsg = ipc_kobject_server(kmsg, option);
 		if (kmsg == IKM_NULL) {
-#ifdef __DARLING__
-			dtape_thread_t *dthread = dtape_thread_for_xnu_thread(th);
-			if (dthread && dthread->kobject_restart_requested) {
-				/* the request was handed back unsent (see ipc_kobject_server()); the caller still has it */
-				return MACH_SEND_INTERRUPTED;
-			}
-#endif /* __DARLING__ */
 			return MACH_MSG_SUCCESS;
 		}
 
@@ -2425,16 +2331,10 @@ retry:
 
 		ipc_special_reply_port_msg_sent(port);
 
-#ifdef __DARLING__
-		/* a port whose queue is in its receiver's shared region */
-		if (!dtape_sq_mqueue_send(port, kmsg, option, send_timeout, &error))
-#endif /* __DARLING__ */
-		{
-			ip_unlock(port);
+		ip_unlock(port);
 
-			error = ipc_mqueue_send(&port->ip_messages, kmsg, option,
-			    send_timeout);
-		}
+		error = ipc_mqueue_send(&port->ip_messages, kmsg, option,
+		    send_timeout);
 	}
 
 #if IMPORTANCE_INHERITANCE
@@ -3566,14 +3466,8 @@ ipc_kmsg_copyin_ool_descriptor(
 		 * NOTE: A virtual copy is OK if the original is being
 		 * deallocted, even if a physical copy was requested.
 		 */
-		boolean_t src_destroy = dealloc;
-		if (src_destroy && map != kernel_map && map != ipc_kernel_map) {
-			dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
-			if (dthread != NULL && dthread->client_frees_ool)
-				src_destroy = FALSE;
-		}
 		kern_return_t kr = vm_map_copyin(map, addr,
-		    (vm_map_size_t)length, src_destroy, copy);
+		    (vm_map_size_t)length, dealloc, copy);
 		if (kr != KERN_SUCCESS) {
 			*mr = (kr == KERN_RESOURCE_SHORTAGE) ?
 			    MACH_MSG_VM_KERNEL :
@@ -3925,12 +3819,7 @@ ipc_kmsg_copyin_body(
 				goto clean_message;
 			}
 
-			/*
-			 * Darling's small-copy threshold is zero. An empty region
-			 * needs no kernel memory (ipc_kmsg_copyin_ool_descriptor
-			 * sends it as NULL) and must not trip the overflow check.
-			 */
-			if (size != 0 && (size >= MSG_OOL_SIZE_SMALL) &&
+			if ((size >= MSG_OOL_SIZE_SMALL) &&
 			    (daddr->out_of_line.copy == MACH_MSG_PHYSICAL_COPY) &&
 			    !(daddr->out_of_line.deallocate)) {
 				/*
@@ -5342,16 +5231,10 @@ ipc_kmsg_copyout_ool_ports_descriptor(mach_msg_ool_ports_descriptor_t *dsc,
 				tag = VM_MEMORY_MACH_MSG;
 			}
 
-			kern_return_t kr = KERN_SUCCESS;
-#ifdef __DARLING__
-			/* a message being received may have had its region mapped already (see dtape_kmsg_reserve_out_of_line()) */
-			rcv_addr = dtape_thread_take_reserved_region(dsc->address);
-			if (rcv_addr == 0)
-#endif /* __DARLING__ */
-			kr = mach_vm_allocate_kernel(map, &rcv_addr,
+			kern_return_t kr;
+			if ((kr = mach_vm_allocate_kernel(map, &rcv_addr,
 			    (mach_vm_size_t)names_length,
-			    VM_FLAGS_ANYWHERE, tag);
-			if (kr != KERN_SUCCESS) {
+			    VM_FLAGS_ANYWHERE, tag)) != KERN_SUCCESS) {
 				ipc_kmsg_clean_body(kmsg, 1, (mach_msg_descriptor_t *)dsc);
 				rcv_addr = 0;
 
@@ -5607,64 +5490,6 @@ ipc_kmsg_copyout_body(
 
 	return mr;
 }
-
-#ifdef __DARLING__
-/*
- *	Routine:	dtape_kmsg_reserve_out_of_line
- *	Purpose:
- *		Maps the regions that copying out the out-of-line memory and
- *		out-of-line port arrays of a received message needs in the
- *		receiver's map, before ipc_kmsg_copyout() changes anything.
- *		Mapping memory in a task takes a server-to-client call that a
- *		signal can interrupt; a failure here leaves the message intact,
- *		so it can still be received. The copyout takes the regions
- *		(dtape_thread_take_reserved_region()) instead of mapping its own.
- *	Conditions:
- *		Nothing locked. The current thread is the receiver.
- */
-kern_return_t
-dtape_kmsg_reserve_out_of_line(
-	ipc_kmsg_t              kmsg,
-	vm_map_t                map)
-{
-	mach_msg_body_t *body;
-	mach_msg_descriptor_t *kern_dsc;
-	mach_msg_type_number_t dsc_count, i;
-	kern_return_t kr = KERN_SUCCESS;
-
-	if (!(kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
-		return KERN_SUCCESS;
-	}
-
-	body = (mach_msg_body_t *) (kmsg->ikm_header + 1);
-	dsc_count = body->msgh_descriptor_count;
-	kern_dsc = (mach_msg_descriptor_t *) (body + 1);
-
-	for (i = 0; i < dsc_count && kr == KERN_SUCCESS; i++) {
-		switch (kern_dsc[i].type.type) {
-		case MACH_MSG_OOL_VOLATILE_DESCRIPTOR:
-		case MACH_MSG_OOL_DESCRIPTOR: {
-			vm_map_copy_t copy = (vm_map_copy_t)((mach_msg_ool_descriptor_t *)&kern_dsc[i])->address;
-			if (copy != VM_MAP_COPY_NULL && copy->size != 0) {
-				kr = dtape_thread_reserve_region(map, copy, (vm_size_t)copy->size);
-			}
-			break;
-		}
-		case MACH_MSG_OOL_PORTS_DESCRIPTOR: {
-			mach_msg_ool_ports_descriptor_t *dsc = (mach_msg_ool_ports_descriptor_t *)&kern_dsc[i];
-			if (dsc->count != 0 && dsc->address != NULL) {
-				kr = dtape_thread_reserve_region(map, dsc->address, dsc->count * sizeof(mach_port_name_t));
-			}
-			break;
-		}
-		default:
-			break;
-		}
-	}
-
-	return kr;
-}
-#endif /* __DARLING__ */
 
 /*
  *	Routine:	ipc_kmsg_copyout_size

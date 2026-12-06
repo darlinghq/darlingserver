@@ -5,28 +5,15 @@
 #include <darlingserver/duct-tape/hooks.internal.h>
 #include <darlingserver/duct-tape/log.h>
 #include <darlingserver/duct-tape/psynch.h>
-#include <darlingserver/rpc-supplement.h>
-#include <darlingserver/duct-tape/memory.h>
 
 #include <kern/thread.h>
 #include <kern/ipc_tt.h>
 #include <kern/policy_internal.h>
 #include <mach/thread_act.h>
-#if defined(__aarch64__)
-#include <mach/arm/thread_status.h>
-#include <mach/arm/exception.h>
-#endif
 #include <sys/systm.h>
 #include <sys/ux_exception.h>
 
 #include <stdlib.h>
-
-// On ARM64, arm/cpu_data.h defines current_thread() as a macro expanding to
-// current_thread_fast(). We need to undef it because Darling defines its own
-// current_thread() function and uses dtape_hooks->current_thread().
-#ifdef current_thread
-#undef current_thread
-#endif
 
 #include <rtsig.h>
 
@@ -36,10 +23,6 @@
 #define LINUX_SI_USER 0
 #define LINUX_SI_KERNEL 0x80
 #define LINUX_TRAP_HWBKPT 4
-#define LINUX_SEGV_ACCERR 2
-#define LINUX_SEGV_PKUERR 4
-#define LINUX_BUS_ADRERR 2
-#define LINUX_BUS_OBJERR 3
 
 #define LINUX_SIGSEGV 11
 #define LINUX_SIGBUS 7
@@ -60,45 +43,21 @@ kern_return_t thread_set_state(register thread_t thread, int flavor, thread_stat
 
 kern_return_t thread_get_state(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t* state_count);
 
-thread_t current_thread(void);
-
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context) {
-	dtape_thread_t* thread = calloc(1, sizeof(dtape_thread_t));
+	dtape_thread_t* thread = malloc(sizeof(dtape_thread_t));
 	if (!thread) {
 		return NULL;
 	}
 
 	thread->context = context;
 	thread->processing_signal = false;
-	thread->kobject_restart_allowed = false;
-	thread->kept_descriptor = NULL;
-	thread->kobject_restart_requested = false;
-	thread->reserved_regions = NULL;
-	thread->reserved_region_count = 0;
-	thread->receive_restart_allowed = false;
-	thread->client_frees_ool = false;
-	thread->ool_copied_in = false;
-	thread->pending_receive_kmsg = NULL;
-	thread->pending_receive_object = NULL;
-	thread->pending_receive_seqno = 0;
-	thread->sq_local_wait = false;
-	thread->sq_local_wait_result = false;
 	thread->name = NULL;
 	thread->waiting_suspended = false;
-	memset(thread->debug_state, 0, sizeof(thread->debug_state));
-	thread->wakeup_pending = false;
-	thread->interrupt_deferred = false;
-	thread->wait_restart = false;
-	libsimple_lock_init(&thread->block_suspend_gate);
-	libsimple_lock_init(&thread->suspension_gate);
-	thread->parked_suspended = false;
-	thread->suspension_dying = false;
 	LIST_INIT(&thread->user_states);
 	dtape_mutex_init(&thread->suspension_mutex);
 	dtape_condvar_init(&thread->suspension_condvar);
 	memset(&thread->xnu_thread, 0, sizeof(thread->xnu_thread));
 	memset(&thread->kwe, 0, sizeof(thread->kwe));
-	thread->uu_flag = 0;
 
 	memset(&thread->default_state, 0, sizeof(thread->default_state));
 	LIST_INSERT_HEAD(&thread->user_states, &thread->default_state, link);
@@ -146,12 +105,20 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	return thread;
 };
 
+// Caller holds the thread lock. A running expiration drops its own reference.
+static void cancel_wait_timer_locked(thread_t thread) {
+	if (thread->wait_timer_is_set) {
+		thread->wait_timer_is_set = FALSE;
+		if (timer_call_cancel(&thread->wait_timer)) {
+			thread->wait_timer_active--;
+		}
+	}
+}
+
 void dtape_thread_destroy(dtape_thread_t* thread) {
 	dtape_log_debug("%llu: thread being destroyed", thread->xnu_thread.thread_id);
 
 	dtape_psynch_thread_destroy(thread);
-	dtape_thread_release_kept_descriptor(thread);
-	dtape_thread_abandon_pending_receive(thread);
 
 	// this next section uses code adapted from XNU's thread_deallocate_complete() in osfmk/kern/thread.c
 
@@ -172,15 +139,12 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	 *	Cancel wait timer, and wait for
 	 *	concurrent expirations.
 	 */
-	if (thread->xnu_thread.wait_timer_is_set) {
-		thread->xnu_thread.wait_timer_is_set = FALSE;
-
-		if (timer_call_cancel(&thread->xnu_thread.wait_timer)) {
-			thread->xnu_thread.wait_timer_active--;
-		}
+	cancel_wait_timer_locked(&thread->xnu_thread);
+	while (thread->xnu_thread.wait_timer_active > 0) {
+		thread_unlock(&thread->xnu_thread);
+		delay(1);
+		thread_lock(&thread->xnu_thread);
 	}
-
-	while (thread->xnu_thread.wait_timer_active > 0);
 
 	// pull the thread from any waitqs it might have been waiting on
 	thread->xnu_thread.state |= TH_TERMINATE;
@@ -205,10 +169,8 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 };
 
 void dtape_thread_entering(dtape_thread_t* thread) {
-	// a running thread is not waiting.
-	// TH_UNINT stays: a thread resumed although nobody ended its wait is still on the wait queue and goes back to
-	// waiting (see thread_block_parameter()), and that wait must still not be interrupted. ending a wait clears it.
-	thread->xnu_thread.state &= ~TH_WAIT;
+	// if the thread is entering, it cannot be waiting
+	thread->xnu_thread.state &= ~(TH_WAIT | TH_UNINT);
 	thread->xnu_thread.state |= TH_RUN;
 	thread->xnu_thread.block_hint = kThreadWaitNone;
 };
@@ -241,34 +203,9 @@ void* dtape_thread_context(dtape_thread_t* thread) {
 	return thread->context;
 };
 
-void dtape_thread_set_exception_state(dtape_thread_t* thread, const dtape_exception_state_t* state) {
-	thread_lock(&thread->xnu_thread);
-	dtape_thread_user_state_t* user_state = LIST_FIRST(&thread->user_states);
-	user_state->has_exception_state = state != NULL;
-	if (state) {
-		user_state->exception_state = *state;
-	}
-	thread_unlock(&thread->xnu_thread);
-};
-
-// The caller's buffers have its build architecture's layout, not the task's under an emulator
-// (x86_64 code in an arm64 task); with no conversion, the state is not transferred.
-static bool dtape_thread_user_state_matches_task(dtape_task_t* task, dserver_rpc_architecture_t caller_architecture) {
-	if (caller_architecture == task->architecture) {
-		return true;
-	}
-	dtape_log_debug("caller architecture %d differs from task architecture %d: thread state transfer skipped", caller_architecture, task->architecture);
-	return false;
-};
-
-int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_architecture_t caller_architecture, uintptr_t thread_state_address, uintptr_t float_state_address) {
+int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_state_address, uintptr_t float_state_address) {
 	dtape_task_t* task = dtape_task_for_thread(thread);
 
-	if (!dtape_thread_user_state_matches_task(task, caller_architecture)) {
-		return 0;
-	}
-
-#if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
 		x86_thread_state64_t tstate;
 		x86_float_state64_t fstate;
@@ -289,22 +226,7 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 
 		thread_set_state(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, x86_THREAD_STATE32_COUNT);
 		thread_set_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
-	} else
-#endif
-#if __aarch64__
-	if (task->architecture == dserver_rpc_architecture_arm64) {
-		arm_thread_state64_t tstate;
-		arm_neon_state64_t fstate;
-
-		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
-			return -LINUX_EFAULT;
-		}
-
-		thread_set_state(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, ARM_THREAD_STATE64_COUNT);
-		thread_set_state(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, ARM_NEON_STATE64_COUNT);
-	} else
-#endif
-	{
+	} else {
 		dtape_log_error("dtape_thread_load_state_from_user() unimplemented for architecture: %d", task->architecture);
 		return -LINUX_ENOSYS;
 	}
@@ -312,14 +234,9 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 	return 0;
 };
 
-int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architecture_t caller_architecture, uintptr_t thread_state_address, uintptr_t float_state_address) {
+int dtape_thread_save_state_to_user(dtape_thread_t* thread, uintptr_t thread_state_address, uintptr_t float_state_address) {
 	dtape_task_t* task = dtape_task_for_thread(thread);
 
-	if (!dtape_thread_user_state_matches_task(task, caller_architecture)) {
-		return 0;
-	}
-
-#if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
 		x86_thread_state64_t tstate;
 		x86_float_state64_t fstate;
@@ -348,26 +265,7 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
-	} else
-#endif
-#if __aarch64__
-	if (task->architecture == dserver_rpc_architecture_arm64) {
-		arm_thread_state64_t tstate;
-		arm_neon_state64_t fstate;
-		mach_msg_type_number_t count;
-
-		count = ARM_THREAD_STATE64_COUNT;
-		thread_get_state(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, &count);
-
-		count = ARM_NEON_STATE64_COUNT;
-		thread_get_state(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, &count);
-
-		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
-			return -LINUX_EFAULT;
-		}
-	} else
-#endif
-	{
+	} else {
 		dtape_log_error("dtape_thread_save_state_to_user() unimplemented for architecture: %d", task->architecture);
 		return -LINUX_ENOSYS;
 	}
@@ -379,12 +277,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 	mach_exception_data_type_t codes[EXCEPTION_CODE_MAX] = { 0, 0 };
 	dtape_task_t* task = dtape_task_for_thread(thread);
 
-	// the thread's user state has been captured and it parks before it returns to user code if it is suspended
-	// (dtape_thread_wait_while_user_suspended()), so thread_wait() need not wait for it; see there
-	dtape_mutex_lock(&thread->suspension_mutex);
 	thread->processing_signal = true;
-	dtape_mutex_unlock(&thread->suspension_mutex);
-	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
 	if (code == LINUX_SI_USER) {
 		if (task->has_sigexc) {
@@ -400,38 +293,18 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 
 	int mach_exception = 0;
 	switch (linux_signal_number) {
-		// as in XNU's page fault handling, the code is the reason the access failed and the subcode its address;
-		// ux_exception() then gives SIGSEGV for KERN_INVALID_ADDRESS and SIGBUS for the others, as macOS does
-		case LINUX_SIGSEGV:
+		case LINUX_SIGSEGV: // KERN_INVALID_ADDRESS
 			mach_exception = EXC_BAD_ACCESS;
-			if (code == LINUX_SEGV_ACCERR || code == LINUX_SEGV_PKUERR) {
-				codes[0] = KERN_PROTECTION_FAILURE;
-			} else {
-				codes[0] = KERN_INVALID_ADDRESS;
-			}
+			codes[0] = KERN_INVALID_ADDRESS;
 			codes[1] = signal_address;
 			break;
 		case LINUX_SIGBUS:
 			mach_exception = EXC_BAD_ACCESS;
-			if (code == LINUX_BUS_ADRERR || code == LINUX_BUS_OBJERR) {
-				// e.g. a file mapping accessed past the end of the file
-				codes[0] = KERN_MEMORY_ERROR;
-				codes[1] = signal_address;
-			} else {
-#if defined(__aarch64__)
-				codes[0] = EXC_ARM_DA_ALIGN;
-#else
-				codes[0] = EXC_I386_ALIGNFLT;
-#endif
-			}
+			codes[0] = EXC_I386_ALIGNFLT;
 			break;
 		case LINUX_SIGILL:
 			mach_exception = EXC_BAD_INSTRUCTION;
-#if defined(__aarch64__)
-			codes[0] = EXC_ARM_UNDEFINED;
-#else
 			codes[0] = EXC_I386_INVOP;
-#endif
 			break;
 		case LINUX_SIGFPE:
 			mach_exception = EXC_ARITHMETIC;
@@ -439,11 +312,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 			break;
 		case LINUX_SIGTRAP:
 			mach_exception = EXC_BREAKPOINT;
-#if defined(__aarch64__)
-			codes[0] = EXC_ARM_BREAKPOINT;
-#else
 			codes[0] = (code == LINUX_SI_KERNEL) ? EXC_I386_BPT : EXC_I386_SGL;
-#endif
 
 			if (code == LINUX_TRAP_HWBKPT) {
 #if 0
@@ -487,9 +356,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 	dtape_log_debug("exception_triage_thread returned");
 
 out:
-	dtape_mutex_lock(&thread->suspension_mutex);
 	thread->processing_signal = false;
-	dtape_mutex_unlock(&thread->suspension_mutex);
 };
 
 extern int ux_exception(int exception, mach_exception_code_t code, mach_exception_subcode_t subcode);
@@ -503,10 +370,7 @@ kern_return_t handle_ux_exception(thread_t xthread, int exception, mach_exceptio
 	if (thread->processing_signal) {
 		dtape_hooks->thread_set_pending_signal(thread->context, ux_signal);
 	} else {
-		// an exception message sent to the kernel's (ux) handler for a thread that is
-		// not in signal processing. The signal is not introduced into the thread (not
-		// implemented); the exception is dropped with a warning, as for an exception with no handler.
-		dtape_log_warning("handle_ux_exception: dropping signal %d (exception %d) for a thread outside signal processing", ux_signal, exception);
+		dtape_stub_unsafe("handle_ux_exception(): TODO: introduce signal into thread");
 	}
 
 	return KERN_SUCCESS;
@@ -537,14 +401,7 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 	//         2. we can register the signalfd only when we receive a signal, since we only need to check for pending signals during sigprocess,
 	//            but this means signal processing incurs an additional delay.
 
-	for (;;) {
-		libsimple_lock_lock(&thread->suspension_gate);
-		bool park = thread->xnu_thread.suspend_count > 0 && !thread->suspension_dying;
-		libsimple_lock_unlock(&thread->suspension_gate);
-		if (!park) {
-			break;
-		}
-
+	while (thread->xnu_thread.suspend_count > 0) {
 		dtape_log_debug("sigexc: going to sleep");
 
 		dtape_mutex_lock(&thread->suspension_mutex);
@@ -552,19 +409,11 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 		dtape_mutex_unlock(&thread->suspension_mutex);
 		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
-		// a release or the thread's death between a check and our suspension would find nothing to resume.
-		// both take the gate, which is held from the final check until we are suspended (the server unlocks it then)
-		libsimple_lock_lock(&thread->suspension_gate);
-		park = thread->xnu_thread.suspend_count > 0 && !thread->suspension_dying;
-		if (park) {
-			thread->parked_suspended = true;
-			thread->xnu_thread.wait_result = THREAD_WAITING;
-			dtape_hooks->thread_suspend(thread->context, NULL, NULL, &thread->suspension_gate);
-			libsimple_lock_lock(&thread->suspension_gate);
-			thread->parked_suspended = false;
-		}
-		bool dying = thread->suspension_dying;
-		libsimple_lock_unlock(&thread->suspension_gate);
+		// FIXME: possible race condition here between notifying of waiting and actually sleeping
+
+		thread->xnu_thread.wait_result = THREAD_WAITING;
+
+		dtape_hooks->thread_suspend(thread->context, NULL, NULL, NULL);
 
 		dtape_log_debug("sigexc: woken up");
 
@@ -573,7 +422,7 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 		dtape_mutex_unlock(&thread->suspension_mutex);
 		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
-		if (!park || dying) {
+		if (thread->xnu_thread.wait_result == THREAD_INTERRUPTED) {
 			break;
 		}
 	}
@@ -587,45 +436,12 @@ void dtape_thread_release(dtape_thread_t* thread) {
 	thread_deallocate(&thread->xnu_thread);
 };
 
-// thread locked
-//
-// A wait that ends before its timer fires must cancel the timer. Otherwise the timer stays armed, fires later during an
-// unrelated wait of the same thread, and ends that one with THREAD_TIMED_OUT: an untimed receive returns
-// MACH_RCV_TIMED_OUT, and the server's own untimed semaphore waits (e.g. for an S2C reply) don't expect a timeout at all.
-static void dtape_thread_cancel_wait_timer_locked(thread_t xthread) {
-	if (xthread->wait_timer_is_set) {
-		if (timer_call_cancel(&xthread->wait_timer)) {
-			xthread->wait_timer_active--;
-		}
-		xthread->wait_timer_is_set = FALSE;
-	}
-};
-
-void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent) {
+void dtape_thread_sigexc_enter(dtape_thread_t* thread) {
 	thread_lock(&thread->xnu_thread);
-	// a wait that has already been ended by a wakeup keeps its result, as XNU's clear_wait() leaves a thread that is
-	// no longer waiting alone. the waker may already have completed the operation for this thread (e.g. handed a
-	// receive its message); reporting the wait as interrupted would lose that (the caller would receive again and
-	// wait for a reply that has already been taken off the queue).
-	// the call still has to return for the signal to be handled, so interrupt the next wait it starts instead
-	// (as before, one wait is interrupted per signal). a transparent interrupt (one of Darling's own: a thread
-	// suspension or a server-to-client call) has no handler of the application to run, so it doesn't need that.
-	if (thread->wakeup_pending) {
-		if (!transparent) {
-			thread->interrupt_deferred = true;
-		}
-	} else {
-		// the call has to return for the signal handler to talk to us, but in XNU, a thread suspension or a
-		// server-to-client call doesn't end a wait; see semaphore_wait_continue(). (TH_WAIT doesn't tell whether the
-		// call is waiting: it was cleared when the thread started running this interrupt_enter.)
-		thread->wait_restart = transparent && thread->xnu_thread.wait_result == THREAD_WAITING;
-		// with TH_WAIT cleared, clear_wait_internal() only takes the thread off its wait queue (thread_unblock() isn't
-		// called), so cancel the timer of a timed wait here
-		dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
-		thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
-		thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
-		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
-	}
+	cancel_wait_timer_locked(&thread->xnu_thread);
+	thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
+	thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
+	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	thread_unlock(&thread->xnu_thread);
 };
 
@@ -638,9 +454,6 @@ void dtape_thread_sigexc_enter2(dtape_thread_t* thread) {
 	memset(new_user_state, 0, sizeof(*new_user_state));
 
 	thread_lock(&thread->xnu_thread);
-	// the interrupted call is done; waits in the signal handler's own calls are not interrupted
-	thread->interrupt_deferred = false;
-	thread->wait_restart = false;
 	LIST_INSERT_HEAD(&thread->user_states, new_user_state, link);
 	thread_unlock(&thread->xnu_thread);
 };
@@ -650,32 +463,20 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 
 	thread_lock(&thread->xnu_thread);
 	user_state = LIST_FIRST(&thread->user_states);
-	// the list head may be the embedded default state (installed at thread creation, part of this allocation):
-	// it must not be freed, and an exit without a matching enter2 has nothing allocated to pop
-	if (user_state != NULL && user_state != &thread->default_state) {
-		LIST_REMOVE(user_state, link);
-	} else {
-		user_state = NULL;
-	}
+	LIST_REMOVE(user_state, link);
 	thread_unlock(&thread->xnu_thread);
 
 	free(user_state);
 };
 
 void dtape_thread_dying(dtape_thread_t* thread) {
-	// a thread that has not parked yet sees this and doesn't (see dtape_thread_wait_while_user_suspended());
-	// one that has is resumed by the caller
-	libsimple_lock_lock(&thread->suspension_gate);
-	thread->suspension_dying = true;
 	thread_lock(&thread->xnu_thread);
-	// see dtape_thread_sigexc_enter()
-	dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
+	cancel_wait_timer_locked(&thread->xnu_thread);
 	thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
 	thread->xnu_thread.state |= TH_TERMINATE;
 	thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	thread_unlock(&thread->xnu_thread);
-	libsimple_lock_unlock(&thread->suspension_gate);
 };
 
 thread_t current_thread(void) {
@@ -713,16 +514,6 @@ static void thread_continuation_callback(void* context) {
 	thread->xnu_thread.parameter = NULL;
 
 	wait_result = thread->xnu_thread.wait_result;
-
-	if (wait_result == THREAD_WAITING) {
-		// resumed although nobody ended the wait (see thread_block_parameter()); keep waiting
-		thread->xnu_thread.state |= TH_WAIT;
-		thread_unlock(&thread->xnu_thread);
-		thread_block_parameter(continuation, parameter);
-		__builtin_unreachable();
-	}
-
-	thread->wakeup_pending = false;
 	thread_unlock(&thread->xnu_thread);
 
 	continuation(parameter, wait_result);
@@ -732,9 +523,7 @@ static void thread_continuation_callback(void* context) {
 
 wait_result_t thread_block_parameter(thread_continue_t continuation, void* parameter) {
 	dtape_thread_t* thread = dtape_hooks->current_thread();
-	wait_result_t wait_result;
 
-again:
 	thread_lock(&thread->xnu_thread);
 
 	thread->xnu_thread.continuation = continuation;
@@ -742,33 +531,14 @@ again:
 
 	bool waiting = thread->xnu_thread.state & TH_WAIT;
 
-	// a wakeup that arrives after we drop the thread lock but before the
-	// microthread is actually suspended would find nothing to resume and be lost.
-	// hold the gate until the server has suspended us (it unlocks it for us then);
-	// thread_unblock() takes it before resuming us.
-	if (waiting) {
-		libsimple_lock_lock(&thread->block_suspend_gate);
-	}
-
 	thread_unlock(&thread->xnu_thread);
 
 	if (waiting) {
-		dtape_hooks->thread_suspend(thread->context, continuation ? thread_continuation_callback : NULL, thread, &thread->block_suspend_gate);
+		dtape_hooks->thread_suspend(thread->context, continuation ? thread_continuation_callback : NULL, thread, NULL);
 	}
 
 	thread_lock(&thread->xnu_thread);
-	wait_result = thread->xnu_thread.wait_result;
-
-	if (waiting && wait_result == THREAD_WAITING) {
-		// we were resumed although nobody ended the wait: a wakeup (thread_unblock() resumes the microthread) can be
-		// left over from an earlier wait that a signal interrupted, and it resumes whatever wait the thread is in
-		// when it runs. we're still on the wait queue, so just keep waiting (the next run clears TH_WAIT again).
-		thread->xnu_thread.state |= TH_WAIT;
-		thread_unlock(&thread->xnu_thread);
-		goto again;
-	}
-
-	thread->wakeup_pending = false;
+	wait_result_t wait_result = thread->xnu_thread.wait_result;
 	thread_unlock(&thread->xnu_thread);
 
 	if (continuation) {
@@ -787,24 +557,9 @@ wait_result_t thread_block(thread_continue_t continuation) {
 // thread locked
 boolean_t thread_unblock(thread_t xthread, wait_result_t wresult) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
-
-	// wait until a thread that is about to suspend itself has finished doing so
-	libsimple_lock_lock(&thread->block_suspend_gate);
-
-	thread->xnu_thread.wait_result = wresult;
-	thread->wakeup_pending = true;
-
-	// Cancel any pending wait timer, like XNU's thread_unblock() does.
-	dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
-
-	// like XNU, the thread is no longer waiting. this matters when the wakeup
-	// comes before the thread reaches thread_block(): it must not suspend then.
-	thread->xnu_thread.state &= ~(TH_WAIT | TH_UNINT);
-	thread->xnu_thread.state |= TH_RUN;
-
+	cancel_wait_timer_locked(xthread);
+	xthread->wait_result = wresult;
 	dtape_hooks->thread_resume(thread->context);
-
-	libsimple_lock_unlock(&thread->block_suspend_gate);
 	return TRUE;
 };
 
@@ -814,38 +569,12 @@ kern_return_t thread_go(thread_t thread, wait_result_t wresult, waitq_options_t 
 };
 
 wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interruptible_orig) {
-	// the abort handling is adapted from XNU's thread_mark_wait_locked() in osfmk/kern/sched_prim.c
-	wait_interrupt_t interruptible = interruptible_orig & TH_OPT_INTMASK;
-	boolean_t at_safe_point = (interruptible == THREAD_ABORTSAFE);
-
-	// a new wait begins; any earlier wakeup has been consumed
-	dtape_thread_t* dthread = dtape_thread_for_xnu_thread(thread);
-	dthread->wakeup_pending = false;
-
-	// a call that a signal arrived for after it had been woken up (see dtape_thread_sigexc_enter()) must not block again
-	if (dthread->interrupt_deferred && interruptible != THREAD_UNINT) {
-		dthread->interrupt_deferred = false;
-		thread->pending_block_hint = kThreadWaitNone;
-		return thread->wait_result = THREAD_INTERRUPTED;
-	}
-
-	if (interruptible == THREAD_UNINT ||
-	    !(thread->sched_flags & TH_SFLAG_ABORT) ||
-	    (!at_safe_point && (thread->sched_flags & TH_SFLAG_ABORTSAFELY))) {
-		// TH_UNINT keeps clear_wait_internal(THREAD_INTERRUPTED) (e.g. from thread_abort()) from ending the wait
-		thread->state = (interruptible == THREAD_UNINT) ? (TH_WAIT | TH_UNINT) : TH_WAIT;
-		thread->at_safe_point = at_safe_point;
-		thread->wait_result = THREAD_WAITING;
-		thread->block_hint = thread->pending_block_hint;
-		thread->pending_block_hint = kThreadWaitNone;
-		return THREAD_WAITING;
-	}
-
-	if (thread->sched_flags & TH_SFLAG_ABORTSAFELY) {
-		thread->sched_flags &= ~TH_SFLAG_ABORTED_MASK;
-	}
+	dtape_stub_safe();
+	thread->state = TH_WAIT;
+	thread->wait_result = THREAD_WAITING;
+	thread->block_hint = thread->pending_block_hint;
 	thread->pending_block_hint = kThreadWaitNone;
-	return thread->wait_result = THREAD_INTERRUPTED;
+	return THREAD_WAITING;
 };
 
 kern_return_t thread_terminate(thread_t xthread) {
@@ -887,15 +616,6 @@ void thread_set_thread_name(thread_t xthread, const char* name) {
 
 __attribute__((noreturn))
 void thread_syscall_return(kern_return_t ret) {
-	// A blocked receive of a mach_msg_overwrite_trap() call returns here; report
-	// deallocated-OOL copyin success so the client can free the sender pages.
-	dtape_thread_t* ool_dthread = dtape_thread_for_xnu_thread(current_thread());
-	if (ool_dthread != NULL && ool_dthread->ool_copied_in) {
-		bool ool_copied_in = ool_dthread->ool_copied_in;
-		ool_dthread->ool_copied_in = false;
-		if (ool_copied_in && (int)ret >= 0)
-			ret |= DSERVER_MACH_MSG_OOL_COPIED_IN;
-	}
 	dtape_hooks->current_thread_syscall_return(ret);
 	__builtin_unreachable();
 };
@@ -911,7 +631,6 @@ thread_set_state(
 	dtape_task_t* dtask = dtape_task_for_thread(dthread);
 	dtape_thread_user_state_t* user_state = LIST_FIRST(&dthread->user_states);
 
-#if __x86_64__ || __i386__
 	if (dtask->architecture == dserver_rpc_architecture_x86_64 || dtask->architecture == dserver_rpc_architecture_i386) {
 		switch (flavor)
 		{
@@ -1073,7 +792,7 @@ thread_set_state(
 				s64.dr6 = s->dr6;
 				s64.dr7 = s->dr7;
 
-				return thread_set_state(thread, x86_DEBUG_STATE64, (thread_state_t) &s64,
+				return thread_set_state(thread, x86_DEBUG_STATE64, (thread_state_t) &s,
 						x86_DEBUG_STATE64_COUNT);
 			}
 			case x86_DEBUG_STATE64:
@@ -1132,106 +851,15 @@ thread_set_state(
 
 				return KERN_SUCCESS;
 #else
-				if (state_count < x86_DEBUG_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-				if (dtask->architecture != dserver_rpc_architecture_x86_64)
-					return KERN_INVALID_ARGUMENT;
-
-				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
-
-				// validate dr7 like XNU's dr7d_is_valid before
-				// accepting the state. Reject the global-enable bits (G0..G3),
-				// and any breakpoint whose R/W field is 00 (execute) while its
-				// LEN field is non-zero.
-				if (s->dr7 & 0xaa)
-					return KERN_INVALID_ARGUMENT;
-				for (int i = 0; i < 4; i++) {
-					uint32_t rw = (s->dr7 >> (16 + i * 4)) & 0x3;
-					uint32_t len = (s->dr7 >> (18 + i * 4)) & 0x3;
-					if (rw == 0 && len != 0)
-						return KERN_INVALID_ARGUMENT;
-				}
-
-				// A local-enable bit would need a real per-thread hardware
-				// breakpoint, which this path cannot arm.
-				if (s->dr7 & 0x55) {
-					dtape_stub("debug state");
-					return KERN_NOT_SUPPORTED;
-				}
-
-				// Disabled state: store it so a later get returns it, as XNU
-				// keeps the registers in the PCB even with the enables clear.
-				// dr7's reserved bits are fixed as XNU fixes them (bit 10 set;
-				// 11,12,14,15 clear). dr4/dr5 always read back 0.
-				uint64_t dr7 = (s->dr7 | (1ull << 10)) &
-				    ~((1ull << 11) | (1ull << 12) | (1ull << 14) | (1ull << 15));
-				dthread->debug_state[0] = s->dr0;
-				dthread->debug_state[1] = s->dr1;
-				dthread->debug_state[2] = s->dr2;
-				dthread->debug_state[3] = s->dr3;
-				dthread->debug_state[4] = 0;
-				dthread->debug_state[5] = 0;
-				dthread->debug_state[6] = s->dr6;
-				dthread->debug_state[7] = dr7;
-				return KERN_SUCCESS;
+				// TODO
+				dtape_stub("debug state");
+				return KERN_NOT_SUPPORTED;
 #endif
 			}
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
-#if __aarch64__
-	if (dtask->architecture == dserver_rpc_architecture_arm64) {
-		switch (flavor)
-		{
-			case ARM_THREAD_STATE64:
-			{
-				if (state_count < ARM_THREAD_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-
-				const arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-
-				memcpy(&user_state->thread_state.ts_64, s, sizeof(*s));
-				return KERN_SUCCESS;
-			}
-			case ARM_NEON_STATE64:
-			{
-				if (state_count < ARM_NEON_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-
-				const arm_neon_state64_t* s = (arm_neon_state64_t*) state;
-
-				memcpy(&user_state->float_state, s, sizeof(*s));
-				return KERN_SUCCESS;
-			}
-			case ARM_THREAD_STATE:
-			{
-				// Unified thread state: auto-select 64-bit for ARM64 tasks
-				arm_thread_state64_t* s64 = (arm_thread_state64_t*) state;
-				if (state_count < ARM_THREAD_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-
-				memcpy(&user_state->thread_state.ts_64, s64, sizeof(*s64));
-				return KERN_SUCCESS;
-			}
-			case ARM_DEBUG_STATE64:
-			{
-				if (state_count < ARM_DEBUG_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-				// No hardware debug registers can be installed yet. Restoring an
-				// inactive state is valid; retain an explicit error for active ones.
-				const unsigned char* bytes = (const unsigned char*) state;
-				for (size_t i = 0; i < sizeof(arm_debug_state64_t); ++i)
-					if (bytes[i] != 0)
-						return KERN_NOT_SUPPORTED;
-				return KERN_SUCCESS;
-			}
-			default:
-				return KERN_INVALID_ARGUMENT;
-		}
-	}
-#endif
 	return KERN_FAILURE;
 }
 
@@ -1251,7 +879,6 @@ thread_get_state_internal(
 	// it currently only does something on ARM64 when the authenticated pointers (`ptrauth_calls`) feature is enabled,
 	// so i think it's safe to say we can ignore it in Darling (even when we get ARM support)
 
-#if __x86_64__ || __i386__
 	if (dtask->architecture == dserver_rpc_architecture_x86_64 || dtask->architecture == dserver_rpc_architecture_i386) {
 		switch (flavor)
 		{
@@ -1394,182 +1021,99 @@ thread_get_state_internal(
 				if (dtask->architecture == dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
 
-				// Hardware debug registers cannot be set (thread_set_state for this flavor is not supported),
-				// so none is ever armed: report them as cleared.
 				x86_debug_state32_t* s = (x86_debug_state32_t*) state;
 				*state_count = x86_DEBUG_STATE32_COUNT;
-				memset(s, 0, sizeof(*s));
 
-				return KERN_SUCCESS;
-			}
-			case x86_EXCEPTION_STATE:
-			{
-				x86_exception_state_t* s = (x86_exception_state_t*) state;
+				// Call self and translate from 64-bit
+				x86_debug_state64_t s64;
+				mach_msg_type_number_t count = x86_DEBUG_STATE64_COUNT;
 
-				if (*state_count < x86_EXCEPTION_STATE_COUNT)
-					return KERN_INVALID_ARGUMENT;
+				kern_return_t kr = thread_get_state_internal(thread, x86_DEBUG_STATE64,
+						(thread_state_t) &s64, &count, FALSE);
 
-				memset(s, 0, sizeof(*s));
-				if (dtask->architecture == dserver_rpc_architecture_x86_64)
-				{
-					mach_msg_type_number_t count = x86_EXCEPTION_STATE64_COUNT;
-					kern_return_t kr = thread_get_state_internal(thread, x86_EXCEPTION_STATE64, (thread_state_t) &s->ues.es64, &count, to_user);
-					if (kr != KERN_SUCCESS)
-						return kr;
+				if (kr != KERN_SUCCESS)
+					return kr;
 
-					s->esh.flavor = x86_EXCEPTION_STATE64;
-					s->esh.count = x86_EXCEPTION_STATE64_COUNT;
-				}
-				else
-				{
-					mach_msg_type_number_t count = x86_EXCEPTION_STATE32_COUNT;
-					kern_return_t kr = thread_get_state_internal(thread, x86_EXCEPTION_STATE32, (thread_state_t) &s->ues.es32, &count, to_user);
-					if (kr != KERN_SUCCESS)
-						return kr;
-
-					s->esh.flavor = x86_EXCEPTION_STATE32;
-					s->esh.count = x86_EXCEPTION_STATE32_COUNT;
-				}
-				*state_count = x86_EXCEPTION_STATE_COUNT;
-				return KERN_SUCCESS;
-			}
-			case x86_EXCEPTION_STATE32:
-			{
-				if (*state_count < x86_EXCEPTION_STATE32_COUNT)
-					return KERN_INVALID_ARGUMENT;
-				if (dtask->architecture == dserver_rpc_architecture_x86_64)
-					return KERN_INVALID_ARGUMENT;
-
-				// as for x86_EXCEPTION_STATE64
-				thread_lock(thread);
-				dtape_thread_user_state_t* current = LIST_FIRST(&dthread->user_states);
-				bool has_exception_state = current->has_exception_state;
-				dtape_exception_state_t exception_state = current->exception_state;
-				thread_unlock(thread);
-
-				x86_exception_state32_t* s = (x86_exception_state32_t*) state;
-				*state_count = x86_EXCEPTION_STATE32_COUNT;
-				memset(s, 0, sizeof(*s));
-				if (has_exception_state) {
-					s->trapno = exception_state.trapno;
-					s->err = exception_state.err;
-					s->faultvaddr = exception_state.fault_address;
-				}
-
-				return KERN_SUCCESS;
-			}
-			case x86_EXCEPTION_STATE64:
-			{
-				if (*state_count < x86_EXCEPTION_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-				if (dtask->architecture != dserver_rpc_architecture_x86_64)
-					return KERN_INVALID_ARGUMENT;
-
-				// the thread's signal frame can end (and its user state be freed) meanwhile
-				thread_lock(thread);
-				dtape_thread_user_state_t* current = LIST_FIRST(&dthread->user_states);
-				bool has_exception_state = current->has_exception_state;
-				dtape_exception_state_t exception_state = current->exception_state;
-				thread_unlock(thread);
-
-				x86_exception_state64_t* s = (x86_exception_state64_t*) state;
-				*state_count = x86_EXCEPTION_STATE64_COUNT;
-				memset(s, 0, sizeof(*s));
-				// Known only for signal frames whose state libsystem_kernel supplies. A thread that is not handling
-				// an exception reports zeros. XNU answers this flavour for every thread of a task, and debuggers
-				// and crash reporters ask for it of all of them, so a failure here would make them give up.
-				if (has_exception_state) {
-					s->trapno = exception_state.trapno;
-					s->err = exception_state.err;
-					s->faultvaddr = exception_state.fault_address;
-				}
+				s->dr0 = s64.dr0;
+				s->dr1 = s64.dr1;
+				s->dr2 = s64.dr2;
+				s->dr3 = s64.dr3;
+				s->dr4 = s64.dr4;
+				s->dr5 = s64.dr5;
+				s->dr6 = s64.dr6;
+				s->dr7 = s64.dr7;
 
 				return KERN_SUCCESS;
 			}
 			case x86_DEBUG_STATE64:
 			{
+#if 0
 				if (*state_count < x86_DEBUG_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 				if (dtask->architecture != dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
 
-				// return the debug state thread_set_state stored
-				// (XNU's get_debug_state64: the PCB registers, or zeroed when
-				// none was ever set). dr4/dr5 read back 0.
-				x86_debug_state64_t* ds = (x86_debug_state64_t*) state;
-				ds->dr0 = dthread->debug_state[0];
-				ds->dr1 = dthread->debug_state[1];
-				ds->dr2 = dthread->debug_state[2];
-				ds->dr3 = dthread->debug_state[3];
-				ds->dr4 = 0;
-				ds->dr5 = 0;
-				ds->dr6 = dthread->debug_state[6];
-				ds->dr7 = dthread->debug_state[7];
+				x86_debug_state64_t* s = (x86_debug_state64_t*) state;
 				*state_count = x86_DEBUG_STATE64_COUNT;
 
+				memset(s, 0, sizeof(*s));
+
+				struct thread_struct *lthread = &ltask->thread;
+				int i;
+
+				for (i = 0; i < 4; i++)
+				{
+					if (lthread->ptrace_bps[i] != NULL)
+					{
+						const struct perf_event_attr* attr = &lthread->ptrace_bps[i]->attr;
+
+						if (!attr->disabled && attr->bp_type != HW_BREAKPOINT_EMPTY)
+							s->dr7 |= 1 << (2*i); // set local enable flag
+
+						switch (attr->bp_type)
+						{
+							case HW_BREAKPOINT_W:
+								s->dr7 |= 1 << (16 + i*4);
+								break;
+							case HW_BREAKPOINT_RW:
+							case HW_BREAKPOINT_R:
+								s->dr7 |= 3 << (16 + i*4);
+								break;
+							case HW_BREAKPOINT_X:
+								break;
+						}
+
+						switch (attr->bp_len)
+						{
+							case HW_BREAKPOINT_LEN_1:
+								break;
+							case HW_BREAKPOINT_LEN_2:
+								s->dr7 |= 1 << (18 + i*4);
+								break;
+							case HW_BREAKPOINT_LEN_4:
+								s->dr7 |= 3 << (18 + i*4);
+								break;
+							case HW_BREAKPOINT_LEN_8:
+								s->dr7 |= 2 << (18 + i*4);
+								break;
+						}
+
+						(&s->dr0)[i] = attr->bp_addr;
+					}
+				}
+
 				return KERN_SUCCESS;
+#else
+				// TODO
+				return KERN_NOT_SUPPORTED;
+#endif
 			}
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
+	} else {
+		return KERN_FAILURE;
 	}
-#endif
-#if __aarch64__
-	if (dtask->architecture == dserver_rpc_architecture_arm64) {
-		switch (flavor)
-		{
-			case ARM_THREAD_STATE64:
-			{
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				*state_count = ARM_THREAD_STATE64_COUNT;
-
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
-
-				return KERN_SUCCESS;
-			}
-			case ARM_NEON_STATE64:
-			{
-				if (*state_count < ARM_NEON_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-
-				arm_neon_state64_t* s = (arm_neon_state64_t*) state;
-				*state_count = ARM_NEON_STATE64_COUNT;
-
-				memcpy(s, &user_state->float_state, sizeof(*s));
-
-				return KERN_SUCCESS;
-			}
-			case ARM_THREAD_STATE:
-			{
-				// Unified thread state: return 64-bit for ARM64 tasks
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-
-				*state_count = ARM_THREAD_STATE64_COUNT;
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
-
-				return KERN_SUCCESS;
-			}
-			case ARM_DEBUG_STATE64:
-			{
-				if (*state_count < ARM_DEBUG_STATE64_COUNT)
-					return KERN_INVALID_ARGUMENT;
-				// XNU returns a zero debug state for threads with no DebugData.
-				// Darling currently cannot install active ARM64 debug registers.
-				memset(state, 0, sizeof(arm_debug_state64_t));
-				*state_count = ARM_DEBUG_STATE64_COUNT;
-				return KERN_SUCCESS;
-			}
-			default:
-				return KERN_INVALID_ARGUMENT;
-		}
-	}
-#endif
-	return KERN_FAILURE;
 }
 
 kern_return_t
@@ -1636,121 +1180,37 @@ void thread_poll_yield(thread_t self) {
 };
 
 kern_return_t act_get_state_to_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t* count) {
-	// guest-reachable through MIG.
-	// As XNU: thread_get_state_to_user() for another thread.
-	if (thread == current_thread()) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	return thread_get_state_to_user(thread, flavor, state, count);
+	dtape_stub_unsafe();
 };
 
 kern_return_t act_set_state_from_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t count) {
-	// guest-reachable through MIG.
-	// As XNU: thread_set_state_from_user() for another thread.
-	if (thread == current_thread()) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	return thread_set_state_from_user(thread, flavor, state, count);
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_abort(thread_t thread) {
-	// adapted from XNU's thread_abort() and act_abort() in osfmk/kern/thread_act.c.
-	// like thread_abort_safely(), this only interrupts waits inside darlingserver; a wait the thread makes
-	// itself (e.g. a sleep, which is a Linux nanosleep in libsystem_kernel) continues.
-	kern_return_t result = KERN_SUCCESS;
-
-	if (thread == THREAD_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	thread_lock(thread);
-	if (!thread->active) {
-		result = KERN_TERMINATED;
-	} else {
-		// an abort that is already pending becomes a full one
-		thread->sched_flags |= TH_SFLAG_ABORT;
-		thread->sched_flags &= ~TH_SFLAG_ABORTSAFELY;
-		// AST_APC makes waits that retry after an interruption give up instead (e.g. the wait for an
-		// exception handler's reply in mach_msg_rpc_from_kernel()). thread_abort_safely() doesn't set it,
-		// so a promoted safe abort needs it too.
-		thread_ast_set(thread, AST_APC);
-		clear_wait_internal(thread, THREAD_INTERRUPTED);
-	}
-	thread_unlock(thread);
-
-	return result;
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_abort_safely(thread_t thread) {
-	// this only interrupts waits inside darlingserver;
-	// in the LKM, we used to call `kick_process` here
-	// (which would presumably interrupt any syscalls).
-	// to replicate that, we'd probably have to use another
-	// real-time signal with SA_RESTART off.
-	//
-	// the rest is adapted from XNU's thread_abort_safely() in osfmk/kern/thread_act.c
-	thread_lock(thread);
-	if (!thread->at_safe_point || clear_wait_internal(thread, THREAD_INTERRUPTED) != KERN_SUCCESS) {
-		if (!(thread->sched_flags & TH_SFLAG_ABORT)) {
-			thread->sched_flags |= TH_SFLAG_ABORTED_MASK;
-		}
-	}
-	thread_unlock(thread);
+	// TODO: actually do something?
+	//       in the LKM, we used to call `kick_process` here
+	//       (which would presumably interrupt any syscalls).
+	//       to replicate that, we'd probably have to use another
+	//       real-time signal with SA_RESTART off.
+	dtape_stub();
 	return KERN_SUCCESS;
-};
-
-void dtape_thread_returning_to_user(dtape_thread_t* thread) {
-	thread_t xthread = &thread->xnu_thread;
-
-	// in XNU, an abort that did not interrupt a wait only lasts until the thread returns to user space,
-	// where thread_apc_ast() clears it. our threads "return to user space" when a call replies.
-	// (an abort set while the thread was already in user space instead lasts until its next call replies;
-	// that covers the window between libsystem_kernel's TSD check and the call that starts the wait.)
-	if (!(xthread->sched_flags & TH_SFLAG_ABORTED_MASK)) {
-		return;
-	}
-
-	thread_lock(xthread);
-	xthread->sched_flags &= ~TH_SFLAG_ABORTED_MASK;
-	thread_ast_clear(xthread, AST_APC);
-	thread_unlock(xthread);
 };
 
 kern_return_t thread_convert_thread_state(thread_t thread, int direction, thread_state_flavor_t flavor, thread_state_t in_state, mach_msg_type_number_t in_state_count, thread_state_t out_state, mach_msg_type_number_t* out_state_count) {
-	// guest-reachable through MIG.
-	// XNU's checks; on x86 the state needs no conversion between threads (no pointer authentication).
-	if (direction != THREAD_CONVERT_THREAD_STATE_TO_SELF && direction != THREAD_CONVERT_THREAD_STATE_FROM_SELF) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	if (thread == THREAD_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	if (in_state_count > *out_state_count) {
-		return KERN_INSUFFICIENT_BUFFER_SIZE;
-	}
-	memcpy(out_state, in_state, in_state_count * sizeof(uint32_t));
-	*out_state_count = in_state_count;
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_create_from_user(task_t task, thread_t* new_thread) {
-	// guest-reachable through MIG.
-	// Threads are Linux threads the process makes itself (bsdthread_create); one cannot be made from outside.
-	if (task == TASK_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_create_running_from_user(task_t task, int flavor, thread_state_t new_state, mach_msg_type_number_t new_state_count, thread_t* new_thread) {
-	// guest-reachable through MIG.
-	// Threads are Linux threads the process makes itself (bsdthread_create); one cannot be made from outside.
-	if (task == TASK_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_depress_abort_from_user(thread_t thread) {
@@ -1792,7 +1252,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 
 			thread_lock(xthread);
 
-			// cpu_usage and sleep_time are not tracked: they stay 0
+			// TODO: fill in these values properly
 			info->cpu_usage = 0;
 			info->flags = 0;
 			info->policy = 0;
@@ -1806,20 +1266,6 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 
 			thread_unlock(xthread);
 
-			// the CPU time of the thread as Linux counts it
-			{
-				char name[MAXTHREADNAMESIZE];
-				uint64_t user_ns;
-				uint64_t system_ns;
-
-				if (dtape_hooks->thread_get_stats(thread->context, name, sizeof(name), &user_ns, &system_ns)) {
-					info->user_time.seconds = user_ns / NSEC_PER_SEC;
-					info->user_time.microseconds = (user_ns % NSEC_PER_SEC) / NSEC_PER_USEC;
-					info->system_time.seconds = system_ns / NSEC_PER_SEC;
-					info->system_time.microseconds = (system_ns % NSEC_PER_SEC) / NSEC_PER_USEC;
-				}
-			}
-
 			// check if the thread is currently waiting suspended; in that case, the `thread_get_state` hook will
 			// report that it is waiting interruptibly (because that's what Linux sees), but we know that it's
 			// actually "stopped" waiting for us to resume it.
@@ -1828,11 +1274,6 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 				thread_state = dtape_thread_state_stopped;
 			}
 			dtape_mutex_unlock(&thread->suspension_mutex);
-
-			if (thread_state == -1 && xthread == current_thread()) {
-				// the calling thread is running, even though Linux sees it blocked in its call to the server
-				thread_state = dtape_thread_state_running;
-			}
 
 			if (thread_state == -1) {
 				thread_state = dtape_hooks->thread_get_state(thread->context);
@@ -1861,51 +1302,8 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			return KERN_SUCCESS;
 		};
 
-		case THREAD_EXTENDED_INFO: {
-			if (*thread_info_count < THREAD_EXTENDED_INFO_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-
-			thread_extended_info_t info = (thread_extended_info_t)thread_info_out;
-			uint64_t user_ns = 0;
-			uint64_t system_ns = 0;
-
-			memset(info, 0, sizeof(*info));
-
-			// the name and CPU times of the thread come from Linux; the thread's state is derived the same way as for THREAD_BASIC_INFO
-			if (!dtape_hooks->thread_get_stats(thread->context, info->pth_name, sizeof(info->pth_name), &user_ns, &system_ns)) {
-				// the thread has already exited
-				return KERN_TERMINATED;
-			}
-
-			thread_basic_info_data_t basic;
-			mach_msg_type_number_t basic_count = THREAD_BASIC_INFO_COUNT;
-			kern_return_t kr = thread_info(xthread, THREAD_BASIC_INFO, (thread_info_t)&basic, &basic_count);
-			if (kr != KERN_SUCCESS) {
-				return kr;
-			}
-
-			info->pth_user_time = user_ns;
-			info->pth_system_time = system_ns;
-			info->pth_cpu_usage = 0;
-			info->pth_policy = POLICY_TIMESHARE;
-			info->pth_run_state = basic.run_state;
-			info->pth_flags = 0;
-			info->pth_sleep_time = 0;
-
-			// Darling keeps no per-thread scheduling state, so every thread reports the priorities of a default timeshare thread
-			info->pth_curpri = BASEPRI_DEFAULT;
-			info->pth_priority = BASEPRI_DEFAULT;
-			info->pth_maxpriority = MAXPRI_USER;
-
-			*thread_info_count = THREAD_EXTENDED_INFO_COUNT;
-			return KERN_SUCCESS;
-		};
-
 		default:
-			// the flavor is guest-controlled: reject it as XNU does, never abort the server
-			dtape_log_debug("%s: unsupported flavor %u", __FUNCTION__, flavor);
-			return KERN_INVALID_ARGUMENT;
+			dtape_stub_unsafe("Unimplemented flavor");
 	}
 };
 
@@ -1914,108 +1312,8 @@ kern_return_t thread_policy(thread_t thread, policy_t policy, policy_base_t base
 	return KERN_SUCCESS;
 };
 
-// Darling keeps no per-thread scheduling policy (thread_policy_set accepts and ignores it), so every
-// thread reports what a thread with nothing set reports on macOS. Each flavor fills in only its own
-// count of integers; `get_default` is left as the caller passed it unless noted.
 kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
-	if (!thread || !policy_info || !count || !get_default) {
-		return KERN_INVALID_ARGUMENT;
-	}
-
-	switch (flavor) {
-		case THREAD_EXTENDED_POLICY: {
-			// QUIRK: a count smaller than THREAD_EXTENDED_POLICY_COUNT is not an error for this flavor:
-			// the call succeeds and returns nothing, with the count unchanged (0 stays 0).
-			// Not documented. Evidence: black-box observation on macOS 27, arm64 and x86_64 under
-			// Rosetta (tier 2).
-			// Test: tests/src/thread_policy_get.c (main tree), "EXTENDED with count 0".
-			if (*count < THREAD_EXTENDED_POLICY_COUNT) {
-				return KERN_SUCCESS;
-			}
-			((thread_extended_policy_t)policy_info)->timeshare = TRUE;
-			*count = THREAD_EXTENDED_POLICY_COUNT;
-			return KERN_SUCCESS;
-		}
-
-		case THREAD_TIME_CONSTRAINT_POLICY: {
-			if (*count < THREAD_TIME_CONSTRAINT_POLICY_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			// QUIRK: a thread that is not real-time reports period 0, computation 5 ms, constraint
-			// 10 ms (both in absolute time units) and preemptible TRUE, and get_default is set to TRUE.
-			// Not documented. Evidence: black-box observation on macOS 27, arm64 and x86_64 under
-			// Rosetta (tier 2).
-			// Test: tests/src/thread_policy_get.c (main tree), "TIME_CONSTRAINT".
-			thread_time_constraint_policy_t info = (thread_time_constraint_policy_t)policy_info;
-			uint64_t computation, constraint;
-			nanoseconds_to_absolutetime(5 * NSEC_PER_MSEC, &computation);
-			nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &constraint);
-			// nanoseconds_to_absolutetime() is the identity here: an arm64 task counts ticks
-			computation = dtape_current_task_ns_to_mach_units(computation);
-			constraint = dtape_current_task_ns_to_mach_units(constraint);
-			info->period = 0;
-			info->computation = (uint32_t)computation;
-			info->constraint = (uint32_t)constraint;
-			info->preemptible = TRUE;
-			*count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
-			*get_default = TRUE;
-			return KERN_SUCCESS;
-		}
-
-		case THREAD_PRECEDENCE_POLICY:
-			if (*count < THREAD_PRECEDENCE_POLICY_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			((thread_precedence_policy_t)policy_info)->importance = 0;
-			*count = THREAD_PRECEDENCE_POLICY_COUNT;
-			return KERN_SUCCESS;
-
-		case THREAD_LATENCY_QOS_POLICY:
-			if (*count < THREAD_LATENCY_QOS_POLICY_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			((thread_latency_qos_policy_t)policy_info)->thread_latency_qos_tier = LATENCY_QOS_TIER_UNSPECIFIED;
-			*count = THREAD_LATENCY_QOS_POLICY_COUNT;
-			return KERN_SUCCESS;
-
-		case THREAD_THROUGHPUT_QOS_POLICY:
-			if (*count < THREAD_THROUGHPUT_QOS_POLICY_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			((thread_throughput_qos_policy_t)policy_info)->thread_throughput_qos_tier = THROUGHPUT_QOS_TIER_UNSPECIFIED;
-			*count = THREAD_THROUGHPUT_QOS_POLICY_COUNT;
-			return KERN_SUCCESS;
-
-		case THREAD_QOS_POLICY: {
-			if (*count < THREAD_QOS_POLICY_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			// QUIRK: a thread with no QoS set reports THREAD_QOS_LEGACY with relative priority 0, but
-			// the default asked for with get_default TRUE is THREAD_QOS_UNSPECIFIED.
-			// Not documented. Evidence: black-box observation on macOS 27, arm64 and x86_64 under
-			// Rosetta (tier 2).
-			// Test: tests/src/thread_policy_get.c (main tree), "QOS".
-			thread_qos_policy_t info = (thread_qos_policy_t)policy_info;
-			info->qos_tier = *get_default ? THREAD_QOS_UNSPECIFIED : THREAD_QOS_LEGACY;
-			info->tier_importance = 0;
-			*count = THREAD_QOS_POLICY_COUNT;
-			return KERN_SUCCESS;
-		}
-
-		// QUIRK: affinity sets are not supported (KERN_NOT_SUPPORTED), and the private
-		// THREAD_POLICY_STATE flavor is refused with KERN_PROTECTION_FAILURE for an ordinary caller.
-		// Not documented. Evidence: black-box observation on macOS 27, arm64 and x86_64 under
-		// Rosetta (tier 2).
-		// Test: tests/src/thread_policy_get.c (main tree), "AFFINITY" and "POLICY_STATE".
-		case THREAD_AFFINITY_POLICY:
-			return KERN_NOT_SUPPORTED;
-		case THREAD_POLICY_STATE:
-			return KERN_PROTECTION_FAILURE;
-
-		// THREAD_BACKGROUND_POLICY and THREAD_QOS_POLICY_OVERRIDE can be set but not read
-		default:
-			return KERN_INVALID_ARGUMENT;
-	}
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t count) {
@@ -2024,88 +1322,23 @@ kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, 
 };
 
 kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
-	// guest-reachable through MIG.
-	// XNU's thread_set_mach_voucher() without the bank ledger / thread group parts. XNU allows it for the current
-	// thread or one not started yet; user threads here are never marked started, so only the current one.
-	if (thread == THREAD_NULL) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	if (thread != current_thread()) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	ipc_voucher_reference(voucher);
-	thread_mtx_lock(thread);
-	ipc_voucher_t old_voucher = thread->ith_voucher;
-	thread->ith_voucher = voucher;
-	thread->ith_voucher_name = MACH_PORT_NULL;
-	thread_mtx_unlock(thread);
-	ipc_voucher_release(old_voucher);
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_set_policy(thread_t thread, processor_set_t pset, policy_t policy, policy_base_t base, mach_msg_type_number_t base_count, policy_limit_t limit, mach_msg_type_number_t limit_count) {
-	// guest-reachable through MIG.
-	// XNU's argument checks (osfmk/kern/mk_sp.c); the policy itself is not applied (Linux schedules the thread),
-	// as thread_policy() / thread_policy_set() here.
-	int max, bas;
-	if (thread == THREAD_NULL || pset == PROCESSOR_SET_NULL || pset != &pset0) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	if (invalid_policy(policy)) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	switch (policy) {
-		case POLICY_RR:
-			if (base_count != POLICY_RR_BASE_COUNT || limit_count != POLICY_RR_LIMIT_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			bas = ((policy_rr_base_t)base)->base_priority;
-			max = ((policy_rr_limit_t)limit)->max_priority;
-			break;
-		case POLICY_FIFO:
-			if (base_count != POLICY_FIFO_BASE_COUNT || limit_count != POLICY_FIFO_LIMIT_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			bas = ((policy_fifo_base_t)base)->base_priority;
-			max = ((policy_fifo_limit_t)limit)->max_priority;
-			break;
-		case POLICY_TIMESHARE:
-			if (base_count != POLICY_TIMESHARE_BASE_COUNT || limit_count != POLICY_TIMESHARE_LIMIT_COUNT) {
-				return KERN_INVALID_ARGUMENT;
-			}
-			bas = ((policy_timeshare_base_t)base)->base_priority;
-			max = ((policy_timeshare_limit_t)limit)->max_priority;
-			break;
-		default:
-			return KERN_INVALID_POLICY;
-	}
-	if (invalid_pri(bas) || invalid_pri(max)) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	dtape_stub_safe();
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_wire(host_priv_t host_priv, thread_t thread, boolean_t wired) {
-	// guest-reachable through MIG.
-	// XNU's thread_wire_internal(): only the current thread, and only a VM-privilege flag.
-	if (host_priv == NULL || thread != current_thread()) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	if (wired) {
-		thread->options |= TH_OPT_VMPRIV;
-	} else {
-		thread->options &= ~TH_OPT_VMPRIV;
-	}
-	return KERN_SUCCESS;
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_getstatus_to_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t* count) {
-	return thread_get_state_to_user(thread, flavor, tstate, count);
+	dtape_stub_unsafe();
 };
 
 kern_return_t thread_setstatus_from_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t count) {
-	return thread_set_state_from_user(thread, flavor, tstate, count);
+	dtape_stub_unsafe();
 };
 
 boolean_t thread_should_abort(thread_t thread) {
@@ -2132,10 +1365,7 @@ void thread_hold(thread_t xthread) {
 	dtape_log_debug("sigexc: thread_hold(%p)\n", xthread);
 	// CHECKME: the LKM was always sending the signal whenever thread_hold got called;
 	//          we mimic XNU here instead. check whether this actually works as expected.
-	libsimple_lock_lock(&thread->suspension_gate);
-	bool first = xthread->suspend_count++ == 0;
-	libsimple_lock_unlock(&thread->suspension_gate);
-	if (first) {
+	if (xthread->suspend_count++ == 0) {
 		// This signal leads to sigexc.c which will end up calling darlingserver;
 		// darlingserver will hold the caller so long as the suspend_count > 0.
 		dtape_hooks->thread_send_signal(thread->context, LINUX_SIGRTMIN);
@@ -2145,22 +1375,14 @@ void thread_hold(thread_t xthread) {
 void thread_release(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	dtape_log_debug("sigexc: thread_release(%p)\n", xthread);
-	// see dtape_thread_wait_while_user_suspended(). only the park is woken: the thread may also wait for something
-	// else, e.g. the reply to its exception, if it was suspended and resumed while it handled the exception.
-	libsimple_lock_lock(&thread->suspension_gate);
-	if (--xthread->suspend_count == 0 && thread->parked_suspended) {
-		dtape_hooks->thread_resume(thread->context);
-	}
-	libsimple_lock_unlock(&thread->suspension_gate);
+	xthread->suspend_count--;
+	dtape_hooks->thread_resume(thread->context);
 };
 
 void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
-	// like XNU's, this returns once the thread no longer runs user code: once it waits suspended, or while it waits
-	// for its exception to be handled. the latter matters for exception handlers that suspend the faulting thread
-	// before they reply; the thread can't take the suspension signal before it has the reply.
 	dtape_mutex_lock(&thread->suspension_mutex);
-	while (!thread->waiting_suspended && !thread->processing_signal) {
+	while (!thread->waiting_suspended) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);

@@ -56,7 +56,7 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 
 	if (!thread) {
-		dtape_log_warning_limited("Trying to lock mutex without an active thread!");
+		dtape_log_warning("Trying to lock mutex without an active thread!");
 		// if we don't have an active thread, we fall back to using the queue lock (which is a native lock).
 		// note that this means that any microthreads that want to lock the lock will sleep for real!
 		// therefore, callers that try to do this must only lock the lock for short periods
@@ -68,19 +68,15 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 				return;
 			}
 			libsimple_lock_unlock(&mutex->dtape_queue_lock);
-#if __x86_64__ || __i386__
 			__builtin_ia32_pause();
-#elif __aarch64__
-			__asm__ volatile("yield");
-#endif
 		}
 	}
 
 	dtape_mutex_assert(mutex, false);
 
-	libsimple_lock_lock(&mutex->dtape_queue_lock);
-
 	while (true) {
+		libsimple_lock_lock(&mutex->dtape_queue_lock);
+
 		if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
 			// lock successfully acquired
 			mutex->dtape_owner = (uintptr_t)xthread;
@@ -94,18 +90,6 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 
 		// this call drops the lock
 		dtape_hooks->thread_suspend(thread->context, NULL, NULL, &mutex->dtape_queue_lock);
-
-		// dtape_mutex_unlock() takes the thread it wakes off the queue, but a thread can also resume here without
-		// having been woken, as in dtape_condvar_wait(). leave the queue in that case, too; inserting the link again
-		// while it is still queued would corrupt the queue.
-		libsimple_lock_lock(&mutex->dtape_queue_lock);
-		dtape_mutex_link_t* link;
-		TAILQ_FOREACH(link, &mutex->dtape_queue_head, link) {
-			if (link == &thread->mutex_link) {
-				TAILQ_REMOVE(&mutex->dtape_queue_head, link, link);
-				break;
-			}
-		}
 	}
 };
 
@@ -114,7 +98,7 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 
 	if (!thread) {
-		dtape_log_warning_limited("Trying to lock mutex without an active thread!");
+		dtape_log_warning("Trying to lock mutex without an active thread!");
 		// see lck_mtx_lock()
 		if (libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
 			if (mutex->dtape_owner == 0) {
@@ -127,12 +111,6 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
 
 	dtape_mutex_assert(mutex, false);
 
-	// the owner may only be examined with the queue lock held: a holder without an active thread
-	// (see lck_mtx_lock()) owns the mutex by holding the queue lock, while the owner field stays 0
-	if (!libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
-		return FALSE;
-	}
-
 	if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
 		// lock successfully acquired
 		mutex->dtape_owner = (uintptr_t)xthread;
@@ -142,7 +120,6 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
 	}
 
 	// lock not acquired
-	libsimple_lock_unlock(&mutex->dtape_queue_lock);
 	return FALSE;
 };
 
@@ -151,7 +128,7 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
 	dtape_thread_t* curr_thread = dtape_thread_for_xnu_thread(xcurr_thread);
 
 	if (!curr_thread) {
-		dtape_log_warning_limited("Trying to unlock mutex without an active thread!");
+		dtape_log_warning("Trying to unlock mutex without an active thread!");
 		// see lck_mtx_lock()
 		return libsimple_lock_unlock(&mutex->dtape_queue_lock);
 	}
@@ -551,8 +528,6 @@ hw_wait_while_equals(void **address, void *current)
 #ifdef __DARLING__
 #if __x86_64__ || __i386__
 			__builtin_ia32_pause();
-#elif __aarch64__
-			__asm__ volatile("yield");
 #else
 			#warning Missing CPU pause for this architecture
 #endif

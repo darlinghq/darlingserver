@@ -47,23 +47,6 @@ namespace DarlingServer {
 		bool _canRead = false;
 		bool _canWrite = true;
 		int _wakeupFD;
-		bool _wakeupArmed = true;
-		// After a call, the main loop can look for more work without sleeping (epoll_wait with a zero timeout) for
-		// up to _spinNs, as the next call of a busy client often comes within a few microseconds and sleeping and being
-		// woken for it costs about as much as the call itself. It does so only while calls come close together: when
-		// the moving average of the gaps between calls (_gapAverageNs) is below _spinNs. It stops looking
-		// (_spinBackedOff) after several looks in a row found no call, and starts again once several calls in a row
-		// came within _spinNs of each other. Default 20 us; DSERVER_SPIN_US in darlingserver's environment sets it
-		// (0: always sleep).
-		uint64_t _spinNs = 0;
-		uint64_t _lastCallNs = 0;
-		uint64_t _gapAverageNs = 0;
-		bool _spinArmed = false;
-		bool _spinBackedOff = false;
-		unsigned int _spinMisses = 0;
-		unsigned int _closeCalls = 0;
-
-		void _noteCallForSpin(uint64_t arrivalNs);
 		int _timerFD;
 		uint64_t _currentTimerDeadline = 0;
 		std::mutex _timerLock;

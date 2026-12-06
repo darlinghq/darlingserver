@@ -97,6 +97,10 @@ int cpu_number(void) {
 	return 0;
 };
 
+void fileport_releasefg(struct fileglob* fg) {
+	dtape_stub();
+};
+
 void workq_deallocate_safe(struct workqueue* wq) {
 	dtape_stub();
 };
@@ -140,12 +144,7 @@ boolean_t ml_set_interrupts_enabled(boolean_t enable) {
 };
 
 boolean_t ml_delay_should_spin(uint64_t interval) {
-	// like XNU, spin for short delays instead of blocking.
-	// these are used to back off from a contended lock (e.g. in clear_wait_internal()), possibly while clearing the
-	// caller's own wait, where blocking the microthread would corrupt its wait state.
-	uint64_t threshold;
-	nanoseconds_to_absolutetime(10 * NSEC_PER_USEC, &threshold);
-	return interval < threshold;
+	return FALSE;
 };
 
 unsigned int ml_wait_max_cpus(void) {
@@ -211,17 +210,11 @@ kern_return_t kmod_get_info(host_t host, kmod_info_array_t* kmod_list, mach_msg_
 };
 
 kern_return_t kext_request(host_priv_t hostPriv, uint32_t clientLogSpec, vm_offset_t requestIn, mach_msg_type_number_t requestLengthIn, vm_offset_t* responseOut, mach_msg_type_number_t* responseLengthOut, vm_offset_t* logDataOut, mach_msg_type_number_t* logDataLengthOut, kern_return_t* op_result) {
-	// there are no kernel extensions to query or load
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	dtape_stub_unsafe();
 };
 
-uint32_t PE_i_can_has_debugger(uint32_t* debug_flags) {
-	// there is no kernel debugger
-	if (debug_flags) {
-		*debug_flags = 0;
-	}
-	return 0;
+uint32_t PE_i_can_has_debugger(uint32_t* something) {
+	dtape_stub_unsafe();
 };
 
 bool work_interval_port_type_render_server(mach_port_name_t port_name) {
@@ -230,6 +223,5 @@ bool work_interval_port_type_render_server(mach_port_name_t port_name) {
 };
 
 ipc_port_t convert_suid_cred_to_port(suid_cred_t sc) {
-	// task_create_suid_cred() never makes one (it fails).
-	return IP_NULL;
+	dtape_stub_unsafe();
 };
