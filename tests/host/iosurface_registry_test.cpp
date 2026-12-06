@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -67,6 +68,13 @@ static dserver_iosurface_gpu_buffer_t bufferInfo(uint64_t modifier) {
 }
 
 int main() {
+	// the many-surfaces check holds about two descriptors per surface, more than a soft limit of 1024 allows
+	struct rlimit limit;
+	if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+		limit.rlim_cur = limit.rlim_max;
+		setrlimit(RLIMIT_NOFILE, &limit);
+	}
+
 	const IOSurfaceRegistry::ProcessID producer = 100, consumer = 200, stranger = 300;
 	int baseline = openDescriptors();
 
