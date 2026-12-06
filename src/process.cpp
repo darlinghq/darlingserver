@@ -395,6 +395,9 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
 		mainThread->_dtapeThread = newThread;
 
+		// the debug registers of the old image are gone with it (the host dropped the events at the exec)
+		mainThread->closeHwDebug();
+
 		// the cancel flag's TSD slot belonged to the old image;
 		// the new image registers its own when its libpthread initializes
 		mainThread->_cancelMarkedAddress = 0;

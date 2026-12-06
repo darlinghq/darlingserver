@@ -31,6 +31,7 @@
 #include <atomic>
 #include <vector>
 #include <optional>
+#include <array>
 
 #include <darlingserver/message.hpp>
 #include <darlingserver/duct-tape.h>
@@ -163,6 +164,16 @@ namespace DarlingServer {
 		std::deque<Message> _pendingSavedReplies;
 		bool _dead = false;
 		std::shared_ptr<Thread> _selfReference = nullptr;
+
+		// the host's hardware breakpoints and watchpoints (perf events) armed for this thread, one per dtape_hw_debug_slot_t index
+		struct HwDebugEvent {
+			int fd = -1;
+			dtape_hw_debug_slot_t slot = {};
+		};
+		std::mutex _hwDebugLock;
+		std::array<HwDebugEvent, DTAPE_HW_DEBUG_SLOTS> _hwDebug;
+
+		void _closeHwDebugLocked();
 
 		static void microthreadWorker();
 		static void microthreadContinuation();
@@ -321,6 +332,20 @@ namespace DarlingServer {
 
 		void waitWhileUserSuspended(dserver_rpc_architecture_t callerArchitecture, uintptr_t threadStateAddress, uintptr_t floatStateAddress);
 		void sendSignal(int signal) const;
+
+		/**
+		 * Arms the thread's hardware breakpoints and watchpoints to be those of `slots` (DTAPE_HW_DEBUG_SLOTS entries).
+		 *
+		 * Running into an armed slot sends the thread a SIGTRAP with si_code TRAP_PERF and the slot's address, every time.
+		 *
+		 * @returns 0, or a negative errno; on an error, every slot of the thread is disarmed
+		 */
+		int setHwDebug(const dtape_hw_debug_slot_t* slots);
+
+		/**
+		 * Disarms everything and releases the host's events, e.g. because the thread is gone or exec'd.
+		 */
+		void closeHwDebug();
 
 		/**
 		 * Informs this Thread instance that the thread it was managing has died.

@@ -37,6 +37,9 @@
 #include <atomic>
 
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <linux/perf_event.h>
+#include <linux/hw_breakpoint.h>
 
 #if DSERVER_ASAN
 	#include <sanitizer/asan_interface.h>
@@ -302,6 +305,8 @@ void DarlingServer::Thread::registerWithProcess() {
 
 DarlingServer::Thread::~Thread() noexcept(false) {
 	threadLog.info() << *this << ": thread being destroyed" << threadLog.endLog;
+
+	closeHwDebug();
 
 	if (_stack.isValid()) {
 		stackPool.free(_stack);
@@ -1946,6 +1951,96 @@ void DarlingServer::Thread::sendSignal(int signal) const {
 	}
 };
 
+static int hwDebugOpenEvent(pid_t tid, const dtape_hw_debug_slot_t& config) {
+	struct perf_event_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.type = PERF_TYPE_BREAKPOINT;
+	attr.size = sizeof(attr);
+	switch (config.kind) {
+		case dtape_hw_debug_kind_exec:
+			attr.bp_type = HW_BREAKPOINT_X;
+			break;
+		case dtape_hw_debug_kind_read:
+			attr.bp_type = HW_BREAKPOINT_R;
+			break;
+		case dtape_hw_debug_kind_write:
+			attr.bp_type = HW_BREAKPOINT_W;
+			break;
+		case dtape_hw_debug_kind_read_write:
+			attr.bp_type = HW_BREAKPOINT_RW;
+			break;
+		default:
+			errno = EINVAL;
+			return -1;
+	}
+	attr.bp_addr = config.address;
+	// HW_BREAKPOINT_LEN_n is n
+	attr.bp_len = config.length;
+	// every hit raises the signal; the thread is told by SIGTRAP/TRAP_PERF and nothing is read from the event
+	attr.sample_period = 1;
+	attr.exclude_kernel = 1;
+	attr.exclude_hv = 1;
+	attr.sigtrap = 1;
+	// the kernel requires it for sigtrap; it also drops the event when the process execs
+	attr.remove_on_exec = 1;
+	return syscall(SYS_perf_event_open, &attr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
+};
+
+int DarlingServer::Thread::setHwDebug(const dtape_hw_debug_slot_t* slots) {
+	std::lock_guard lock(_hwDebugLock);
+
+	// checked under the lock: notifyDead() closes everything under it after marking the thread dead, so nothing
+	// armed here can outlive the thread (and be attached to another thread that reuses its tid)
+	if (isDead()) {
+		return -ESRCH;
+	}
+
+	// a slot that goes away or changes gives up its host slot first, so that moving a watchpoint to another register
+	// does not need a spare one
+	for (size_t i = 0; i < _hwDebug.size(); ++i) {
+		auto& event = _hwDebug[i];
+		const auto& wanted = slots[i];
+		if (event.fd >= 0 && (wanted.kind != event.slot.kind || wanted.address != event.slot.address || wanted.length != event.slot.length)) {
+			close(event.fd);
+			event = HwDebugEvent();
+		}
+	}
+
+	for (size_t i = 0; i < _hwDebug.size(); ++i) {
+		auto& event = _hwDebug[i];
+		const auto& wanted = slots[i];
+		if (wanted.kind == dtape_hw_debug_kind_none || event.fd >= 0) {
+			continue;
+		}
+
+		int fd = hwDebugOpenEvent(id(), wanted);
+		if (fd < 0) {
+			int code = errno;
+			threadLog.warning() << *this << ": failed to arm hardware debug slot " << i << ": " << code << threadLog.endLog;
+			_closeHwDebugLocked();
+			return -code;
+		}
+		event.fd = fd;
+		event.slot = wanted;
+	}
+
+	return 0;
+};
+
+void DarlingServer::Thread::_closeHwDebugLocked() {
+	for (auto& event : _hwDebug) {
+		if (event.fd >= 0) {
+			close(event.fd);
+		}
+		event = HwDebugEvent();
+	}
+};
+
+void DarlingServer::Thread::closeHwDebug() {
+	std::lock_guard lock(_hwDebugLock);
+	_closeHwDebugLocked();
+};
+
 void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
 #if DSERVER_ASAN
 	__sanitizer_start_switch_fiber(&_asanOldFakeStack, stack, stackSize);
@@ -1976,6 +2071,9 @@ void DarlingServer::Thread::notifyDead() {
 			canRelease = true;
 		}
 	}
+
+	// the host drops the events with the thread; the descriptors are ours to close
+	closeHwDebug();
 
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();
