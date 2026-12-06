@@ -28,6 +28,11 @@ struct dtape_task {
 	_Atomic int category_role;
 	// the task's shared message queue region (see mach_sq.h); NULL until it asks for one
 	struct dtape_sq_region* sq_region;
+	// the task-wide x86 debug state (task_set_state) that new threads start with, as XNU keeps it in task_debug:
+	// dr0..dr7 as for a thread; debug_state_set once one was set
+	libsimple_lock_t debug_state_lock;
+	bool debug_state_set;
+	uint64_t debug_state[8];
 	struct task xnu_task;
 };
 

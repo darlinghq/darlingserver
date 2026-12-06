@@ -121,10 +121,11 @@ struct dtape_thread {
 	const char* uu_wmesg;
 	int uu_flag;
 
-	// x86_DEBUG_STATE64 kept per thread as XNU keeps it in the
-	// PCB (dr0..dr3, dr6, dr7; dr4/dr5 read as 0). thread_set_state cannot arm
-	// a real hardware breakpoint, so only disabled state is accepted and
-	// stored here, and thread_get_state returns it. Zeroed for a fresh thread.
+	// the x86 debug state kept per thread as XNU keeps it in the PCB (dr0..dr3, dr6, dr7; dr4/dr5 read as 0), for
+	// both 32-bit and 64-bit tasks; the breakpoints dr7 enables are armed as perf events (see
+	// dtape_thread_set_debug_state()). debug_state_set once one was set: only then does a debug trap update dr6, as
+	// XNU updates it only for a thread with a PCB debug state. Zeroed for a fresh thread.
+	bool debug_state_set;
 	uint64_t debug_state[8];
 
 #if __aarch64__
@@ -137,6 +138,13 @@ struct dtape_thread {
 
 	struct thread xnu_thread;
 };
+
+// Checks an x86 debug state (dr0..dr7) as XNU checks it before it accepts it, and fixes it up the same way (dr7's
+// reserved bits, dr4 and dr5). is64: for a 64-bit task. Returns false for a state XNU refuses.
+bool dtape_debug_state_validate(uint64_t dr[8], bool is64);
+
+// Sets a thread's debug state, arming the breakpoints it enables. The state must have been validated.
+kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_t dr[8]);
 
 __attribute__((always_inline))
 static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {

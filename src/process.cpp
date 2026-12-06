@@ -42,6 +42,7 @@
 #include <atomic>
 #include <algorithm>
 #include <string>
+#include <vector>
 
 #include "procmap-query.h"
 
@@ -395,12 +396,11 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
 		mainThread->_dtapeThread = newThread;
 
-		// the debug registers of the old image are gone with it (the host dropped the events at the exec)
-		mainThread->closeHwDebug();
-
 		// the cancel flag's TSD slot belonged to the old image;
 		// the new image registers its own when its libpthread initializes
 		mainThread->_cancelMarkedAddress = 0;
+		// the new image starts without debug state, and the kernel removed the breakpoint events on exec
+		mainThread->clearHardwareBreakpoints();
 
 		// the loader reports the new image's UUID once it has parsed the image
 		_executableUuid = {};
@@ -1374,11 +1374,48 @@ uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protecti
 	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite);
 };
 
-void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection) {
+void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable) {
 	auto thread = _pickS2CThread();
 
 	if (!thread) {
 		throw std::system_error(ESRCH, std::generic_category());
+	}
+
+	if (keepExecutable && !(protection & PROT_EXEC)) {
+		const uintptr_t pageSize = sysconf(_SC_PAGESIZE);
+		const uintptr_t end = address + pageCount * pageSize;
+
+		// the executable parts of the range
+		std::vector<std::pair<uintptr_t, uintptr_t>> executable;
+		for (uintptr_t cursor = address; cursor < end; ) {
+			uintptr_t start;
+			uintptr_t regionEnd;
+			int regionProtection;
+			bool shared;
+			uint64_t offset;
+			if (_queryRegion(cursor, true, start, regionEnd, regionProtection, shared, offset) != RegionQuery::found || start >= end) {
+				break;
+			}
+			if (regionProtection & PROT_EXEC) {
+				executable.emplace_back(std::max(start, address), std::min(regionEnd, end));
+			}
+			cursor = regionEnd;
+		}
+
+		if (!executable.empty()) {
+			uintptr_t position = address;
+			for (auto [start, executableEnd]: executable) {
+				if (position < start) {
+					thread->changeProtection(position, (start - position) / pageSize, protection);
+				}
+				thread->changeProtection(start, (executableEnd - start) / pageSize, protection | PROT_EXEC);
+				position = executableEnd;
+			}
+			if (position < end) {
+				thread->changeProtection(position, (end - position) / pageSize, protection);
+			}
+			return;
+		}
 	}
 
 	return thread->changeProtection(address, pageCount, protection);

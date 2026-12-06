@@ -4,6 +4,7 @@
 #include <darlingserver/duct-tape/stubs.h>
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/duct-tape/task.h>
+#include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/memory.h>
 #include <darlingserver/duct-tape/psynch.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
@@ -84,6 +85,9 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->has_sigexc = false;
 	task->category_role = TASK_UNSPECIFIED;
 	task->sq_region = NULL;
+	libsimple_lock_init(&task->debug_state_lock);
+	task->debug_state_set = false;
+	memset(task->debug_state, 0, sizeof(task->debug_state));
 	task->dyld_info_addr = 0;
 	task->dyld_info_length = 0;
 	task->p_ident.eid = dtape_hooks->task_eternal_id(context);
@@ -374,43 +378,76 @@ kern_return_t task_get_assignment(task_t task, processor_set_t* pset) {
 	return KERN_SUCCESS;
 };
 
+#if __x86_64__ || __i386__
+// The task-wide debug state, read as 32-bit or 64-bit as the task is (XNU: machine_task_get_state(), whose
+// task_debug starts out cleared)
+static void task_debug_state_read(dtape_task_t* dtask, uint64_t dr[8]) {
+	libsimple_lock_lock(&dtask->debug_state_lock);
+	memcpy(dr, dtask->debug_state, 8 * sizeof(uint64_t));
+	libsimple_lock_unlock(&dtask->debug_state_lock);
+};
+
+static void debug_state32_from(x86_debug_state32_t* s, const uint64_t dr[8]) {
+	s->dr0 = (uint32_t) dr[0]; s->dr1 = (uint32_t) dr[1]; s->dr2 = (uint32_t) dr[2]; s->dr3 = (uint32_t) dr[3];
+	s->dr4 = 0; s->dr5 = 0; s->dr6 = (uint32_t) dr[6]; s->dr7 = (uint32_t) dr[7];
+};
+
+static void debug_state64_from(x86_debug_state64_t* s, const uint64_t dr[8]) {
+	s->dr0 = dr[0]; s->dr1 = dr[1]; s->dr2 = dr[2]; s->dr3 = dr[3];
+	s->dr4 = 0; s->dr5 = 0; s->dr6 = dr[6]; s->dr7 = dr[7];
+};
+#endif
+
 kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mach_msg_type_number_t* state_count) {
 	// guest-reachable through MIG.
-	// XNU (x86 machine_task_get_state): the task-wide debug state new threads inherit. None is ever set here.
+	// XNU (x86 machine_task_get_state): the task-wide debug state new threads inherit (task_set_state()).
 	if (task == TASK_NULL || !state || !state_count) {
 		return KERN_INVALID_ARGUMENT;
 	}
-	switch (flavor) {
 #if __x86_64__ || __i386__
+	dtape_task_t* dtask = dtape_task_for_xnu_task(task);
+	bool is64 = dtask->architecture == dserver_rpc_architecture_x86_64;
+	uint64_t dr[8];
+	switch (flavor) {
 		case x86_DEBUG_STATE32:
-			if (*state_count < x86_DEBUG_STATE32_COUNT) {
+			if (is64 || *state_count != x86_DEBUG_STATE32_COUNT) {
 				return KERN_INVALID_ARGUMENT;
 			}
-			memset(state, 0, x86_DEBUG_STATE32_COUNT * sizeof(natural_t));
-			*state_count = x86_DEBUG_STATE32_COUNT;
+			task_debug_state_read(dtask, dr);
+			debug_state32_from((x86_debug_state32_t*) state, dr);
 			return KERN_SUCCESS;
 		case x86_DEBUG_STATE64:
-			if (*state_count < x86_DEBUG_STATE64_COUNT) {
+			if (!is64 || *state_count != x86_DEBUG_STATE64_COUNT) {
 				return KERN_INVALID_ARGUMENT;
 			}
-			memset(state, 0, x86_DEBUG_STATE64_COUNT * sizeof(natural_t));
-			*state_count = x86_DEBUG_STATE64_COUNT;
+			task_debug_state_read(dtask, dr);
+			debug_state64_from((x86_debug_state64_t*) state, dr);
 			return KERN_SUCCESS;
 		case x86_DEBUG_STATE: {
-			if (*state_count < x86_DEBUG_STATE_COUNT) {
+			if (*state_count != x86_DEBUG_STATE_COUNT) {
 				return KERN_INVALID_ARGUMENT;
 			}
 			x86_debug_state_t* ds = (x86_debug_state_t*)state;
-			memset(ds, 0, sizeof(*ds));
-			ds->dsh.flavor = x86_DEBUG_STATE64;
-			ds->dsh.count = x86_DEBUG_STATE64_COUNT;
-			*state_count = x86_DEBUG_STATE_COUNT;
+			task_debug_state_read(dtask, dr);
+			if (is64) {
+				ds->dsh.flavor = x86_DEBUG_STATE64;
+				ds->dsh.count = x86_DEBUG_STATE64_COUNT;
+				debug_state64_from(&ds->uds.ds64, dr);
+			} else {
+				ds->dsh.flavor = x86_DEBUG_STATE32;
+				ds->dsh.count = x86_DEBUG_STATE32_COUNT;
+				debug_state32_from(&ds->uds.ds32, dr);
+			}
 			return KERN_SUCCESS;
 		}
-#endif
 		default:
 			return KERN_INVALID_ARGUMENT;
 	}
+#else
+	// the x86 debug state exists only on an Intel host
+	(void)flavor;
+	return KERN_INVALID_ARGUMENT;
+#endif
 };
 
 kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
@@ -1001,33 +1038,64 @@ kern_return_t task_set_phys_footprint_limit(task_t task, int new_limit_mb, int* 
 
 kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
 	// guest-reachable through MIG.
-	// Task-wide debug state (hardware breakpoints for every new thread) is not implemented: clearing it (all zero,
-	// what task_get_state() reports) succeeds, setting a breakpoint fails.
+	// XNU (x86 machine_task_set_state): only the debug state, which threads created afterwards start with
+	// (dtape_thread_inherit_debug_state()); the task's existing threads keep theirs.
 	if (task == TASK_NULL || !state) {
 		return KERN_INVALID_ARGUMENT;
 	}
 #if __x86_64__ || __i386__
-	mach_msg_type_number_t want;
-	switch (flavor) {
-		case x86_DEBUG_STATE32: want = x86_DEBUG_STATE32_COUNT; break;
-		case x86_DEBUG_STATE64: want = x86_DEBUG_STATE64_COUNT; break;
-		case x86_DEBUG_STATE: want = x86_DEBUG_STATE_COUNT; break;
-		default: return KERN_INVALID_ARGUMENT;
-	}
-	if (state_count != want) {
-		return KERN_INVALID_ARGUMENT;
-	}
-	// x86_DEBUG_STATE starts with its header (flavor and count words)
-	for (mach_msg_type_number_t i = (flavor == x86_DEBUG_STATE) ? 2 : 0; i < state_count; i++) {
-		if (state[i] != 0) {
-			return KERN_NOT_SUPPORTED;
+	dtape_task_t* dtask = dtape_task_for_xnu_task(task);
+	bool is64 = dtask->architecture == dserver_rpc_architecture_x86_64;
+	uint64_t dr[8];
+
+	if (flavor == x86_DEBUG_STATE) {
+		if (state_count != x86_DEBUG_STATE_COUNT) {
+			return KERN_INVALID_ARGUMENT;
+		}
+		x86_debug_state_t* ds = (x86_debug_state_t*) state;
+		if (is64 && ds->dsh.flavor == x86_DEBUG_STATE64 && ds->dsh.count == x86_DEBUG_STATE64_COUNT) {
+			flavor = x86_DEBUG_STATE64;
+			state_count = x86_DEBUG_STATE64_COUNT;
+			state = (thread_state_t) &ds->uds.ds64;
+		} else if (!is64 && ds->dsh.flavor == x86_DEBUG_STATE32 && ds->dsh.count == x86_DEBUG_STATE32_COUNT) {
+			flavor = x86_DEBUG_STATE32;
+			state_count = x86_DEBUG_STATE32_COUNT;
+			state = (thread_state_t) &ds->uds.ds32;
+		} else {
+			return KERN_INVALID_ARGUMENT;
 		}
 	}
+
+	if (flavor == x86_DEBUG_STATE32) {
+		if (is64 || state_count != x86_DEBUG_STATE32_COUNT) {
+			return KERN_INVALID_ARGUMENT;
+		}
+		const x86_debug_state32_t* s = (const x86_debug_state32_t*) state;
+		uint64_t from[8] = { s->dr0, s->dr1, s->dr2, s->dr3, s->dr4, s->dr5, s->dr6, s->dr7 };
+		memcpy(dr, from, sizeof(dr));
+	} else if (flavor == x86_DEBUG_STATE64) {
+		if (!is64 || state_count != x86_DEBUG_STATE64_COUNT) {
+			return KERN_INVALID_ARGUMENT;
+		}
+		const x86_debug_state64_t* s = (const x86_debug_state64_t*) state;
+		uint64_t from[8] = { s->dr0, s->dr1, s->dr2, s->dr3, s->dr4, s->dr5, s->dr6, s->dr7 };
+		memcpy(dr, from, sizeof(dr));
+	} else {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	if (!dtape_debug_state_validate(dr, is64)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	libsimple_lock_lock(&dtask->debug_state_lock);
+	memcpy(dtask->debug_state, dr, sizeof(dr));
+	dtask->debug_state_set = true;
+	libsimple_lock_unlock(&dtask->debug_state_lock);
 	return KERN_SUCCESS;
 #else
 	// the x86 debug state exists only on an Intel host
 	(void)flavor;
-	(void)state;
 	(void)state_count;
 	return KERN_INVALID_ARGUMENT;
 #endif

@@ -31,13 +31,13 @@
 #include <atomic>
 #include <vector>
 #include <optional>
-#include <array>
 
 #include <darlingserver/message.hpp>
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/logging.hpp>
 #include <darlingserver/stack-pool.hpp>
 #include <darlingserver/registry.hpp>
+#include <darlingserver/hw-breakpoints.hpp>
 
 #include <ucontext.h>
 
@@ -98,6 +98,8 @@ namespace DarlingServer {
 		dtape_thread_t* _dtapeThread;
 		// atomic so that exec can reset it while holding only the process lock
 		std::atomic<uintptr_t> _cancelMarkedAddress = 0;
+		// the hardware breakpoints armed through the debug state (thread_set_state)
+		HardwareBreakpoints::ThreadBreakpoints _hwBreakpoints;
 		std::function<void()> _continuationCallback = nullptr;
 		bool _running = false;
 		bool _terminating = false;
@@ -146,6 +148,11 @@ namespace DarlingServer {
 		bool _handlingInterruptedCall = false;
 		dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
 		dtape_semaphore_t* _s2cInterruptExitSemaphore = nullptr;
+		// S2C calls on this thread (and wake-ups of their waits) under way; the S2C semaphores are not destroyed while
+		// there are any (see `_s2cPin()`); guarded by `_rwlock`
+		size_t _s2cPins = 0;
+		// the thread was released: its S2C semaphores are destroyed when the last pin goes; guarded by `_rwlock`
+		bool _s2cRetired = false;
 		bool _deferReplyForS2C = false;
 		std::optional<Message> _deferredReply = std::nullopt;
 
@@ -165,22 +172,18 @@ namespace DarlingServer {
 		bool _dead = false;
 		std::shared_ptr<Thread> _selfReference = nullptr;
 
-		// the host's hardware breakpoints and watchpoints (perf events) armed for this thread, one per dtape_hw_debug_slot_t index
-		struct HwDebugEvent {
-			int fd = -1;
-			dtape_hw_debug_slot_t slot = {};
-		};
-		std::mutex _hwDebugLock;
-		std::array<HwDebugEvent, DTAPE_HW_DEBUG_SLOTS> _hwDebug;
-
-		void _closeHwDebugLocked();
-
 		static void microthreadWorker();
 		static void microthreadContinuation();
 
 		friend struct ::DTapeHooks;
 
 		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength = 0, bool staleMappingReusable = false);
+		std::optional<Message> _s2cPerformPinned(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable);
+		bool _s2cPin(bool evenIfDead);
+		void _s2cUnpin();
+		void _s2cRetire();
+		void _s2cWakeForDeath();
+		bool _s2cFailIfDead(dtape_semaphore_t* wokenFrom, bool holdsPerformToken, int& outErrno);
 		void _s2cNoteStaleMapping(const Message& staleReply, size_t length, bool reusable);
 		void _s2cUndoStaleMappings();
 		uintptr_t _takeReusableStaleMapping(size_t length);
@@ -334,18 +337,15 @@ namespace DarlingServer {
 		void sendSignal(int signal) const;
 
 		/**
-		 * Arms the thread's hardware breakpoints and watchpoints to be those of `slots` (DTAPE_HW_DEBUG_SLOTS entries).
-		 *
-		 * Running into an armed slot sends the thread a SIGTRAP with si_code TRAP_PERF and the slot's address, every time.
-		 *
-		 * @returns 0, or a negative errno; on an error, every slot of the thread is disarmed
+		 * Arms the thread's hardware breakpoints (the debug state's dr0..dr3 and dr7). Returns 0, or a negative errno
+		 * after logging why they could not be armed; the previous ones then stay armed.
 		 */
-		int setHwDebug(const dtape_hw_debug_slot_t* slots);
+		int setHardwareBreakpoints(const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]);
 
 		/**
-		 * Disarms everything and releases the host's events, e.g. because the thread is gone or exec'd.
+		 * Drops the thread's hardware breakpoints, for an exec.
 		 */
-		void closeHwDebug();
+		void clearHardwareBreakpoints();
 
 		/**
 		 * Informs this Thread instance that the thread it was managing has died.

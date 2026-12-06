@@ -45,42 +45,9 @@ typedef bool (*dtape_hook_thread_get_stats_f)(void* thread_context, char* name, 
 typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
 typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
 typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
-
-/**
- * Hardware breakpoints and watchpoints of one thread, as the host kernel can arm them (perf events on Linux).
- *
- * A thread has DTAPE_HW_DEBUG_SLOTS slots, an index per slot that stays the same for the thread's lifetime.
- * Which register of the guest's debug state a slot stands for is up to the caller.
- */
-#define DTAPE_HW_DEBUG_SLOTS 32
-
-typedef enum dtape_hw_debug_kind {
-	dtape_hw_debug_kind_none = 0,
-	dtape_hw_debug_kind_exec,
-	dtape_hw_debug_kind_read,
-	dtape_hw_debug_kind_write,
-	dtape_hw_debug_kind_read_write,
-} dtape_hw_debug_kind_t;
-
-typedef struct dtape_hw_debug_slot {
-	dtape_hw_debug_kind_t kind;
-	uint64_t address;
-	// in bytes: 4 for an execute slot, 1 to 8 for a data slot
-	uint8_t length;
-} dtape_hw_debug_slot_t;
-
-/**
- * Makes the thread's hardware breakpoints and watchpoints those of @p slots (DTAPE_HW_DEBUG_SLOTS entries): a slot of
- * kind none is disarmed and one whose configuration did not change keeps its event.
- *
- * An armed slot triggers every time the thread runs into it, as a hardware register does: the thread gets a
- * SIGTRAP with si_code TRAP_PERF and si_addr the slot's address (the first watched byte for a data slot) until
- * the slot is disarmed.
- *
- * Returns 0, or a negative Linux errno. When it fails (e.g. ENOSPC: the host has fewer slots than were asked
- * for), every slot of the thread is disarmed.
- */
-typedef int (*dtape_hook_thread_set_hw_debug_f)(void* thread_context, const dtape_hw_debug_slot_t* slots);
+// arms the thread's hardware breakpoints as given (all four slots, disabled ones included); 0, or a negative errno
+// when they cannot be armed, in which case the previous ones stay armed
+typedef int (*dtape_hook_thread_set_hw_breakpoints_f)(void* thread_context, const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]);
 
 typedef void (*dtape_hook_current_thread_interrupt_disable_f)(void);
 typedef void (*dtape_hook_current_thread_interrupt_enable_f)(void);
@@ -111,7 +78,9 @@ typedef bool (*dtape_hook_fd_identity_f)(int fd, uint64_t* device, uint64_t* ino
 typedef uintptr_t (*dtape_hook_task_get_next_region_f)(void* task_context, uintptr_t address);
 // counts the resident pages of the region that starts at `start_address`: pages only this task maps, and pages shared with other mappings
 typedef bool (*dtape_hook_task_get_region_residency_f)(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages);
-typedef bool (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection);
+// keep_executable: pages that are executable now stay executable (see mach_vm_protect); returns 0 or a Linux errno
+// value (ESRCH: the task's threads are gone)
+typedef int (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable);
 typedef bool (*dtape_hook_task_sync_memory_f)(void* task_context, uintptr_t address, size_t size, int sync_flags);
 typedef void (*dtape_hook_task_context_dispose_f)(void* task_context, dtape_task_t* task);
 typedef dtape_eternal_id_t (*dtape_hook_task_eternal_id_f)(void* thread_context);
@@ -166,7 +135,7 @@ typedef struct dtape_hooks {
 	dtape_hook_thread_send_signal_f thread_send_signal;
 	dtape_hook_thread_context_dispose_f thread_context_dispose;
 	dtape_hook_thread_eternal_id_f thread_eternal_id;
-	dtape_hook_thread_set_hw_debug_f thread_set_hw_debug;
+	dtape_hook_thread_set_hw_breakpoints_f thread_set_hw_breakpoints;
 
 	dtape_hook_current_thread_interrupt_disable_f current_thread_interrupt_disable;
 	dtape_hook_current_thread_interrupt_enable_f current_thread_interrupt_enable;

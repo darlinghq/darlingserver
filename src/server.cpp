@@ -251,8 +251,8 @@ struct DTapeHooks {
 		return static_cast<DarlingServer::Thread*>(thread_context)->eternalID();
 	};
 
-	static int dtape_hook_thread_set_hw_debug(void* thread_context, const dtape_hw_debug_slot_t* slots) {
-		return static_cast<DarlingServer::Thread*>(thread_context)->setHwDebug(slots);
+	static int dtape_hook_thread_set_hw_breakpoints(void* thread_context, const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]) {
+		return static_cast<DarlingServer::Thread*>(thread_context)->setHardwareBreakpoints(breakpoints);
 	};
 
 	static void dtape_hook_current_thread_interrupt_disable(void) {
@@ -465,12 +465,12 @@ struct DTapeHooks {
 		}
 	};
 
-	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
+	static int dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable) {
 		try {
-			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection);
-			return true;
-		} catch (std::system_error e) {
-			return false;
+			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection, keep_executable);
+			return 0;
+		} catch (const std::system_error& e) {
+			return e.code().value() ? e.code().value() : EIO;
 		}
 	};
 
@@ -586,7 +586,7 @@ struct DTapeHooks {
 		.thread_send_signal = dtape_hook_thread_send_signal,
 		.thread_context_dispose = dtape_hook_thread_context_dispose,
 		.thread_eternal_id = dtape_hook_thread_eternal_id,
-		.thread_set_hw_debug = dtape_hook_thread_set_hw_debug,
+		.thread_set_hw_breakpoints = dtape_hook_thread_set_hw_breakpoints,
 
 		.current_thread_interrupt_disable = dtape_hook_current_thread_interrupt_disable,
 		.current_thread_interrupt_enable = dtape_hook_current_thread_interrupt_enable,
