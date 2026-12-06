@@ -8,6 +8,23 @@
 extern "C" {
 #endif
 
+// darlingserver's messages are little-endian. A big-endian client (the ppc slice of libsystem_kernel, which runs
+// emulated) stores the fields that way through GCC's scalar_storage_order, and gives a bool field the size it has
+// in the other clients (one byte; Darwin's ppc ABI gives bool four).
+#ifndef DSERVER_RPC_WIRE_BEGIN
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define DSERVER_RPC_WIRE_BEGIN _Pragma("scalar_storage_order little-endian")
+#define DSERVER_RPC_WIRE_END _Pragma("scalar_storage_order default")
+typedef uint8_t dserver_rpc_bool_t;
+#else
+#define DSERVER_RPC_WIRE_BEGIN
+#define DSERVER_RPC_WIRE_END
+typedef bool dserver_rpc_bool_t;
+#endif
+#endif
+
+DSERVER_RPC_WIRE_BEGIN
+
 // These structures are shared by 32-bit and 64-bit clients and the 64-bit server, but 32-bit x86
 // aligns 64-bit members to 4 bytes only. Align them to 8 bytes everywhere, as the generated RPC
 // structures do, so that every architecture uses the same layout.
@@ -801,6 +818,8 @@ typedef struct dserver_iosurface_gpu_buffer {
 	// the host path of the DRM render node the buffer was allocated on; NUL-terminated
 	char render_node[DSERVER_IOSURFACE_RENDER_NODE_MAX];
 } dserver_iosurface_gpu_buffer_t;
+
+DSERVER_RPC_WIRE_END
 
 #if __cplusplus
 };

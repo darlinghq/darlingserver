@@ -1032,6 +1032,10 @@ def alignment_str_for_type(type):
 	else:
 		return ''
 
+# the type of a field of a message structure
+def wire_type(type):
+	return 'dserver_rpc_bool_t' if type == 'bool' else type
+
 def is_fd(param_tuple):
 	return param_tuple[1] == '@fd'
 
@@ -1091,6 +1095,23 @@ public_header.write("""\
 extern "C" {
 #endif
 
+// darlingserver's messages are little-endian. A big-endian client (the ppc slice of libsystem_kernel, which runs
+// emulated) stores the fields that way through GCC's scalar_storage_order, and gives a bool field the size it has
+// in the other clients (one byte; Darwin's ppc ABI gives bool four).
+#ifndef DSERVER_RPC_WIRE_BEGIN
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define DSERVER_RPC_WIRE_BEGIN _Pragma("scalar_storage_order little-endian")
+#define DSERVER_RPC_WIRE_END _Pragma("scalar_storage_order default")
+typedef uint8_t dserver_rpc_bool_t;
+#else
+#define DSERVER_RPC_WIRE_BEGIN
+#define DSERVER_RPC_WIRE_END
+typedef bool dserver_rpc_bool_t;
+#endif
+#endif
+
+DSERVER_RPC_WIRE_BEGIN
+
 """)
 
 public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
@@ -1128,6 +1149,7 @@ enum dserver_rpc_architecture {
 	dserver_rpc_architecture_x86_64,
 	dserver_rpc_architecture_arm32,
 	dserver_rpc_architecture_arm64,
+	dserver_rpc_architecture_ppc,
 };
 
 typedef enum dserver_rpc_architecture dserver_rpc_architecture_t;
@@ -1599,7 +1621,7 @@ for call in calls:
 				fd_count_in_call += 1
 
 			parsed_type = parse_type(param, False)
-			public_header.write("\t" + parsed_type + " " + param_name + alignment_str_for_type(parsed_type) + ";\n")
+			public_header.write("\t" + wire_type(parsed_type) + " " + param_name + alignment_str_for_type(parsed_type) + ";\n")
 		public_header.write("};\n")
 
 	# define the RPC call structure
@@ -1623,7 +1645,7 @@ for call in calls:
 				fd_count_in_reply += 1
 
 			parsed_type = parse_type(param, False)
-			public_header.write("\t" + parsed_type + " " + param_name + alignment_str_for_type(parsed_type) + ";\n")
+			public_header.write("\t" + wire_type(parsed_type) + " " + param_name + alignment_str_for_type(parsed_type) + ";\n")
 		public_header.write("};\n")
 
 	# define the RPC reply structure
@@ -1967,6 +1989,8 @@ public_header.write("#define DSERVER_RPC_CALL_MAX_FD_COUNT " + str(max_call_fd_c
 public_header.write("#define DSERVER_RPC_REPLY_MAX_FD_COUNT " + str(max_reply_fd_count) + "\n\n")
 
 public_header.write("""\
+DSERVER_RPC_WIRE_END
+
 #ifdef __cplusplus
 };
 #endif
