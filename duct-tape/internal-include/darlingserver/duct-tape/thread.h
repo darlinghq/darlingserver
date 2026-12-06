@@ -127,6 +127,14 @@ struct dtape_thread {
 	// stored here, and thread_get_state returns it. Zeroed for a fresh thread.
 	uint64_t debug_state[8];
 
+#if __aarch64__
+	// ARM_DEBUG_STATE64 as XNU keeps it per thread (bvr/bcr, wvr/wcr, mdscr_el1), after XNU's masking of the
+	// registers. All zero for a thread that has none armed.
+	arm_debug_state64_t arm_debug_state;
+	// the state has an enabled register, so the host has events armed for it (dtape_hook_thread_set_hw_debug_f)
+	bool arm_debug_armed;
+#endif
+
 	struct thread xnu_thread;
 };
 

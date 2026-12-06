@@ -32,10 +32,13 @@
 
 #define LINUX_ENOSYS 38
 #define LINUX_EFAULT 14
+#define LINUX_ESRCH 3
+#define LINUX_EINVAL 22
 
 #define LINUX_SI_USER 0
 #define LINUX_SI_KERNEL 0x80
 #define LINUX_TRAP_HWBKPT 4
+#define LINUX_TRAP_PERF 6
 #define LINUX_SEGV_ACCERR 2
 #define LINUX_SEGV_PKUERR 4
 #define LINUX_BUS_ADRERR 2
@@ -380,6 +383,171 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 	return 0;
 };
 
+#if __aarch64__
+// The ARM_DEBUG_STATE64 registers (ARM Architecture Reference Manual, "AArch64 Debug registers"; XNU osfmk/arm64/status.c,
+// machine_thread_set_state() and osfmk/arm/proc_reg.h)
+#define DTAPE_ARM_DEBUG_REGISTERS 16
+#define DTAPE_ARM_MDSCR_SS 1ull
+#define DTAPE_ARM_DBG_VR_ADDRESS_MASK64 0xFFFFFFFFFFFFFFFCull
+#define DTAPE_ARM_DBG_CR_ENABLE 1ull
+#define DTAPE_ARM_DBG_CR_MODE_CONTROL_USER (2ull << 1)
+#define DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK 0x1E0ull
+#define DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK 0x1F000000ull
+#define DTAPE_ARM_DBGBCR_TYPE_MASK (1ull << 21)
+#define DTAPE_ARM_DBG_CR_LINKED_MASK (1ull << 20)
+#define DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK 0x1FE0ull
+#define DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK (3ull << 3)
+
+// the slot of a breakpoint register or a watchpoint register in dtape_hw_debug_slot_t arrays
+#define DTAPE_ARM_BREAKPOINT_SLOT(i) (i)
+#define DTAPE_ARM_WATCHPOINT_SLOT(i) (DTAPE_ARM_DEBUG_REGISTERS + (i))
+
+// What the host can arm of a state that XNU accepts. Hardware breakpoints are for A64 instructions (BAS 0b1111) and
+// the watched bytes of a watchpoint are one run of the bytes of a doubleword (DBGWVR is the doubleword's address),
+// which is what a perf breakpoint event expresses. Anything else fails loudly instead of being armed differently.
+static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* state, dtape_hw_debug_slot_t* slots) {
+	memset(slots, 0, sizeof(*slots) * DTAPE_HW_DEBUG_SLOTS);
+
+	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
+		uint64_t bcr = state->bcr[i];
+		uint64_t wcr = state->wcr[i];
+
+		if (bcr & DTAPE_ARM_DBG_CR_ENABLE) {
+			if ((bcr & DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK) != DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK) {
+				return KERN_NOT_SUPPORTED;
+			}
+			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].kind = dtape_hw_debug_kind_exec;
+			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].address = state->bvr[i];
+			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].length = 4;
+		}
+
+		if (wcr & DTAPE_ARM_DBG_CR_ENABLE) {
+			uint64_t bas = (wcr & DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK) >> 5;
+			uint64_t lsc = (wcr & DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK) >> 3;
+			unsigned offset = bas ? __builtin_ctzll(bas) : 0;
+			unsigned length = __builtin_popcountll(bas);
+
+			// an address mask (DBGWCR MASK, bits 28:24: a watched region of 2^MASK bytes), no byte selected, no access
+			// selected, a gap in the selected bytes or an address inside the doubleword
+			if ((wcr & DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK) != 0 || bas == 0 || lsc == 0 || (bas >> offset) != ((1ull << length) - 1) || (state->wvr[i] & 7) != 0) {
+				return KERN_NOT_SUPPORTED;
+			}
+			slots[DTAPE_ARM_WATCHPOINT_SLOT(i)].kind = (lsc == 1) ? dtape_hw_debug_kind_read : (lsc == 2) ? dtape_hw_debug_kind_write : dtape_hw_debug_kind_read_write;
+			slots[DTAPE_ARM_WATCHPOINT_SLOT(i)].address = state->wvr[i] + offset;
+			slots[DTAPE_ARM_WATCHPOINT_SLOT(i)].length = length;
+		}
+	}
+
+	return KERN_SUCCESS;
+};
+
+// XNU's machine_thread_set_state() for ARM_DEBUG_STATE64: validate, mask the registers and keep them with the thread
+// (a state with nothing enabled is not kept: get then returns zeros). What is enabled is armed on the host.
+static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, const arm_debug_state64_t* state) {
+	arm_debug_state64_t masked;
+	dtape_hw_debug_slot_t slots[DTAPE_HW_DEBUG_SLOTS];
+	bool enabled = false;
+
+	memset(&masked, 0, sizeof(masked));
+	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
+		// no context ID breakpoints and no linked breakpoints or watchpoints
+		if ((state->bcr[i] & DTAPE_ARM_DBGBCR_TYPE_MASK) || (state->bcr[i] & DTAPE_ARM_DBG_CR_LINKED_MASK) || (state->wcr[i] & DTAPE_ARM_DBG_CR_LINKED_MASK)) {
+			return KERN_PROTECTION_FAILURE;
+		}
+		if ((state->bcr[i] | state->wcr[i]) & DTAPE_ARM_DBG_CR_ENABLE) {
+			enabled = true;
+		}
+
+		masked.bcr[i] = (state->bcr[i] & (DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK | DTAPE_ARM_DBG_CR_ENABLE)) | DTAPE_ARM_DBG_CR_MODE_CONTROL_USER;
+		masked.bvr[i] = state->bvr[i] & DTAPE_ARM_DBG_VR_ADDRESS_MASK64;
+		masked.wcr[i] = (state->wcr[i] & (DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK | DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK | DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK | DTAPE_ARM_DBG_CR_ENABLE)) | DTAPE_ARM_DBG_CR_MODE_CONTROL_USER;
+		masked.wvr[i] = state->wvr[i] & DTAPE_ARM_DBG_VR_ADDRESS_MASK64;
+	}
+
+	// single-stepping needs a ptrace tracer, which is not implemented
+	if (state->mdscr_el1 & DTAPE_ARM_MDSCR_SS) {
+		dtape_stub("ARM_DEBUG_STATE64 MDSCR_EL1.SS");
+		return KERN_NOT_SUPPORTED;
+	}
+
+	if (!enabled) {
+		memset(&masked, 0, sizeof(masked));
+	}
+
+	kern_return_t kr = dtape_arm_debug_state_to_slots(&masked, slots);
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+
+	// the state is in place before the host arms anything, so that a trap on a slot that has just been armed finds it
+	thread_lock(&thread->xnu_thread);
+	thread->arm_debug_state = masked;
+	bool was_armed = thread->arm_debug_armed;
+	thread->arm_debug_armed = enabled;
+	thread_unlock(&thread->xnu_thread);
+
+	if (enabled || was_armed) {
+		int err = dtape_hooks->thread_set_hw_debug(thread->context, slots);
+		if (err != 0) {
+			// every slot is disarmed (see the hook)
+			thread_lock(&thread->xnu_thread);
+			memset(&thread->arm_debug_state, 0, sizeof(thread->arm_debug_state));
+			thread->arm_debug_armed = false;
+			thread_unlock(&thread->xnu_thread);
+			dtape_log_warning("arming the hardware breakpoints and watchpoints failed: %d", err);
+			switch (-err) {
+				case LINUX_ESRCH:
+					return KERN_TERMINATED;
+				case LINUX_EINVAL:
+					return KERN_INVALID_ARGUMENT;
+				default:
+					// ENOSPC (more slots than the host has), or no host support for them (EOPNOTSUPP, EACCES, ...)
+					return KERN_NOT_SUPPORTED;
+			}
+		}
+	}
+
+	return KERN_SUCCESS;
+};
+
+// A hardware breakpoint or watchpoint of the thread triggered (the host reports the address of the slot, for a watchpoint
+// its first watched byte, not the exact address of the access): sets the codes of the Mach exception for it as XNU's
+// sleh.c handle_breakpoint() and handle_watchpoint() do. Returns false when no enabled register matches (e.g. the
+// debugger disarmed it after the host had queued the signal).
+static bool dtape_thread_arm_debug_hit_codes(dtape_thread_t* thread, uint64_t address, mach_exception_data_type_t* codes) {
+	arm_debug_state64_t snapshot;
+	const arm_debug_state64_t* state = &snapshot;
+
+	thread_lock(&thread->xnu_thread);
+	snapshot = thread->arm_debug_state;
+	thread_unlock(&thread->xnu_thread);
+
+	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
+		if ((state->bcr[i] & DTAPE_ARM_DBG_CR_ENABLE) && state->bvr[i] == address) {
+			codes[0] = EXC_ARM_BREAKPOINT;
+			codes[1] = address;
+			return true;
+		}
+	}
+
+	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
+		uint64_t bas = (state->wcr[i] & DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK) >> 5;
+		if (!(state->wcr[i] & DTAPE_ARM_DBG_CR_ENABLE) || bas == 0) {
+			continue;
+		}
+		uint64_t start = state->wvr[i] + __builtin_ctzll(bas);
+		uint64_t length = __builtin_popcountll(bas);
+		if (address >= start && address < start + length) {
+			codes[0] = EXC_ARM_DA_DEBUG;
+			codes[1] = address;
+			return true;
+		}
+	}
+
+	return false;
+};
+#endif
+
 void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, int linux_signal_number, int code, uintptr_t signal_address) {
 	mach_exception_data_type_t codes[EXCEPTION_CODE_MAX] = { 0, 0 };
 	dtape_task_t* task = dtape_task_for_thread(thread);
@@ -446,6 +614,12 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 			mach_exception = EXC_BREAKPOINT;
 #if defined(__aarch64__)
 			codes[0] = EXC_ARM_BREAKPOINT;
+
+			// a hardware breakpoint or watchpoint armed through ARM_DEBUG_STATE64; the host reports its address
+			if (code == LINUX_TRAP_PERF && !dtape_thread_arm_debug_hit_codes(thread, signal_address, codes)) {
+				dtape_log_warning("dropping a hardware breakpoint trap at %#lx that no enabled breakpoint or watchpoint claims", (unsigned long) signal_address);
+				goto out;
+			}
 #else
 			codes[0] = (code == LINUX_SI_KERNEL) ? EXC_I386_BPT : EXC_I386_SGL;
 #endif
@@ -1222,15 +1396,10 @@ thread_set_state(
 			}
 			case ARM_DEBUG_STATE64:
 			{
-				if (state_count < ARM_DEBUG_STATE64_COUNT)
+				if (state_count != ARM_DEBUG_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
-				// No hardware debug registers can be installed yet. Restoring an
-				// inactive state is valid; retain an explicit error for active ones.
-				const unsigned char* bytes = (const unsigned char*) state;
-				for (size_t i = 0; i < sizeof(arm_debug_state64_t); ++i)
-					if (bytes[i] != 0)
-						return KERN_NOT_SUPPORTED;
-				return KERN_SUCCESS;
+
+				return dtape_thread_set_arm_debug_state64(dthread, (const arm_debug_state64_t*) state);
 			}
 			default:
 				return KERN_INVALID_ARGUMENT;
@@ -1563,9 +1732,10 @@ thread_get_state_internal(
 			{
 				if (*state_count < ARM_DEBUG_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
-				// XNU returns a zero debug state for threads with no DebugData.
-				// Darling currently cannot install active ARM64 debug registers.
-				memset(state, 0, sizeof(arm_debug_state64_t));
+				// all zero for a thread with nothing armed, as XNU returns for a thread with no DebugData
+				thread_lock(thread);
+				memcpy(state, &dthread->arm_debug_state, sizeof(arm_debug_state64_t));
+				thread_unlock(thread);
 				*state_count = ARM_DEBUG_STATE64_COUNT;
 				return KERN_SUCCESS;
 			}
