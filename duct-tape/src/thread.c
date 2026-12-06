@@ -32,10 +32,19 @@
 
 #define LINUX_ENOSYS 38
 #define LINUX_EFAULT 14
+#define LINUX_EPERM 1
+#define LINUX_ENOENT 2
+#define LINUX_EACCES 13
+#define LINUX_ENODEV 19
+#define LINUX_EINVAL 22
+#define LINUX_ENOSPC 28
+#define LINUX_EOPNOTSUPP 95
 
 #define LINUX_SI_USER 0
 #define LINUX_SI_KERNEL 0x80
+#define LINUX_TRAP_TRACE 2
 #define LINUX_TRAP_HWBKPT 4
+#define LINUX_TRAP_PERF 6
 #define LINUX_SEGV_ACCERR 2
 #define LINUX_SEGV_PKUERR 4
 #define LINUX_BUS_ADRERR 2
@@ -85,6 +94,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;
 	thread->waiting_suspended = false;
+	thread->debug_state_set = false;
 	memset(thread->debug_state, 0, sizeof(thread->debug_state));
 	thread->wakeup_pending = false;
 	thread->interrupt_deferred = false;
@@ -380,6 +390,161 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 	return 0;
 };
 
+#if __x86_64__ || __i386__
+//
+// x86 debug registers
+//
+// A debugger arms hardware watchpoints and breakpoints by setting a thread's debug state (dr0..dr3 hold the addresses,
+// dr7 enables them and gives each one's condition and length) and learns which one hit from dr6. A program on Linux
+// cannot reach the debug registers, so each enabled slot becomes a perf hardware breakpoint event on the thread
+// (darlingserver's thread_set_hw_breakpoints hook). The event's synchronous SIGTRAP comes back here as a debug trap
+// (dtape_thread_process_signal()), which sets dr6 and raises EXC_BREAKPOINT as XNU's user_trap() does for T_DEBUG.
+
+#define DR7_LOCAL_ENABLE(slot) (1ull << (2 * (slot)))
+#define DR7_GLOBAL_ENABLES 0xaaull
+#define DR7_CONDITION(dr7, slot) (((dr7) >> (16 + 4 * (slot))) & 0x3)
+#define DR7_LENGTH(dr7, slot) (((dr7) >> (18 + 4 * (slot))) & 0x3)
+// dr7's reserved bits as XNU fixes them (Intel SDM vol. 3, 18.2.4): bit 10 set; 11, 12, 14 and 15 clear
+#define DR7_RESERVED_SET (1ull << 10)
+#define DR7_RESERVED_CLEAR ((1ull << 11) | (1ull << 12) | (1ull << 14) | (1ull << 15))
+// dr6 after a debug exception (Intel SDM vol. 3, 18.2.3): the reserved bits 4-11 and 16-31 read as 1 and bit 12 as
+// 0, plus B0..B3 for the breakpoints whose condition was met, or BS for a single step
+#define DR6_RESERVED_ONES 0xffff0ff0ull
+#define DR6_SINGLE_STEP (1ull << 14)
+
+bool dtape_debug_state_validate(uint64_t dr[8], bool is64) {
+	// XNU checks the low 32 bits of dr7 (dr7d_is_valid() in osfmk/i386/pcb.c), and clears its high bits for a 64-bit
+	// state
+	uint64_t dr7 = dr[7] & 0xffffffffull;
+
+	for (int slot = 0; slot < DTAPE_HW_BREAKPOINT_COUNT; slot++) {
+		// I/O breakpoints (R/W 10): refused whether enabled or not, as macOS 10.14.4 and 26.7.3 refuse them
+		if (DR7_CONDITION(dr7, slot) == 2) {
+			return false;
+		}
+		// an instruction breakpoint must have length bits 00
+		if (DR7_CONDITION(dr7, slot) == 0 && DR7_LENGTH(dr7, slot) != 0) {
+			return false;
+		}
+	}
+
+	// no global enables
+	if (dr7 & DR7_GLOBAL_ENABLES) {
+		return false;
+	}
+
+	// no enabled address beyond user space (debug_state_is_valid64())
+	if (is64) {
+		for (int slot = 0; slot < DTAPE_HW_BREAKPOINT_COUNT; slot++) {
+			if ((dr7 & DR7_LOCAL_ENABLE(slot)) && dr[slot] >= VM_MAX_PAGE_ADDRESS) {
+				return false;
+			}
+		}
+	} else {
+		for (int slot = 0; slot < 8; slot++) {
+			dr[slot] &= 0xffffffffull;
+		}
+	}
+
+	dr[7] = (dr7 | DR7_RESERVED_SET) & ~DR7_RESERVED_CLEAR;
+	dr[4] = 0;
+	dr[5] = 0;
+	return true;
+};
+
+static void debug_state_slots(const uint64_t dr[8], dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT]) {
+	// length bits: 00 one byte, 01 two, 11 four, 10 eight
+	static const uint8_t lengths[4] = { 1, 2, 8, 4 };
+
+	for (int slot = 0; slot < DTAPE_HW_BREAKPOINT_COUNT; slot++) {
+		slots[slot].enabled = (dr[7] & DR7_LOCAL_ENABLE(slot)) != 0;
+		slots[slot].condition = (dtape_hw_breakpoint_condition_t) DR7_CONDITION(dr[7], slot);
+		slots[slot].length = (slots[slot].condition == dtape_hw_breakpoint_execute) ? 1 : lengths[DR7_LENGTH(dr[7], slot)];
+		slots[slot].address = dr[slot];
+	}
+};
+
+kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_t dr[8]) {
+	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
+	debug_state_slots(dr, slots);
+
+	// darlingserver logs why breakpoints could not be armed
+	int error = dtape_hooks->thread_set_hw_breakpoints(thread->context, slots);
+	switch (-error) {
+		case 0:
+			break;
+		case LINUX_EINVAL:
+			return KERN_INVALID_ARGUMENT;
+		case LINUX_ENOSPC:
+			// the CPU's debug registers are taken (by a debugger or perf on the host)
+			return KERN_NO_SPACE;
+		case LINUX_EACCES:
+		case LINUX_EPERM:
+		case LINUX_ENOENT:
+		case LINUX_ENODEV:
+		case LINUX_EOPNOTSUPP:
+		case LINUX_ENOSYS:
+			// the host does not allow hardware breakpoint events, or has none
+			return KERN_NOT_SUPPORTED;
+		default:
+			return KERN_FAILURE;
+	}
+
+	memcpy(thread->debug_state, dr, sizeof(thread->debug_state));
+	thread->debug_state_set = true;
+	return KERN_SUCCESS;
+};
+
+void dtape_thread_inherit_debug_state(dtape_thread_t* thread) {
+	dtape_task_t* task = dtape_task_for_thread(thread);
+	uint64_t dr[8];
+	bool set;
+
+	libsimple_lock_lock(&task->debug_state_lock);
+	set = task->debug_state_set;
+	memcpy(dr, task->debug_state, sizeof(dr));
+	libsimple_lock_unlock(&task->debug_state_lock);
+
+	if (set) {
+		kern_return_t kr = dtape_thread_set_debug_state(thread, dr);
+		if (kr != KERN_SUCCESS) {
+			dtape_log_error("%llu: the task-wide debug state could not be armed on a new thread: %d", thread->xnu_thread.thread_id, kr);
+		}
+	}
+};
+
+// A debug trap of a thread with a debug state sets dr6, as XNU sets it from the processor's: si_addr of a
+// breakpoint event's SIGTRAP is the event's address, which names the slots that hit.
+static void debug_trap_set_dr6(dtape_thread_t* thread, int code, uintptr_t signal_address) {
+	if (!thread->debug_state_set) {
+		return;
+	}
+
+	uint64_t dr6 = DR6_RESERVED_ONES;
+	if (code == LINUX_TRAP_TRACE) {
+		dr6 |= DR6_SINGLE_STEP;
+	} else {
+		dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
+		debug_state_slots(thread->debug_state, slots);
+		for (int slot = 0; slot < DTAPE_HW_BREAKPOINT_COUNT; slot++) {
+			uint64_t address = slots[slot].address;
+			if (slots[slot].condition != dtape_hw_breakpoint_execute) {
+				address &= ~(uint64_t)(slots[slot].length - 1);
+			}
+			if (slots[slot].enabled && address == signal_address) {
+				dr6 |= 1ull << slot;
+			}
+		}
+	}
+	thread->debug_state[6] = dr6;
+};
+#else
+void dtape_thread_inherit_debug_state(dtape_thread_t* thread) {
+	// the x86 debug state exists only on an Intel host
+	(void) thread;
+};
+#endif
+
 void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, int linux_signal_number, int code, uintptr_t signal_address) {
 	mach_exception_data_type_t codes[EXCEPTION_CODE_MAX] = { 0, 0 };
 	dtape_task_t* task = dtape_task_for_thread(thread);
@@ -448,16 +613,13 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 			codes[0] = EXC_ARM_BREAKPOINT;
 #else
 			codes[0] = (code == LINUX_SI_KERNEL) ? EXC_I386_BPT : EXC_I386_SGL;
-#endif
 
-			if (code == LINUX_TRAP_HWBKPT) {
-#if 0
-				codes[1] = thread->triggered_watchpoint_address;
-#else
-				dtape_stub("LINUX_TRAP_HWBKPT");
-				codes[1] = 0;
-#endif
+			// a single step, or a hardware breakpoint (a perf event's or, from ptrace, the kernel's): the subcode
+			// stays 0 and dr6 says which, as macOS reports a watchpoint hit (EXC_I386_SGL, subcode 0)
+			if (code == LINUX_TRAP_TRACE || code == LINUX_TRAP_HWBKPT || code == LINUX_TRAP_PERF) {
+				debug_trap_set_dr6(thread, code, signal_address);
 			}
+#endif
 			break;
 		/*
 		case LINUX_SIGSYS:
@@ -1064,122 +1226,29 @@ thread_set_state(
 			}
 			case x86_DEBUG_STATE32:
 			{
+				if (state_count < x86_DEBUG_STATE32_COUNT)
+					return KERN_INVALID_ARGUMENT;
 				if (dtask->architecture == dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
+
 				const x86_debug_state32_t* s = (x86_debug_state32_t*) state;
-				x86_debug_state64_t s64;
-
-				s64.dr0 = s->dr0;
-				s64.dr1 = s->dr1;
-				s64.dr2 = s->dr2;
-				s64.dr3 = s->dr3;
-				s64.dr4 = s->dr4;
-				s64.dr5 = s->dr5;
-				s64.dr6 = s->dr6;
-				s64.dr7 = s->dr7;
-
-				return thread_set_state(thread, x86_DEBUG_STATE64, (thread_state_t) &s64,
-						x86_DEBUG_STATE64_COUNT);
+				uint64_t dr[8] = { s->dr0, s->dr1, s->dr2, s->dr3, s->dr4, s->dr5, s->dr6, s->dr7 };
+				if (!dtape_debug_state_validate(dr, false))
+					return KERN_INVALID_ARGUMENT;
+				return dtape_thread_set_debug_state(dthread, dr);
 			}
 			case x86_DEBUG_STATE64:
 			{
-#if 0
-				if (dtask->architecture != dserver_rpc_architecture_x86_64)
-					return KERN_INVALID_ARGUMENT;
-
-				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
-
-				struct thread_struct *lthread = &ltask->thread;
-				int i;
-
-				for (i = 0; i < 4; i++)
-				{
-					__uint64_t addr = (&s->dr0)[i];
-
-					if (lthread->ptrace_bps[i] != NULL)
-					{
-						struct perf_event* pevent = lthread->ptrace_bps[i];
-						struct perf_event_attr attr = pevent->attr;
-
-						if (s->dr7 & (1 << (2*i)))
-						{
-							// Possibly modify an existing watchpoint
-							fill_breakpoint(&attr, s->dr7, i);
-							attr.bp_addr = addr;
-
-							if (memcmp(&attr, &pevent->attr, sizeof(attr)) == 0)
-								continue; // no change
-						}
-						else
-						{
-							// Disable the watchpoint
-							if (attr.disabled)
-								continue; // already disabled
-
-							attr.disabled = true;
-						}
-
-						modify_user_hw_breakpoint(pevent, &attr);
-					}
-					else if (s->dr7 & (1 << (2*i)))
-					{
-						// Create a new watchpoint
-						struct perf_event_attr attr;
-						struct perf_event* pevent;
-
-						fill_breakpoint(&attr, s->dr7, i);
-						attr.bp_addr = addr;
-
-						pevent = register_user_hw_breakpoint(&attr, watchpoint_callback, NULL, ltask);
-						lthread->ptrace_bps[i] = pevent;
-					}
-				}
-
-				return KERN_SUCCESS;
-#else
 				if (state_count < x86_DEBUG_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 				if (dtask->architecture != dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
 
 				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
-
-				// validate dr7 like XNU's dr7d_is_valid before
-				// accepting the state. Reject the global-enable bits (G0..G3),
-				// and any breakpoint whose R/W field is 00 (execute) while its
-				// LEN field is non-zero.
-				if (s->dr7 & 0xaa)
+				uint64_t dr[8] = { s->dr0, s->dr1, s->dr2, s->dr3, s->dr4, s->dr5, s->dr6, s->dr7 };
+				if (!dtape_debug_state_validate(dr, true))
 					return KERN_INVALID_ARGUMENT;
-				for (int i = 0; i < 4; i++) {
-					uint32_t rw = (s->dr7 >> (16 + i * 4)) & 0x3;
-					uint32_t len = (s->dr7 >> (18 + i * 4)) & 0x3;
-					if (rw == 0 && len != 0)
-						return KERN_INVALID_ARGUMENT;
-				}
-
-				// A local-enable bit would need a real per-thread hardware
-				// breakpoint, which this path cannot arm.
-				if (s->dr7 & 0x55) {
-					dtape_stub("debug state");
-					return KERN_NOT_SUPPORTED;
-				}
-
-				// Disabled state: store it so a later get returns it, as XNU
-				// keeps the registers in the PCB even with the enables clear.
-				// dr7's reserved bits are fixed as XNU fixes them (bit 10 set;
-				// 11,12,14,15 clear). dr4/dr5 always read back 0.
-				uint64_t dr7 = (s->dr7 | (1ull << 10)) &
-				    ~((1ull << 11) | (1ull << 12) | (1ull << 14) | (1ull << 15));
-				dthread->debug_state[0] = s->dr0;
-				dthread->debug_state[1] = s->dr1;
-				dthread->debug_state[2] = s->dr2;
-				dthread->debug_state[3] = s->dr3;
-				dthread->debug_state[4] = 0;
-				dthread->debug_state[5] = 0;
-				dthread->debug_state[6] = s->dr6;
-				dthread->debug_state[7] = dr7;
-				return KERN_SUCCESS;
-#endif
+				return dtape_thread_set_debug_state(dthread, dr);
 			}
 			default:
 				return KERN_INVALID_ARGUMENT;
@@ -1399,11 +1468,18 @@ thread_get_state_internal(
 				if (dtask->architecture == dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
 
-				// Hardware debug registers cannot be set (thread_set_state for this flavor is not supported),
-				// so none is ever armed: report them as cleared.
+				// as stored by thread_set_state (zero for a thread that never had a debug state), dr6 as the last debug
+				// trap left it
 				x86_debug_state32_t* s = (x86_debug_state32_t*) state;
 				*state_count = x86_DEBUG_STATE32_COUNT;
-				memset(s, 0, sizeof(*s));
+				s->dr0 = (uint32_t) dthread->debug_state[0];
+				s->dr1 = (uint32_t) dthread->debug_state[1];
+				s->dr2 = (uint32_t) dthread->debug_state[2];
+				s->dr3 = (uint32_t) dthread->debug_state[3];
+				s->dr4 = 0;
+				s->dr5 = 0;
+				s->dr6 = (uint32_t) dthread->debug_state[6];
+				s->dr7 = (uint32_t) dthread->debug_state[7];
 
 				return KERN_SUCCESS;
 			}

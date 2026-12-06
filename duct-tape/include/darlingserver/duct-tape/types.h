@@ -108,6 +108,23 @@ typedef enum dtape_thread_state {
 	dtape_thread_state_uninterruptible,
 } dtape_thread_state_t;
 
+// One of the four x86 hardware breakpoints (dr0..dr3) as dr7 arms it
+#define DTAPE_HW_BREAKPOINT_COUNT 4
+
+typedef enum dtape_hw_breakpoint_condition {
+	dtape_hw_breakpoint_execute = 0,
+	dtape_hw_breakpoint_write = 1,
+	dtape_hw_breakpoint_read_write = 3,
+} dtape_hw_breakpoint_condition_t;
+
+typedef struct dtape_hw_breakpoint {
+	bool enabled;
+	dtape_hw_breakpoint_condition_t condition;
+	// the bytes covered, 1, 2, 4 or 8, starting at `address` rounded down to a multiple of them; 1 for execute
+	uint8_t length;
+	uint64_t address;
+} dtape_hw_breakpoint_t;
+
 typedef struct dtape_load_info {
 	uint64_t task_count;
 	uint64_t thread_count;

@@ -45,6 +45,9 @@ typedef bool (*dtape_hook_thread_get_stats_f)(void* thread_context, char* name, 
 typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
 typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
 typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
+// arms the thread's hardware breakpoints as given (all four slots, disabled ones included); 0, or a negative errno
+// when they cannot be armed, in which case the previous ones stay armed
+typedef int (*dtape_hook_thread_set_hw_breakpoints_f)(void* thread_context, const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]);
 
 typedef void (*dtape_hook_current_thread_interrupt_disable_f)(void);
 typedef void (*dtape_hook_current_thread_interrupt_enable_f)(void);
@@ -130,6 +133,7 @@ typedef struct dtape_hooks {
 	dtape_hook_thread_send_signal_f thread_send_signal;
 	dtape_hook_thread_context_dispose_f thread_context_dispose;
 	dtape_hook_thread_eternal_id_f thread_eternal_id;
+	dtape_hook_thread_set_hw_breakpoints_f thread_set_hw_breakpoints;
 
 	dtape_hook_current_thread_interrupt_disable_f current_thread_interrupt_disable;
 	dtape_hook_current_thread_interrupt_enable_f current_thread_interrupt_enable;

@@ -398,6 +398,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		// the cancel flag's TSD slot belonged to the old image;
 		// the new image registers its own when its libpthread initializes
 		mainThread->_cancelMarkedAddress = 0;
+		// the new image starts without debug state, and the kernel removed the breakpoint events on exec
+		mainThread->clearHardwareBreakpoints();
 
 		// the loader reports the new image's UUID once it has parsed the image
 		_executableUuid = {};
