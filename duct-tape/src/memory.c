@@ -526,6 +526,84 @@ static size_t dtape_map_find_shared_entries_locked(dtape_map_t* map, uint64_t ad
 	return count;
 };
 
+// x86Sim: the process doesn't tell us when it unmaps a shared entry that we remapped, and entries used to be dropped
+// only when the process died: every memfd a long-lived process ever shared stayed alive in darlingserver after the
+// process freed the memory. After a 10 min boot darlingserver held 1,827 memfds (1.03 GB of shmem), 1,202 of them
+// (0.9 GB, mostly IOSurface-sized: 12 MB full-screen buffers, 5-8 MB layers) mapped by no process at all.
+// So an entry is dropped once the process no longer maps its memfd at the entry's address: checked with one
+// PROCMAP_QUERY per entry, at most every DTAPE_PRUNE_INTERVAL_NS per map, when the map shares something (the only
+// time new entries appear). A memfd still referenced by a memory entry port stays (that is a real reference).
+#define DTAPE_PRUNE_INTERVAL_NS (2ULL * 1000 * 1000 * 1000)
+
+static bool dtape_entry_still_mapped(vm_map_t map, uint64_t address, dtape_map_shared_entry_t* entry) {
+	dtape_memory_region_info_t info;
+	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, address, &info)) {
+		return false;
+	}
+	return info.shared && info.inode == entry->descriptor->inode &&
+		info.map_offset + (address - info.start_address) == (entry->page_offset << map->dtape_page_shift) + (address - entry->address);
+};
+
+static void dtape_map_prune_shared_entries(vm_map_t map) {
+	uint64_t now = mach_absolute_time(); // nanoseconds here (_rtc_nanotime_read)
+	dtape_mutex_lock(&map->shared_entry_lock);
+	if (now - map->last_prune_ns < DTAPE_PRUNE_INTERVAL_NS || !map->dtape_task) {
+		dtape_mutex_unlock(&map->shared_entry_lock);
+		return;
+	}
+	map->last_prune_ns = now;
+	dtape_map_shared_entry_t* entry;
+	dtape_map_shared_entry_t* tmp;
+	RB_FOREACH_SAFE(entry, dtape_map_shared_entry_head, &map->shared_entries, tmp) {
+		uint64_t last = entry->address + entry->size - (1ULL << map->dtape_page_shift);
+		// kept while either end is still that memfd at that offset (a partial munmap keeps the rest shared)
+		if (dtape_entry_still_mapped(map, entry->address, entry) || (last != entry->address && dtape_entry_still_mapped(map, last, entry))) {
+			continue;
+		}
+		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+		dtape_map_shared_entry_destroy(entry);
+		x86sim_rpcstat_slot(415); // entries pruned (memory-entry counters, X86SIM_MSTAT below)
+	}
+	dtape_mutex_unlock(&map->shared_entry_lock);
+};
+
+// x86Sim (RAM 13): a map's entries used to be pruned only when that process shared something again, so a process
+// that stopped sharing kept every memfd it had ever shared and since unmapped: on an idle iPhone ~85 MB of
+// memory-entry memfds were mapped by no process and referenced by no memory entry port (lsd's 3 store copies, 25 MB;
+// iosurfaced's IOSurfaces, 14 MB; extensions that had exited their work), on an idle Vision Pro ~20 MB. Every
+// mach_msg ticks this: at most every DTAPE_SWEEP_TICK_NS it prunes the next map of the list of all maps (round
+// robin; a map pruned within DTAPE_PRUNE_INTERVAL_NS is skipped by dtape_map_prune_shared_entries itself), so each
+// map is checked about every (number of processes x tick). A memfd an entry port, another map or an fd still holds
+// keeps its descriptor reference: only the dead entries go, as on XNU, where the pages go with the last mapping.
+#define DTAPE_SWEEP_TICK_NS (200ULL * 1000 * 1000)
+void dtape_memory_sweep_tick(void) {
+	static uint64_t last_tick;
+	uint64_t now = mach_absolute_time();
+	uint64_t last = __atomic_load_n(&last_tick, __ATOMIC_RELAXED);
+	if (now - last < DTAPE_SWEEP_TICK_NS || !__atomic_compare_exchange_n(&last_tick, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return;
+	}
+	// x86Sim (#207): the prune can suspend this microthread (on a kernel without PROCMAP_QUERY, the region lookup
+	// reads /proc/<pid>/maps off the call loop), so the list lock is not held across it: dtape_vm_map_create takes it
+	// on the server's main thread, which has no microthread and spins until the lock is free, and the call loop that
+	// would resume us is that thread. A reference to the task keeps the map and its process alive instead.
+	dtape_task_t* task = NULL;
+	dtape_mutex_lock(&all_maps_lock);
+	vm_map_t map = sweep_cursor ? sweep_cursor : all_maps;
+	if (map) {
+		sweep_cursor = map->all_next;
+		// a task whose last reference is gone is being destroyed: its map leaves the list in a moment
+		if (map->dtape_task && os_ref_retain_try(&map->dtape_task->xnu_task.ref_count)) {
+			task = map->dtape_task;
+		}
+	}
+	dtape_mutex_unlock(&all_maps_lock);
+	if (task) {
+		dtape_map_prune_shared_entries(map);
+		dtape_task_release_borrowed(task);
+	}
+};
+
 void dtape_vm_map_destroy(vm_map_t map) {
 	if (os_ref_release(&map->map_refcnt) != 0) {
 		panic("VM map still in-use at destruction");
@@ -533,6 +611,17 @@ void dtape_vm_map_destroy(vm_map_t map) {
 
 	dtape_map_shared_entry_t* entry;
 	dtape_map_shared_entry_t* tmp;
+
+	// x86Sim: out of the sweep's list first (a sweep holds a reference to the task while it prunes this map)
+	dtape_mutex_lock(&all_maps_lock);
+	if (sweep_cursor == map) {
+		sweep_cursor = map->all_next;
+	}
+	*map->all_prev = map->all_next;
+	if (map->all_next) {
+		map->all_next->all_prev = map->all_prev;
+	}
+	dtape_mutex_unlock(&all_maps_lock);
 
 	dtape_mutex_lock(&map->shared_entry_lock);
 	RB_FOREACH_SAFE(entry, dtape_map_shared_entry_head, &map->shared_entries, tmp) {
