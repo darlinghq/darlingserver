@@ -78,8 +78,9 @@ typedef bool (*dtape_hook_fd_identity_f)(int fd, uint64_t* device, uint64_t* ino
 typedef uintptr_t (*dtape_hook_task_get_next_region_f)(void* task_context, uintptr_t address);
 // counts the resident pages of the region that starts at `start_address`: pages only this task maps, and pages shared with other mappings
 typedef bool (*dtape_hook_task_get_region_residency_f)(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages);
-// keep_executable: pages that are executable now stay executable (see mach_vm_protect)
-typedef bool (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable);
+// keep_executable: pages that are executable now stay executable (see mach_vm_protect); returns 0 or a Linux errno
+// value (ESRCH: the task's threads are gone)
+typedef int (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable);
 typedef bool (*dtape_hook_task_sync_memory_f)(void* task_context, uintptr_t address, size_t size, int sync_flags);
 typedef void (*dtape_hook_task_context_dispose_f)(void* task_context, dtape_task_t* task);
 typedef dtape_eternal_id_t (*dtape_hook_task_eternal_id_f)(void* thread_context);

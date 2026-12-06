@@ -465,12 +465,12 @@ struct DTapeHooks {
 		}
 	};
 
-	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable) {
+	static int dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable) {
 		try {
 			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection, keep_executable);
-			return true;
-		} catch (std::system_error e) {
-			return false;
+			return 0;
+		} catch (const std::system_error& e) {
+			return e.code().value() ? e.code().value() : EIO;
 		}
 	};
 
