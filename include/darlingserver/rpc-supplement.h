@@ -13,10 +13,12 @@ extern "C" {
 // in the other clients (one byte; Darwin's ppc ABI gives bool four).
 #ifndef DSERVER_RPC_WIRE_BEGIN
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define DSERVER_RPC_BIG_ENDIAN_CLIENT 1
 #define DSERVER_RPC_WIRE_BEGIN _Pragma("scalar_storage_order little-endian")
 #define DSERVER_RPC_WIRE_END _Pragma("scalar_storage_order default")
 typedef uint8_t dserver_rpc_bool_t;
 #else
+#define DSERVER_RPC_BIG_ENDIAN_CLIENT 0
 #define DSERVER_RPC_WIRE_BEGIN
 #define DSERVER_RPC_WIRE_END
 typedef bool dserver_rpc_bool_t;

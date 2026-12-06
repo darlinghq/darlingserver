@@ -1036,6 +1036,20 @@ def alignment_str_for_type(type):
 def wire_type(type):
 	return 'dserver_rpc_bool_t' if type == 'bool' else type
 
+# The parameters that point to one scalar in the caller's memory, which the server reads or writes in its own byte order,
+# and the bswap builtin for each type. (Arrays, such as the group lists, and buffers are left to the caller.)
+SCALAR_POINTER_SWAPS = {
+	'uint32_t*': '__builtin_bswap32',
+	'int32_t*': '__builtin_bswap32',
+	'uint64_t*': '__builtin_bswap64',
+}
+ARRAY_POINTER_PARAMETERS = ['new_groups', 'old_groups']
+
+def scalar_pointer_swap(param_tuple):
+	if len(param_tuple) < 3 or param_tuple[0] in ARRAY_POINTER_PARAMETERS:
+		return None
+	return SCALAR_POINTER_SWAPS.get(param_tuple[1].strip())
+
 def is_fd(param_tuple):
 	return param_tuple[1] == '@fd'
 
@@ -1100,10 +1114,12 @@ extern "C" {
 // in the other clients (one byte; Darwin's ppc ABI gives bool four).
 #ifndef DSERVER_RPC_WIRE_BEGIN
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define DSERVER_RPC_BIG_ENDIAN_CLIENT 1
 #define DSERVER_RPC_WIRE_BEGIN _Pragma("scalar_storage_order little-endian")
 #define DSERVER_RPC_WIRE_END _Pragma("scalar_storage_order default")
 typedef uint8_t dserver_rpc_bool_t;
 #else
+#define DSERVER_RPC_BIG_ENDIAN_CLIENT 0
 #define DSERVER_RPC_WIRE_BEGIN
 #define DSERVER_RPC_WIRE_END
 typedef bool dserver_rpc_bool_t;
@@ -1704,6 +1720,9 @@ for call in calls:
 			# On recent versions of clang, the compiler will throw out an error if there is
 			# a mismatch with certain integer types.
 			if len(param) > 2:
+				# a pointer goes through uintptr_t: converted directly, GCC sign-extends a 32-bit one
+				if param[1].strip().endswith('*'):
+					val = "(uintptr_t)" + val
 				val = "(" + param[2] + ")" + val
 
 			library_source.write("\t\t\t." + param_name + " = " + val + ",\n")
@@ -1950,7 +1969,23 @@ for call in calls:
 	library_source.write("\t\treturn dserver_rpc_hooks_get_broken_pipe_status();\n")
 	library_source.write("\t}\n\n")
 
-	library_source.write("\treturn dserver_rpc_explicit_" + call_name + "(server_socket")
+	# a big-endian client passes the scalars the server reads or writes through a pointer in the server's byte order
+	swapped = [param for param in call_parameters if scalar_pointer_swap(param)]
+	if len(swapped) > 0:
+		library_source.write("#if DSERVER_RPC_BIG_ENDIAN_CLIENT\n")
+		for param in swapped:
+			param_name = param[0]
+			swap = scalar_pointer_swap(param)
+			base_type = param[1].strip()[:-1]
+			library_source.write("\t" + base_type + " " + param_name + "_wire;\n")
+			library_source.write("\t" + base_type + "* const " + param_name + "_caller = " + param_name + ";\n")
+			library_source.write("\tif (" + param_name + " != NULL) {\n")
+			library_source.write("\t\t" + param_name + "_wire = " + swap + "(*" + param_name + ");\n")
+			library_source.write("\t\t" + param_name + " = &" + param_name + "_wire;\n")
+			library_source.write("\t}\n")
+		library_source.write("#endif\n")
+
+	library_source.write("\tint status = dserver_rpc_explicit_" + call_name + "(server_socket")
 
 	for param in call_parameters:
 		param_name = param[0]
@@ -1967,6 +2002,18 @@ for call in calls:
 		library_source.write(tmp)
 
 	library_source.write(");\n")
+
+	if len(swapped) > 0:
+		library_source.write("#if DSERVER_RPC_BIG_ENDIAN_CLIENT\n")
+		for param in swapped:
+			param_name = param[0]
+			swap = scalar_pointer_swap(param)
+			library_source.write("\tif (" + param_name + "_caller != NULL) {\n")
+			library_source.write("\t\t*" + param_name + "_caller = " + swap + "(" + param_name + "_wire);\n")
+			library_source.write("\t}\n")
+		library_source.write("#endif\n")
+
+	library_source.write("\treturn status;\n")
 
 	library_source.write("};\n\n")
 
