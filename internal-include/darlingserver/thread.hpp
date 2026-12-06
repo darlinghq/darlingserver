@@ -37,6 +37,7 @@
 #include <darlingserver/logging.hpp>
 #include <darlingserver/stack-pool.hpp>
 #include <darlingserver/registry.hpp>
+#include <darlingserver/hw-breakpoints.hpp>
 
 #include <ucontext.h>
 
@@ -97,6 +98,8 @@ namespace DarlingServer {
 		dtape_thread_t* _dtapeThread;
 		// atomic so that exec can reset it while holding only the process lock
 		std::atomic<uintptr_t> _cancelMarkedAddress = 0;
+		// the hardware breakpoints armed through the debug state (thread_set_state)
+		HardwareBreakpoints::ThreadBreakpoints _hwBreakpoints;
 		std::function<void()> _continuationCallback = nullptr;
 		bool _running = false;
 		bool _terminating = false;
@@ -321,6 +324,17 @@ namespace DarlingServer {
 
 		void waitWhileUserSuspended(dserver_rpc_architecture_t callerArchitecture, uintptr_t threadStateAddress, uintptr_t floatStateAddress);
 		void sendSignal(int signal) const;
+
+		/**
+		 * Arms the thread's hardware breakpoints (the debug state's dr0..dr3 and dr7). Returns 0, or a negative errno
+		 * after logging why they could not be armed; the previous ones then stay armed.
+		 */
+		int setHardwareBreakpoints(const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]);
+
+		/**
+		 * Drops the thread's hardware breakpoints, for an exec.
+		 */
+		void clearHardwareBreakpoints();
 
 		/**
 		 * Informs this Thread instance that the thread it was managing has died.

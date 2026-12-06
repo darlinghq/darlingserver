@@ -270,6 +270,8 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 
 	// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
 	_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
+	// a new thread starts with the task-wide debug state, as on XNU (machine_thread_inherit_taskwide)
+	dtape_thread_inherit_debug_state(_dtapeThread);
 	_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
 	_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
 	_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
@@ -1944,6 +1946,30 @@ void DarlingServer::Thread::sendSignal(int signal) const {
 	} else {
 		throw std::system_error(ESRCH, std::generic_category());
 	}
+};
+
+int DarlingServer::Thread::setHardwareBreakpoints(const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]) {
+	bool any = false;
+	for (size_t i = 0; i < DTAPE_HW_BREAKPOINT_COUNT; ++i) {
+		any = any || breakpoints[i].enabled;
+	}
+	if (!any) {
+		// clearing needs no event, and works also where events cannot be opened
+		_hwBreakpoints.clear();
+		return 0;
+	}
+	if (_tid < 0 || isDead()) {
+		return -ESRCH;
+	}
+	int result = _hwBreakpoints.set(_tid, breakpoints);
+	if (result < 0) {
+		threadLog.error() << *this << ": cannot arm hardware breakpoints (watchpoints): " << HardwareBreakpoints::explainFailure(-result) << threadLog.endLog;
+	}
+	return result;
+};
+
+void DarlingServer::Thread::clearHardwareBreakpoints() {
+	_hwBreakpoints.clear();
 };
 
 void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {

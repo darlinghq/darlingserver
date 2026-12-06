@@ -260,6 +260,12 @@ target_compile_definitions(dserver_pthread_cancel_test PRIVATE
 dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc)
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
+target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
+
+# the perf events behind the x86 debug registers
+dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)
+target_include_directories(dserver_hw_breakpoints_test PRIVATE ${root}/duct-tape/include)
+set_tests_properties(darlingserver_hw_breakpoints PROPERTIES TIMEOUT 20)
 
 dserver_host_test(rpc_reply_fd SOURCES ${host}/rpc_reply_fd_test.c ${gen}/rpc/src/rpc.c)
 # rpc.c is included by the test rather than compiled on its own

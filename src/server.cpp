@@ -251,6 +251,10 @@ struct DTapeHooks {
 		return static_cast<DarlingServer::Thread*>(thread_context)->eternalID();
 	};
 
+	static int dtape_hook_thread_set_hw_breakpoints(void* thread_context, const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]) {
+		return static_cast<DarlingServer::Thread*>(thread_context)->setHardwareBreakpoints(breakpoints);
+	};
+
 	static void dtape_hook_current_thread_interrupt_disable(void) {
 		DarlingServer::Thread::interruptDisable();
 	};
@@ -582,6 +586,7 @@ struct DTapeHooks {
 		.thread_send_signal = dtape_hook_thread_send_signal,
 		.thread_context_dispose = dtape_hook_thread_context_dispose,
 		.thread_eternal_id = dtape_hook_thread_eternal_id,
+		.thread_set_hw_breakpoints = dtape_hook_thread_set_hw_breakpoints,
 
 		.current_thread_interrupt_disable = dtape_hook_current_thread_interrupt_disable,
 		.current_thread_interrupt_enable = dtape_hook_current_thread_interrupt_enable,
