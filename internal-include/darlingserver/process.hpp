@@ -64,6 +64,8 @@ namespace DarlingServer {
 			x86_64 = dserver_rpc_architecture_x86_64,
 			ARM32 = dserver_rpc_architecture_arm32,
 			ARM64 = dserver_rpc_architecture_arm64,
+			// a 32-bit big-endian task (run emulated); its messages to the server are little-endian like the others'
+			PPC = dserver_rpc_architecture_ppc,
 		};
 
 		static constexpr const char* architectureToString(Architecture architecture) {
@@ -72,6 +74,7 @@ namespace DarlingServer {
 				case Architecture::x86_64:  return "x86_64";
 				case Architecture::ARM32:   return "ARM32";
 				case Architecture::ARM64:   return "ARM64";
+				case Architecture::PPC:     return "ppc";
 				default: return "Unknown";
 			}
 		}

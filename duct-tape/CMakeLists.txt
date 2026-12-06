@@ -175,6 +175,9 @@ set(MIG_USER_SOURCE_SUFFIX "User.c")
 set(MIG_SERVER_SOURCE_SUFFIX "Server.c")
 set(MIG_SERVER_HEADER_SUFFIX "Server.h")
 set(MIG_NO_XTRACE 1)
+# A big-endian (ppc) task sends message data in its byte order, which the MIG stubs convert as the message's NDR record
+# tells (__NDR_convert__ below): for the other tasks, one compare per message
+set(MIG_CHECK_NDR 1)
 
 mig(xnu/osfmk/UserNotification/UNDReply.defs)
 
@@ -380,6 +383,10 @@ add_library(darlingserver_duct_tape STATIC
 
 set_source_files_properties(pthread/kern_synch.c PROPERTIES
 	COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/pthread"
+)
+
+target_compile_definitions(darlingserver_duct_tape PRIVATE
+	__NDR_convert__=1
 )
 
 target_include_directories(darlingserver_duct_tape PRIVATE
