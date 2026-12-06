@@ -56,7 +56,12 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 
 	if (!thread) {
-		dtape_log_warning_limited("Trying to lock mutex without an active thread!");
+		// this is the intended path for code that runs outside a microthread. the server's main loop does this on each
+		// reply to a server-to-client call (it signals the semaphore the waiting microthread sleeps on, which takes the
+		// semaphore's spin lock, i.e. its waitq's lock, and then the lock of the thread it wakes; spin locks are mutexes here)
+		// and when it checks a Mach port kqchan.
+		// a run of a large application does that millions of times, so this is not reported above debug level.
+		dtape_log_debug("Trying to lock mutex without an active thread!");
 		// if we don't have an active thread, we fall back to using the queue lock (which is a native lock).
 		// note that this means that any microthreads that want to lock the lock will sleep for real!
 		// therefore, callers that try to do this must only lock the lock for short periods
@@ -114,7 +119,7 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 
 	if (!thread) {
-		dtape_log_warning_limited("Trying to lock mutex without an active thread!");
+		dtape_log_debug("Trying to lock mutex without an active thread!");
 		// see lck_mtx_lock()
 		if (libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
 			if (mutex->dtape_owner == 0) {
@@ -151,7 +156,7 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
 	dtape_thread_t* curr_thread = dtape_thread_for_xnu_thread(xcurr_thread);
 
 	if (!curr_thread) {
-		dtape_log_warning_limited("Trying to unlock mutex without an active thread!");
+		dtape_log_debug("Trying to unlock mutex without an active thread!");
 		// see lck_mtx_lock()
 		return libsimple_lock_unlock(&mutex->dtape_queue_lock);
 	}

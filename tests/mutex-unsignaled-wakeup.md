@@ -20,3 +20,8 @@ Before the fix the waiter stayed queued when it was resumed that way, and the
 next turn of the wait loop inserted its link again while it was still on the
 queue, which corrupts the queue. The test fails on that version because the
 waiter is still queued after it has taken the mutex.
+
+The test also runs the lock, try-lock and unlock functions with no current dtape
+thread, as the server's main loop does outside every microthread. Each of the
+4000 calls must take the queue-lock fallback and report only at debug level; a
+warning there fails the test.
