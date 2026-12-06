@@ -254,6 +254,11 @@ void dtape_thread_set_exception_state(dtape_thread_t* thread, const dtape_except
 // The caller's buffers have its build architecture's layout, not the task's under an emulator
 // (x86_64 code in an arm64 task); with no conversion, the state is not transferred.
 static bool dtape_thread_user_state_matches_task(dtape_task_t* task, dserver_rpc_architecture_t caller_architecture) {
+	// The thread and float states of a ppc task are not kept here yet: the caller keeps its own, as when the layouts
+	// differ.
+	if (task->architecture == dserver_rpc_architecture_ppc) {
+		return false;
+	}
 	if (caller_architecture == task->architecture) {
 		return true;
 	}
