@@ -38,6 +38,9 @@
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
 #   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
 #              checks native early completion and controlled notification lifetime ordering.
+#   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
+#              (tests/host/kqchan-send-inc.sh) with the real <source-root>/src/message.cpp and the monitor registry
+#              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
 #   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
@@ -83,6 +86,13 @@ case $test in
 		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
 		$cxx $flags -Wall -Wextra -Werror -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
 			-o "$work/t" "$here/host/monitor_registration_test.cpp" "$root/src/utility.cpp"
+		;;
+	kqchan_send_stall)
+		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
+		sh "$here/host/kqchan-send-inc.sh" "$root" "$work/kqchan_send.inc"
+		$cxx -I"$here/host/kqchan-stubs" $flags -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
+			-DKQCHAN_SEND_INC="\"$work/kqchan_send.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" \
+			"$root/src/message.cpp" "$root/src/utility.cpp" "$here/host/log_stub.cpp"
 		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"

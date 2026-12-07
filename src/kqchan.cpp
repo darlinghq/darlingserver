@@ -5,7 +5,9 @@
 #include <darlingserver/logging.hpp>
 
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <fcntl.h>
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -28,6 +30,15 @@ DarlingServer::Kqchan::Kqchan(std::shared_ptr<DarlingServer::Process> process):
 
 DarlingServer::Kqchan::~Kqchan() {
 	kqchanLog.debug() << *this << ": Destroying kqchan" << kqchanLog.endLog;
+
+	// a channel freed without its peer hanging up (its process died) never reaches _stopMonitoring()
+	if (_retryMonitor) {
+		try {
+			Server::sharedInstance().removeMonitor(_retryMonitor);
+		} catch (const std::exception& e) {
+			kqchanLog.error() << "Failed to remove the send retry monitor of a destroyed kqchan: " << e.what() << kqchanLog.endLog;
+		}
+	}
 };
 
 uintptr_t DarlingServer::Kqchan::_idForProcess() const {
@@ -78,15 +89,11 @@ int DarlingServer::Kqchan::setup() {
 			return;
 		}
 
-		std::unique_lock lock(self->_sendingMutex);
-
 		kqchanLog.debug() << *self << ": Got messages to send, attempting to send them" << kqchanLog.endLog;
 
 		// we probably won't be sending very many messages at once;
 		// we can send all the messages in the same context that they were pushed
-		do {
-			self->_canSend = self->_outbox.sendMany(self->_socket->fd());
-		} while (self->_canSend && !self->_outbox.empty());
+		self->_sendQueued();
 	});
 
 	_monitor = std::make_shared<Monitor>(_socket, Monitor::Event::Readable | Monitor::Event::Writable | Monitor::Event::HangUp, true, false, [weakThis](std::shared_ptr<Monitor> monitor, Monitor::Event event) {
@@ -104,7 +111,7 @@ int DarlingServer::Kqchan::setup() {
 			kqchanLog.debug() << *self << ": Peer hung up their socket; cleaning up monitor and kqchan" << kqchanLog.endLog;
 
 			// stop monitoring the socket (we're not gonna get any more events out of it)
-			Server::sharedInstance().removeMonitor(monitor);
+			self->_stopMonitoring(monitor);
 
 			// and unregister ourselves from the process (if it still exists)
 			// (which means the instance should be freed once we return)
@@ -132,7 +139,7 @@ int DarlingServer::Kqchan::setup() {
 				// must not take down the whole server: drop the channel as if the peer had hung up
 				kqchanLog.error() << *self << ": Failed to process incoming messages (" << e.what() << "); closing the kqchan" << kqchanLog.endLog;
 
-				Server::sharedInstance().removeMonitor(monitor);
+				self->_stopMonitoring(monitor);
 
 				if (auto process = self->_process.lock()) {
 					process->unregisterKqchan(self);
@@ -146,18 +153,101 @@ int DarlingServer::Kqchan::setup() {
 			// we can now send messages again;
 			// send as many messages as we can
 
-			std::unique_lock lock(self->_sendingMutex);
-
 			kqchanLog.debug() << *self << ": socket is now writable; sending all pending outgoing messages" << kqchanLog.endLog;
-			do {
-				self->_canSend = self->_outbox.sendMany(self->_socket->fd());
-			} while (self->_canSend  && !self->_outbox.empty());
+			self->_sendQueued();
 		}
 	});
 
 	DarlingServer::Server::sharedInstance().addMonitor(_monitor);
 
 	return fds[1];
+};
+
+void DarlingServer::Kqchan::_sendQueued() {
+	std::unique_lock lock(_sendingMutex);
+
+	do {
+		_canSend = _outbox.sendMany(_socket->fd());
+	} while (_canSend && !_outbox.empty());
+
+	int retryMs = _outbox.retryTimeoutMs();
+
+	if (retryMs >= 0) {
+		try {
+			_armSendRetry(retryMs);
+		} catch (const std::exception& e) {
+			// nothing else wakes us for these errors; the next message pushed or writable event still sends the outbox
+			kqchanLog.error() << *this << ": Cannot arm the send retry timer (" << e.what() << "); queued messages wait for the next send" << kqchanLog.endLog;
+		}
+	}
+};
+
+// the caller holds _sendingMutex
+void DarlingServer::Kqchan::_armSendRetry(int milliseconds) {
+	if (_monitoringStopped) {
+		// the peer is gone or the channel was closed; nobody needs the rest of the outbox
+		return;
+	}
+
+	if (!_retryTimer) {
+		int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+
+		if (fd < 0) {
+			throw std::system_error(errno, std::generic_category(), "Failed to create the send retry timer");
+		}
+
+		auto timer = std::make_shared<FD>(fd);
+		std::weak_ptr<Kqchan> weakThis = sharedFromRoot();
+
+		auto monitor = std::make_shared<Monitor>(timer, Monitor::Event::Readable, false, false, [weakThis](std::shared_ptr<Monitor> timerMonitor, Monitor::Event event) {
+			auto self = weakThis.lock();
+
+			if (!self) {
+				return;
+			}
+
+			// clear the expiration so the level-triggered monitor stops firing
+			uint64_t expirations;
+			if (read(timerMonitor->fd()->fd(), &expirations, sizeof(expirations)) < 0 && errno != EAGAIN) {
+				kqchanLog.error() << *self << ": Failed to read the send retry timer: " << strerror(errno) << kqchanLog.endLog;
+			}
+
+			kqchanLog.debug() << *self << ": send retry timer expired; sending the outbox again" << kqchanLog.endLog;
+			self->_sendQueued();
+		});
+
+		Server::sharedInstance().addMonitor(monitor);
+
+		_retryTimer = std::move(timer);
+		_retryMonitor = std::move(monitor);
+	}
+
+	// a zero delay would disarm the timer instead of firing it
+	milliseconds = std::max(milliseconds, 1);
+
+	struct itimerspec spec = {};
+	spec.it_value.tv_sec = milliseconds / 1000;
+	spec.it_value.tv_nsec = (milliseconds % 1000) * 1000000L;
+
+	if (timerfd_settime(_retryTimer->fd(), 0, &spec, NULL) < 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to arm the send retry timer");
+	}
+};
+
+void DarlingServer::Kqchan::_stopMonitoring(std::shared_ptr<Monitor> socketMonitor) {
+	std::shared_ptr<Monitor> retryMonitor;
+
+	{
+		std::unique_lock lock(_sendingMutex);
+		_monitoringStopped = true;
+		retryMonitor = std::move(_retryMonitor);
+	}
+
+	Server::sharedInstance().removeMonitor(socketMonitor);
+
+	if (retryMonitor) {
+		Server::sharedInstance().removeMonitor(retryMonitor);
+	}
 };
 
 void DarlingServer::Kqchan::_sendNotification() {
