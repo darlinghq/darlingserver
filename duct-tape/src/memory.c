@@ -74,6 +74,9 @@ int ftruncate(int fd, off_t length);
 // A descriptor leaves the tree when its last reference is dropped, under the same lock as lookups.
 static dtape_mutex_t dtape_descriptor_identity_lock;
 
+// the fewest shared entries a map has before an insert checks all of them
+#define DTAPE_SHARED_ENTRY_SWEEP_MIN 64
+
 static int dtape_map_shared_descriptor_compare(dtape_map_shared_descriptor_t* first, dtape_map_shared_descriptor_t* second) {
 	if (first->device != second->device) {
 		return first->device < second->device ? -1 : 1;
@@ -130,6 +133,9 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
 
 	RB_INIT(&map->shared_entries);
 	dtape_mutex_init(&map->shared_entry_lock);
+	map->shared_entry_serial = 0;
+	map->shared_entry_count = 0;
+	map->shared_entry_sweep_at = DTAPE_SHARED_ENTRY_SWEEP_MIN;
 
 	return map;
 };
@@ -218,14 +224,150 @@ static void dtape_map_shared_entry_destroy(dtape_map_shared_entry_t* shared_entr
 	free(shared_entry);
 };
 
+// whether the task maps the descriptor's object anywhere in the given range.
+// The object of a descriptor without an identity can't be told apart from other memory, so it counts as mapped.
+static bool dtape_map_shared_object_mapped(dtape_map_t* map, uint64_t address, uint64_t size, dtape_map_shared_descriptor_t* descriptor) {
+	const uint64_t end = address + size;
+	dtape_memory_region_info_t region_info;
+
+	if (!descriptor->identified) {
+		return true;
+	}
+
+	while (address < end) {
+		uint64_t region_end;
+
+		if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, address, &region_info)) {
+			// nothing is mapped at the address; go on with the next region
+			uintptr_t next = dtape_hooks->task_get_next_region(map->dtape_task->context, address);
+			if (next <= address || next >= end) {
+				return false;
+			}
+			address = next;
+			continue;
+		}
+
+		if (region_info.shared && region_info.device == descriptor->device && region_info.inode == descriptor->inode) {
+			return true;
+		}
+
+		region_end = region_info.start_address + region_info.page_count * sysconf(_SC_PAGESIZE);
+		if (region_end <= address) {
+			// not a region that contains the address; don't guess
+			return true;
+		}
+		address = region_end;
+	}
+
+	return false;
+};
+
+/**
+ * Drops the shared entries that overlap the given range and whose object the task no longer maps anywhere in the entry's range.
+ *
+ * The server is not told when a task unmaps a shared entry (or maps something else over it), so such an entry would
+ * otherwise keep its object (and the memfd behind it) until the task dies, and a later remap or memory entry of new memory
+ * at the same address would share the old object instead of the task's memory.
+ */
+static void dtape_map_sweep_shared_entries(dtape_map_t* map, uint64_t address, uint64_t size) {
+	typedef struct {
+		uint64_t address;
+		uint64_t size;
+		uint64_t serial;
+		dtape_map_shared_descriptor_t* descriptor;
+		bool mapped;
+	} candidate_t;
+	const uint64_t end = (size > UINT64_MAX - address) ? UINT64_MAX : address + size;
+	dtape_map_shared_entry_t* entry;
+	candidate_t* candidates;
+	size_t count = 0;
+
+	// the task's memory is looked up without holding the lock (a lookup may block), so note the entries first...
+	dtape_mutex_lock(&map->shared_entry_lock);
+	if (map->shared_entry_count == 0) {
+		dtape_mutex_unlock(&map->shared_entry_lock);
+		return;
+	}
+	candidates = malloc(map->shared_entry_count * sizeof(*candidates));
+	if (!candidates) {
+		dtape_mutex_unlock(&map->shared_entry_lock);
+		return;
+	}
+	RB_FOREACH(entry, dtape_map_shared_entry_head, &map->shared_entries) {
+		if (count == map->shared_entry_count) {
+			break;
+		}
+		if (entry->address + entry->size <= address || entry->address >= end) {
+			continue;
+		}
+		candidates[count++] = (candidate_t) { entry->address, entry->size, entry->serial, entry->descriptor, true };
+		dtape_map_shared_descriptor_retain(entry->descriptor);
+	}
+	dtape_mutex_unlock(&map->shared_entry_lock);
+
+	for (size_t i = 0; i < count; ++i) {
+		candidates[i].mapped = dtape_map_shared_object_mapped(map, candidates[i].address, candidates[i].size, candidates[i].descriptor);
+	}
+
+	// ...and drop the unmapped ones that are still there
+	dtape_mutex_lock(&map->shared_entry_lock);
+	for (size_t i = 0; i < count; ++i) {
+		dtape_map_shared_entry_t key;
+
+		if (candidates[i].mapped) {
+			continue;
+		}
+		key.address = candidates[i].address;
+		entry = RB_FIND(dtape_map_shared_entry_head, &map->shared_entries, &key);
+		if (entry && entry->serial == candidates[i].serial) {
+			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+			--map->shared_entry_count;
+			dtape_map_shared_entry_destroy(entry);
+		}
+	}
+	dtape_mutex_unlock(&map->shared_entry_lock);
+
+	for (size_t i = 0; i < count; ++i) {
+		dtape_map_shared_descriptor_release(candidates[i].descriptor);
+	}
+	free(candidates);
+};
+
 static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
-	RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	dtape_map_shared_entry_t* replaced;
+
+	shared_entry->serial = map->shared_entry_serial++;
+	replaced = RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	if (replaced) {
+		// the task mapped the new entry's object over the one that was mapped at this address
+		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, replaced);
+		dtape_map_shared_entry_destroy(replaced);
+		RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	} else {
+		++map->shared_entry_count;
+	}
 };
 
 static void dtape_map_insert_shared_entry(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
+	bool sweep;
+
 	dtape_mutex_lock(&map->shared_entry_lock);
 	dtape_map_insert_shared_entry_locked(map, shared_entry);
+	sweep = map->shared_entry_count >= map->shared_entry_sweep_at;
 	dtape_mutex_unlock(&map->shared_entry_lock);
+
+	if (sweep) {
+		// Each time the count doubles, every entry is checked, so the entries the task no longer maps are dropped
+		// with an amount of work proportional to the number of inserts.
+		dtape_map_sweep_shared_entries(map, 0, UINT64_MAX);
+
+		dtape_mutex_lock(&map->shared_entry_lock);
+		map->shared_entry_sweep_at = map->shared_entry_count * 2;
+		if (map->shared_entry_sweep_at < DTAPE_SHARED_ENTRY_SWEEP_MIN) {
+			map->shared_entry_sweep_at = DTAPE_SHARED_ENTRY_SWEEP_MIN;
+		}
+		dtape_mutex_unlock(&map->shared_entry_lock);
+	}
 };
 
 /**
@@ -259,9 +401,6 @@ static size_t dtape_map_find_shared_entries_locked(dtape_map_t* map, uint64_t ad
 	return count;
 };
 
-// TODO: we should have the process inform us when it unmaps a shared entry that we remapped;
-//       right now, we only close the memfd when the process dies (so the memory is potentially in-use needlessly).
-
 void dtape_vm_map_destroy(vm_map_t map) {
 	if (os_ref_release(&map->map_refcnt) != 0) {
 		panic("VM map still in-use at destruction");
@@ -275,6 +414,7 @@ void dtape_vm_map_destroy(vm_map_t map) {
 		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
 		dtape_map_shared_entry_destroy(entry);
 	}
+	map->shared_entry_count = 0;
 	dtape_mutex_unlock(&map->shared_entry_lock);
 
 	free(map);
@@ -869,6 +1009,7 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 			dtape_map_shared_entry_t* existing[8];
 			size_t existing_count;
 
+			dtape_map_sweep_shared_entries(target_map, map_start, map_size);
 			dtape_mutex_lock(&target_map->shared_entry_lock);
 			existing_count = dtape_map_find_shared_entries_locked(target_map, map_start, map_size, existing, sizeof(existing) / sizeof(*existing));
 			for (size_t i = 0; i < existing_count; ++i) {
@@ -1786,8 +1927,10 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 	dtape_map_shared_entry_t* src_existing_entries[8];
 	size_t src_existing_entry_count = 0;
 
-	uintptr_t end_memaddr = mach_vm_round_page(memory_address + size);
-	uintptr_t start_memaddr = mach_vm_trunc_page(memory_address);
+	// the task's pages are the host's (the map's page size), which on arm64 can be smaller than XNU's (PAGE_SIZE):
+	// rounding to XNU's would share, and replace, the task's neighbouring pages as well
+	uintptr_t end_memaddr = vm_map_round_page(memory_address + size, VM_MAP_PAGE_MASK(src_map));
+	uintptr_t start_memaddr = vm_map_trunc_page(memory_address, VM_MAP_PAGE_MASK(src_map));
 	size_t map_size = end_memaddr - start_memaddr;
 
 	if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, memory_address, &region_info)) {
@@ -1808,6 +1951,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 		vm_prot |= VM_PROT_EXECUTE;
 	}
 
+	dtape_map_sweep_shared_entries(src_map, start_memaddr, map_size);
 	dtape_mutex_lock(&src_map->shared_entry_lock);
 
 	src_existing_entry_count = dtape_map_find_shared_entries_locked(src_map, start_memaddr, map_size, src_existing_entries, sizeof(src_existing_entries) / sizeof(*src_existing_entries));
@@ -1886,7 +2030,7 @@ src_setup_done:
 		vm_map_address_t req_addr = 0;
 		if (!(flags & VM_FLAGS_ANYWHERE)) {
 			target_flags |= dtape_memory_flag_fixed;
-			req_addr = mach_vm_trunc_page(*address);
+			req_addr = vm_map_trunc_page(*address, VM_MAP_PAGE_MASK(target_map));
 			if (flags & VM_FLAGS_OVERWRITE) {
 				target_flags |= dtape_memory_flag_overwrite;
 			}
