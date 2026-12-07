@@ -30,6 +30,8 @@ typedef struct dtape_map_shared_entry {
 	uint64_t size;
 	uint64_t page_offset;
 	dtape_map_shared_descriptor_t* descriptor;
+	// tells this entry apart from a later one at the same address
+	uint64_t serial;
 } dtape_map_shared_entry_t;
 
 typedef RB_HEAD(dtape_map_shared_entry_head, dtape_map_shared_entry) dtape_map_shared_entry_head_t;
@@ -41,6 +43,10 @@ struct _vm_map {
 	struct dtape_task* dtape_task;
 	dtape_map_shared_entry_head_t shared_entries;
 	dtape_mutex_t shared_entry_lock;
+	uint64_t shared_entry_serial;
+	size_t shared_entry_count;
+	// an insert that brings the count to this checks every entry (see dtape_map_insert_shared_entry())
+	size_t shared_entry_sweep_at;
 };
 
 typedef struct _vm_map dtape_map_t;

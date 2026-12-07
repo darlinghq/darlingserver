@@ -34,12 +34,15 @@ cat >"$work/harness.c" <<'C'
 #define KERN_SUCCESS 0
 #define KERN_FAILURE 5
 #define KERN_RESOURCE_SHORTAGE 6
+#define KERN_NO_SPACE 3
+#define KERN_NOT_SUPPORTED 46
 #define VM_PROT_NONE 0
 #define VM_PROT_READ 1
 #define VM_PROT_WRITE 2
 #define VM_PROT_EXECUTE 4
 #define VM_PROT_ALL 7
 #define VM_FLAGS_ANYWHERE 0x0001
+#define VM_FLAGS_OVERWRITE 0x4000
 #define VM_FLAGS_RETURN_DATA_ADDR 0x100000
 typedef int kern_return_t, vm_prot_t;
 typedef unsigned int vm_inherit_t;
@@ -62,6 +65,10 @@ static void dtape_mutex_unlock(int* m) { (void)m; }
 static uint64_t page_size(void) { return (uint64_t)sysconf(_SC_PAGESIZE); }
 #define mach_vm_round_page(x) (((x) + page_size() - 1) & ~(page_size() - 1))
 #define mach_vm_trunc_page(x) ((x) & ~(page_size() - 1))
+/* duct-tape's maps have the host's page size */
+#define VM_MAP_PAGE_MASK(map) (page_size() - 1)
+#define vm_map_round_page(x, mask) (((x) + (mask)) & ~(mask))
+#define vm_map_trunc_page(x, mask) ((x) & ~(mask))
 static uint64_t dtape_byte_count_to_page_count_round_up(uint64_t bytes) { return (bytes + page_size() - 1) / page_size(); }
 
 static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int memfd, uint64_t size) {
@@ -129,7 +136,11 @@ static kern_return_t copyinmap(vm_map_t map, uintptr_t from, void* to, size_t le
     memcpy(to, (void*)from, length);
     return KERN_SUCCESS;
 }
+/* Dropping entries the task no longer maps is tested by remap-record-sweep.sh. */
+static __attribute__((unused)) void dtape_map_sweep_shared_entries(dtape_map_t* map, uint64_t address, uint64_t size) { (void)map; (void)address; (void)size; }
 #define dtape_log_error(...) fprintf(stderr, __VA_ARGS__)
+/* In darlingserver this logs and the call goes on. */
+#define dtape_stub_safe(...) fprintf(stderr, "%s: dtape_stub_safe\n", __func__)
 /* In darlingserver this logs and reaches __builtin_unreachable(): the server dies. */
 #define dtape_stub_unsafe(...) (fprintf(stderr, "FAIL: %s reaches dtape_stub_unsafe (server abort)\n", __func__), exit(1))
 C
