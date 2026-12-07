@@ -820,7 +820,8 @@ void DarlingServer::Server::start() {
 				try {
 					call = DarlingServer::Call::callFromMessage(std::move(*msg));
 				} catch (const std::exception& e) {
-					serverLog.warning() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
+					static uint64_t dropped = 0;
+					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
 					continue;
 				}
 				if (call) {
@@ -877,7 +878,24 @@ void DarlingServer::Server::start() {
 			}
 		}
 
-		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : -1);
+		// While the main loop believes the socket is full it waits for an EPOLLOUT edge, which is not promised after
+		// ENOBUFS or ENOMEM, and can be missed when another thread sends the queued replies and the loop is left with
+		// _canWrite false and the eventfd disarmed. A short timer bounds both; it only runs while _canWrite is false.
+		static constexpr int unwritableRetryMs = 10;
+		int sendRetryMs = _outbox.retryTimeoutMs();
+		if (sendRetryMs < 0 && !_canWrite) {
+			sendRetryMs = unwritableRetryMs;
+		}
+
+		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
+
+		if (!spinning && sendRetryMs >= 0) {
+			// retry on every wake-up, not only on a timeout: other events can come more often than the retry time
+			_canWrite = true;
+			if (ret == 0) {
+				continue;
+			}
+		}
 
 		if (ret == 0 && spinning) {
 			// about 0.4 us between looks on x86: fewer syscalls, and the core's other hardware thread (often the
