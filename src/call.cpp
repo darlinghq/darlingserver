@@ -627,6 +627,38 @@ void DarlingServer::Call::StoppedAtStart::processCall() {
 	_sendReply(code, stopped);
 };
 
+void DarlingServer::Call::TakeSigexcStop::processCall() {
+	int code = 0;
+	int32_t signal = 0;
+
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		auto targetProcess = *maybeTargetProcess;
+		std::shared_ptr<Process> caller;
+
+		if (auto thread = _thread.lock()) {
+			caller = thread->process();
+		}
+
+		if (caller && caller == targetProcess->tracerProcess()) {
+			int bsdSignal = 0;
+			std::shared_lock lock(targetProcess->_rwlock);
+
+			// a process that is being torn down has no task any more
+			if (!targetProcess->_dtapeTask) {
+				code = -ESRCH;
+			} else if (dtape_task_take_sigexc_stop(targetProcess->_dtapeTask, &bsdSignal)) {
+				signal = bsdSignal;
+			}
+		} else {
+			code = -EPERM;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, signal);
+};
+
 void DarlingServer::Call::GetTracer::processCall() {
 	int code = 0;
 	int32_t tracer = 0;

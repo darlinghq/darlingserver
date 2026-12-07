@@ -129,6 +129,11 @@ void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t len
 void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
 bool dtape_task_try_resume(dtape_task_t* task);
+/**
+ * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
+ * Returns true at most once per stop and sets *bsd_signal_number to the signal.
+ */
+bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
 
 /**
  * Invoked when a timer armed by an earlier call to the timer_arm hook expires.
