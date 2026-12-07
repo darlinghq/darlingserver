@@ -1605,8 +1605,10 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 
 	int prot = 0;
 
-	uintptr_t end_memaddr = mach_vm_round_page(start + size);
-	uintptr_t start_memaddr = mach_vm_trunc_page(start);
+	// the task's pages are the host's (the map's page size), which on arm64 can be smaller than XNU's (PAGE_SIZE):
+	// rounding to XNU's would change the protection of the task's neighbouring pages as well
+	uintptr_t end_memaddr = vm_map_round_page(start + size, VM_MAP_PAGE_MASK(map));
+	uintptr_t start_memaddr = vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map));
 	size_t protect_size = end_memaddr - start_memaddr;
 
 	if (new_protection & VM_PROT_READ) {
