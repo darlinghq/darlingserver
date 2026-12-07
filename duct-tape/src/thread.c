@@ -545,6 +545,14 @@ void dtape_thread_inherit_debug_state(dtape_thread_t* thread) {
 };
 #endif
 
+// delivers a signal to the task's exception handler as EXC_SOFTWARE and waits for the reply; the task counts as stopped
+// meanwhile, which wait4(2) of its debugger reports (see dtape_task_take_sigexc_stop())
+static void signal_exception(dtape_task_t* task, mach_exception_data_type_t* codes) {
+	dtape_task_sigexc_stop_begin(task, (int)codes[1]);
+	bsd_exception(EXC_SOFTWARE, codes, 2);
+	dtape_task_sigexc_stop_end(task);
+};
+
 void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, int linux_signal_number, int code, uintptr_t signal_address) {
 	mach_exception_data_type_t codes[EXCEPTION_CODE_MAX] = { 0, 0 };
 	dtape_task_t* task = dtape_task_for_thread(thread);
@@ -560,7 +568,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 		if (task->has_sigexc) {
 			codes[0] = EXC_SOFT_SIGNAL;
 			codes[1] = bsd_signal_number;
-			bsd_exception(EXC_SOFTWARE, codes, 2);
+			signal_exception(task, codes);
 		} else {
 			dtape_hooks->thread_set_pending_signal(thread->context, bsd_signal_number);
 		}
@@ -640,7 +648,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 				if (codes[0] == 0)
 					codes[0] = EXC_SOFT_SIGNAL;
 				codes[1] = bsd_signal_number;
-				bsd_exception(EXC_SOFTWARE, codes, 2);
+				signal_exception(task, codes);
 			} else {
 				dtape_hooks->thread_set_pending_signal(thread->context, bsd_signal_number);
 			}
