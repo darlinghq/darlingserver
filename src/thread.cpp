@@ -1322,16 +1322,27 @@ bool DarlingServer::Thread::_s2cPin(bool evenIfDead) {
 };
 
 void DarlingServer::Thread::_s2cUnpin() {
+	std::vector<dtape_semaphore_t*> detached;
 	std::array<dtape_semaphore_t*, 4> semaphores {};
 	{
 		std::unique_lock lock(_rwlock);
-		if (--_s2cPins > 0 || !_s2cRetired) {
+		if (--_s2cPins > 0) {
 			return;
 		}
-		semaphores = { std::exchange(_s2cPerformSempahore, nullptr), std::exchange(_s2cReplySempahore, nullptr),
-			std::exchange(_s2cInterruptEnterSemaphore, nullptr), std::exchange(_s2cInterruptExitSemaphore, nullptr) };
+		// an exec detached these from the thread while we were pinned (see `Process::notifyCheckin()`); the wake that
+		// was mid-signal (or the call that was running) is done now, so nothing is using them
+		detached.swap(_s2cDetachedSemaphores);
+		if (_s2cRetired) {
+			semaphores = { std::exchange(_s2cPerformSempahore, nullptr), std::exchange(_s2cReplySempahore, nullptr),
+				std::exchange(_s2cInterruptEnterSemaphore, nullptr), std::exchange(_s2cInterruptExitSemaphore, nullptr) };
+		}
 	}
 	for (auto semaphore: semaphores) {
+		if (semaphore) {
+			dtape_semaphore_destroy(semaphore);
+		}
+	}
+	for (auto semaphore: detached) {
 		if (semaphore) {
 			dtape_semaphore_destroy(semaphore);
 		}
@@ -1352,15 +1363,21 @@ void DarlingServer::Thread::_s2cWakeForDeath() {
 	if (!_s2cPin(true)) {
 		return;
 	}
-	// threads the server starts itself (the waiter of a port set kqchan, for one) have no S2C semaphores
-	if (_s2cPerformSempahore) {
-		dtape_semaphore_up(_s2cPerformSempahore);
+	// A thread the server starts itself (the waiter of a port set kqchan, for one) has no S2C semaphores, and the exec
+	// path replaces the main thread's (process.cpp). Take the pointers under the lock that path swaps them under; the
+	// pin taken above keeps them alive through the signals below, because an exec leaves the semaphores it replaced to
+	// the last unpin to destroy (see `_s2cUnpin()`).
+	// The lock is not held across `dtape_semaphore_up()`: a signal wakes a waiter of that semaphore and resumes its
+	// microthread, and `Thread::resume()` takes this same lock.
+	std::array<dtape_semaphore_t*, 3> semaphores {};
+	{
+		std::unique_lock lock(_rwlock);
+		semaphores = { _s2cPerformSempahore, _s2cInterruptEnterSemaphore, _s2cReplySempahore };
 	}
-	if (_s2cInterruptEnterSemaphore) {
-		dtape_semaphore_up(_s2cInterruptEnterSemaphore);
-	}
-	if (_s2cReplySempahore) {
-		dtape_semaphore_up(_s2cReplySempahore);
+	for (auto semaphore: semaphores) {
+		if (semaphore) {
+			dtape_semaphore_up(semaphore);
+		}
 	}
 	_s2cUnpin();
 };

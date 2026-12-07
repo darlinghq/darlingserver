@@ -153,6 +153,9 @@ namespace DarlingServer {
 		size_t _s2cPins = 0;
 		// the thread was released: its S2C semaphores are destroyed when the last pin goes; guarded by `_rwlock`
 		bool _s2cRetired = false;
+		// S2C semaphores an exec detached from this thread (`Process::notifyCheckin()`); a wake or a call that held the
+		// thread pinned may still signal them, so the last unpin destroys them (see `_s2cUnpin()`); guarded by `_rwlock`
+		std::vector<dtape_semaphore_t*> _s2cDetachedSemaphores;
 		bool _deferReplyForS2C = false;
 		std::optional<Message> _deferredReply = std::nullopt;
 
