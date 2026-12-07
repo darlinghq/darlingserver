@@ -54,6 +54,10 @@ static void bsd_exception(exception_type_t exception, mach_exception_data_type_t
 	exception_triage_thread(exception, codes, count, NULL);
 }
 
+// the stop a debugger's wait4() reports while a signal exception is handled; no case here raises one
+static void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) { (void)task; (void)bsd_signal_number; }
+static void dtape_task_sigexc_stop_end(dtape_task_t* task) { (void)task; }
+
 static int pending_signal;
 static void set_pending_signal(void* context, int signal) { (void)context; pending_signal = signal; }
 
