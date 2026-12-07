@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <sys/types.h>
 
 #include <libsimple/lock.h>
 #include <darlingserver/rpc.internal.h>
@@ -17,6 +18,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+struct proc;
 
 void dtape_init(const dtape_hooks_t* hooks);
 void dtape_init_in_thread(void);
@@ -128,12 +131,27 @@ void dtape_task_dying(dtape_task_t* task);
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
 void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
+void dtape_task_set_executable_path(dtape_task_t* task, const char* path);
 bool dtape_task_try_resume(dtape_task_t* task);
 /**
  * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
  * Returns true at most once per stop and sets *bsd_signal_number to the signal.
  */
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
+
+/**
+ * Looks up a live process by its PID.
+ *
+ * Returns NULL if no such process is currently tracked.
+ */
+struct proc* dtape_proc_find(pid_t pid);
+
+/**
+ * Calls @p cb for each live process while holding the process list lock.
+ *
+ * Iteration stops as soon as @p cb returns false.
+ */
+void dtape_proc_iterate(bool (*cb)(struct proc* proc, void* ctx), void* ctx);
 
 /**
  * Invoked when a timer armed by an earlier call to the timer_arm hook expires.

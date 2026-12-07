@@ -9,6 +9,8 @@
 
 typedef struct dtape_task dtape_task_t;
 
+struct proc;
+
 struct proc_ident {
 	dtape_eternal_id_t eid;
 };
@@ -18,7 +20,7 @@ struct dtape_task {
 	uint32_t saved_pid;
 	dserver_rpc_architecture_t architecture;
 	bool has_sigexc;
-	void* p_pthhash;
+	struct proc* bsd_proc;
 	uint64_t dyld_info_addr;
 	uint64_t dyld_info_length;
 	dtape_mutex_t dyld_info_lock;
@@ -52,6 +54,8 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 	}
 	return (dtape_task_t*)((char*)xnu_task - offsetof(dtape_task_t, xnu_task));
 };
+
+dtape_task_t* dtape_task_for_proc(struct proc* proc);
 
 void dtape_task_init(void);
 

@@ -79,7 +79,7 @@ void dtape_psynch_init(void) {
 // therefore, we can actually give it any context we like for those pointers. we just use our duct-taped task and thread structures.
 
 struct proc* current_proc(void) {
-	return (void*)dtape_task_for_xnu_task(current_task());
+	return dtape_task_for_xnu_task(current_task())->bsd_proc;
 };
 
 struct uthread* current_uthread(void) {
@@ -87,8 +87,7 @@ struct uthread* current_uthread(void) {
 };
 
 int proc_pid(proc_t proc) {
-	dtape_task_t* task = (void*)proc;
-	return task->saved_pid;
+	return proc->p_pid;
 };
 
 __attribute__((noreturn))
@@ -120,7 +119,7 @@ __attribute__((noreturn))
 static void
 _sleep_continue( __unused void *parameter, wait_result_t wresult)
 {
-	dtape_task_t* p = (void*)current_proc();
+	dtape_task_t* p = dtape_task_for_proc(current_proc());
 	thread_t self  = current_thread();
 	dtape_thread_t* ut;
 	int sig, catch;
@@ -242,7 +241,7 @@ _sleep(
 
 	ut = get_bsdthread_info(self);
 
-	p = (dtape_task_t*)current_proc();
+	p = dtape_task_for_proc(current_proc());
 
 	if (pri & PCATCH) {
 		catch = THREAD_ABORTSAFE;
@@ -574,13 +573,11 @@ static uint32_t shim_get_task_threadmax(void) {
 };
 
 static void* shim_proc_get_pthhash(struct proc* proc) {
-	dtape_task_t* task = (void*)proc;
-	return task->p_pthhash;
+	return proc->p_pthhash;
 };
 
 static void shim_proc_set_pthhash(struct proc* proc, void* ptr) {
-	dtape_task_t* task = (void*)proc;
-	task->p_pthhash = ptr;
+	proc->p_pthhash = ptr;
 };
 
 //
@@ -746,11 +743,11 @@ static const struct pthread_callbacks_s pthread_kern_real = {
 pthread_callbacks_t pthread_kern = &pthread_kern_real;
 
 void dtape_psynch_task_init(dtape_task_t* task) {
-	_pth_proc_hashinit((void*)task);
+	_pth_proc_hashinit(task->bsd_proc);
 };
 
 void dtape_psynch_task_destroy(dtape_task_t* task) {
-	_pth_proc_hashdelete((void*)task);
+	_pth_proc_hashdelete(task->bsd_proc);
 };
 
 void dtape_psynch_thread_init(dtape_thread_t* thread) {

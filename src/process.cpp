@@ -1332,6 +1332,9 @@ std::string DarlingServer::Process::executablePath() const {
 void DarlingServer::Process::setExecutablePath(std::string path) {
 	std::unique_lock lock(_rwlock);
 	_executablePath = std::move(path);
+	if (_dtapeTask) {
+		dtape_task_set_executable_path(_dtapeTask, _executablePath.c_str());
+	}
 };
 
 std::array<uint8_t, 16> DarlingServer::Process::executableUuid() const {
