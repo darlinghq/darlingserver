@@ -26,10 +26,10 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-// A program does not see the x86 debug registers on Linux; a perf hardware breakpoint event per slot programs one for
-// it. The kernel arms it while the thread runs in user mode and reports a hit with a SIGTRAP to that thread, whose
-// si_code is TRAP_PERF and whose si_addr is the event's address (the slot's address rounded down to its length, as
-// the event needs it to be aligned).
+// A program does not see the x86 or arm64 debug registers on Linux; a perf hardware breakpoint event per slot programs
+// one for it. The kernel arms it while the thread runs in user mode and reports a hit with a SIGTRAP to that thread,
+// whose si_code is TRAP_PERF and whose si_addr is the event's address (on x86 the slot's address rounded down to its
+// length, as the event needs it to be aligned; on arm64 the slot's address).
 
 bool DarlingServer::HardwareBreakpoints::describe(const dtape_hw_breakpoint_t& slot, struct perf_event_attr& attr) {
 	memset(&attr, 0, sizeof(attr));
@@ -50,8 +50,13 @@ bool DarlingServer::HardwareBreakpoints::describe(const dtape_hw_breakpoint_t& s
 	switch (slot.condition) {
 		case dtape_hw_breakpoint_execute:
 			attr.bp_type = HW_BREAKPOINT_X;
+#if __aarch64__
+			// an A64 instruction
+			attr.bp_len = HW_BREAKPOINT_LEN_4;
+#else
 			// the kernel wants the size of a long for an instruction breakpoint
 			attr.bp_len = sizeof(long);
+#endif
 			attr.bp_addr = slot.address;
 			return true;
 		case dtape_hw_breakpoint_write:
@@ -60,9 +65,25 @@ bool DarlingServer::HardwareBreakpoints::describe(const dtape_hw_breakpoint_t& s
 		case dtape_hw_breakpoint_read_write:
 			attr.bp_type = HW_BREAKPOINT_RW;
 			break;
+#if __aarch64__
+		case dtape_hw_breakpoint_read:
+			attr.bp_type = HW_BREAKPOINT_R;
+			break;
+#endif
 		default:
 			return false;
 	}
+
+#if __aarch64__
+	// an arm64 watchpoint covers any run of 1 to 8 bytes of one doubleword (DBGWCR's byte address select), which the
+	// kernel builds from the exact address and the length (HW_BREAKPOINT_LEN_n is n)
+	if (slot.length < 1 || slot.length > 8 || (slot.address & 7) + slot.length > 8) {
+		return false;
+	}
+	attr.bp_len = slot.length;
+	attr.bp_addr = slot.address;
+	return true;
+#endif
 
 	switch (slot.length) {
 		case 1: attr.bp_len = HW_BREAKPOINT_LEN_1; break;
@@ -157,8 +178,8 @@ int DarlingServer::HardwareBreakpoints::ThreadBreakpoints::set(pid_t tid, const 
 			return error;
 		}
 
-		// the CPU has as many debug registers as there are slots: a slot that changes from one breakpoint to another
-		// while the others are in use needs its old event closed first
+		// the CPU's debug registers are all in use (on x86 it has as many as there are slots): a slot that changes from
+		// one breakpoint to another while the others are in use needs its old event closed first
 		std::array<dtape_hw_breakpoint_t, DTAPE_HW_BREAKPOINT_COUNT> old = _slots;
 		for (size_t i = 0; i < DTAPE_HW_BREAKPOINT_COUNT; ++i) {
 			if (!sameSlot(slots[i], _slots[i]) && _fds[i] >= 0) {

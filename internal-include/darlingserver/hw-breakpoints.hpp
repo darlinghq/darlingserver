@@ -55,10 +55,12 @@ namespace DarlingServer {
 		private:
 			std::mutex _lock;
 			std::array<dtape_hw_breakpoint_t, DTAPE_HW_BREAKPOINT_COUNT> _slots {};
-			std::array<int, DTAPE_HW_BREAKPOINT_COUNT> _fds { -1, -1, -1, -1 };
+			std::array<int, DTAPE_HW_BREAKPOINT_COUNT> _fds;
 
 		public:
-			ThreadBreakpoints() = default;
+			ThreadBreakpoints() {
+				_fds.fill(-1);
+			};
 			~ThreadBreakpoints();
 			ThreadBreakpoints(const ThreadBreakpoints&) = delete;
 			ThreadBreakpoints& operator=(const ThreadBreakpoints&) = delete;

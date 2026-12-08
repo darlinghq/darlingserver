@@ -337,7 +337,8 @@ namespace DarlingServer {
 		void sendSignal(int signal) const;
 
 		/**
-		 * Arms the thread's hardware breakpoints (the debug state's dr0..dr3 and dr7). Returns 0, or a negative errno
+		 * Arms the thread's hardware breakpoints (x86: the debug state's dr0..dr3 and dr7; arm64: the breakpoint and
+		 * watchpoint registers of ARM_DEBUG_STATE64). Returns 0, or a negative errno
 		 * after logging why they could not be armed; the previous ones then stay armed.
 		 */
 		int setHardwareBreakpoints(const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]);
