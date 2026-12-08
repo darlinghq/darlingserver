@@ -128,6 +128,13 @@ struct dtape_thread {
 	bool debug_state_set;
 	uint64_t debug_state[8];
 
+#if __aarch64__
+	// ARM_DEBUG_STATE64 as XNU keeps it per thread (bvr/bcr, wvr/wcr, mdscr_el1), after XNU's masking of the
+	// registers; the registers it enables are armed as perf events (thread_set_hw_breakpoints hook). All zero for a
+	// thread that has none armed.
+	arm_debug_state64_t arm_debug_state;
+#endif
+
 	struct thread xnu_thread;
 };
 

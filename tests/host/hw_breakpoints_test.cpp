@@ -48,6 +48,29 @@ static void test_describe() {
 	dtape_hw_breakpoint_t off {};
 	CHECK(!DarlingServer::HardwareBreakpoints::describe(off, attr), "a disabled slot has an event");
 
+#if __aarch64__
+	// arm64: a watchpoint is the run of bytes it names in one doubleword, at its exact address; a breakpoint is an
+	// A64 instruction
+	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 4, 0x1004), attr), "write, 4 bytes");
+	CHECK(attr.type == PERF_TYPE_BREAKPOINT && attr.bp_type == HW_BREAKPOINT_W && attr.bp_len == HW_BREAKPOINT_LEN_4 && attr.bp_addr == 0x1004,
+		"write, 4 bytes: type %u bp_type %u len %llu addr %llx", attr.type, attr.bp_type, (unsigned long long) attr.bp_len, (unsigned long long) attr.bp_addr);
+	CHECK(attr.sigtrap && attr.remove_on_exec && attr.exclude_kernel && attr.exclude_hv && attr.sample_period == 1,
+		"write: not a user-only synchronous SIGTRAP event");
+
+	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_read, 3, 0x2001), attr), "read, 3 bytes");
+	CHECK(attr.bp_type == HW_BREAKPOINT_R && attr.bp_len == HW_BREAKPOINT_LEN_3 && attr.bp_addr == 0x2001, "read, 3 bytes: bp_type %u len %llu addr %llx",
+		attr.bp_type, (unsigned long long) attr.bp_len, (unsigned long long) attr.bp_addr);
+
+	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_read_write, 8, 0x2000), attr) && attr.bp_type == HW_BREAKPOINT_RW && attr.bp_len == HW_BREAKPOINT_LEN_8,
+		"read/write, 8 bytes: bp_type %u len %llu", attr.bp_type, (unsigned long long) attr.bp_len);
+
+	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_execute, 4, 0x4004), attr), "execute");
+	CHECK(attr.bp_type == HW_BREAKPOINT_X && attr.bp_len == HW_BREAKPOINT_LEN_4 && attr.bp_addr == 0x4004, "execute: bp_type %u len %llu addr %llx",
+		attr.bp_type, (unsigned long long) attr.bp_len, (unsigned long long) attr.bp_addr);
+
+	CHECK(!DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 4, 0x1006), attr), "a run across two doublewords has an event");
+	CHECK(!DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 0, 0x1000), attr), "a length of 0 has an event");
+#else
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 4, 0x1003), attr), "write, 4 bytes");
 	CHECK(attr.type == PERF_TYPE_BREAKPOINT && attr.bp_type == HW_BREAKPOINT_W && attr.bp_len == HW_BREAKPOINT_LEN_4 && attr.bp_addr == 0x1000,
 		"write, 4 bytes: type %u bp_type %u len %llu addr %llx", attr.type, attr.bp_type, (unsigned long long) attr.bp_len, (unsigned long long) attr.bp_addr);
@@ -69,6 +92,8 @@ static void test_describe() {
 
 	CHECK(!DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 3, 0x1000), attr), "a length of 3 has an event");
 	CHECK(!DarlingServer::HardwareBreakpoints::describe(slot((dtape_hw_breakpoint_condition_t) 2, 4, 0x1000), attr), "an I/O breakpoint has an event");
+	CHECK(!DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_read, 4, 0x1000), attr), "a load-only watchpoint has an event on x86");
+#endif
 
 	CHECK(DarlingServer::HardwareBreakpoints::explainFailure(EACCES).find("perf_event_paranoid") != std::string::npos,
 		"EACCES is not explained by perf_event_paranoid");
@@ -93,7 +118,13 @@ static void test_live() {
 
 	pid_t tid = syscall(SYS_gettid);
 	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT] {};
+#if __aarch64__
+	// the event's address is the slot's
+	slots[2] = slot(dtape_hw_breakpoint_write, 4, (uintptr_t) &watched[1]);
+#else
+	// the event's address is the slot's rounded down to its length
 	slots[2] = slot(dtape_hw_breakpoint_write, 4, (uintptr_t) &watched[1] + 1);
+#endif
 
 	DarlingServer::HardwareBreakpoints::ThreadBreakpoints breakpoints;
 	int result = breakpoints.set(tid, slots);
@@ -125,6 +156,7 @@ static void test_live() {
 	watched[1] = 3;
 	CHECK(hits == 3, "a cleared slot fired");
 
+#if !__aarch64__
 	// with all four slots in use, one of them moves to another word (the CPU has no fifth debug register for the
 	// new event while the old one is armed)
 	for (int i = 0; i < DTAPE_HW_BREAKPOINT_COUNT; i++) {
@@ -139,11 +171,13 @@ static void test_live() {
 	((volatile uint8_t*) &watched[1])[4] = 1;
 	watched[0] = 4;
 	CHECK(hits == before + 2, "the moved slot and an unchanged one: %d SIGTRAPs, want 2", hits - before);
+#endif
 
+	const int armed = hits;
 	breakpoints.clear();
 	(void) watched[3];
 	watched[0] = 5;
-	CHECK(hits == before + 2, "a slot fired after clear()");
+	CHECK(hits == armed, "a slot fired after clear()");
 }
 
 int main() {
