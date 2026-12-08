@@ -23,6 +23,14 @@ struct zone {
 struct kalloc_heap KHEAP_DEFAULT[1];
 // stub
 struct kalloc_heap KHEAP_DATA_BUFFERS[1];
+// stub
+struct kalloc_heap KHEAP_TEMP[1];
+// stub
+struct kalloc_heap KHEAP_KEXT[1];
+
+// darlingserver uses the host's fixed page size
+vm_size_t page_size = PAGE_SIZE;
+vm_size_t page_mask = PAGE_MASK;
 
 // stub
 vm_size_t kalloc_max_prerounded = 0;
@@ -496,6 +504,15 @@ void (kfree)(void* addr, vm_size_t size) {
 	free(addr);
 };
 
+// libkern's C++ allocations come from the same heap as kalloc()
+void kern_os_kfree(void* addr, vm_size_t size) {
+	free(addr);
+};
+
+void kern_os_zfree(zone_t zone, void* addr, vm_size_t size) {
+	free(addr);
+};
+
 struct kalloc_result kalloc_ext(kalloc_heap_t kheap, vm_size_t req_size, zalloc_flags_t flags, vm_allocation_site_t* site) {
 	if (flags & Z_ZERO) {
 		return (struct kalloc_result) { .addr = calloc(1, req_size), .size = req_size };
@@ -559,6 +576,18 @@ void kmem_free(vm_map_t map, vm_offset_t addr, vm_size_t size) {
 	vm_deallocate(map, addr, size);
 };
 
+// like XNU's, this copies the old range into a new one without freeing the old range or zeroing the rest of the new one
+kern_return_t kmem_realloc(vm_map_t map, vm_offset_t oldaddr, vm_size_t oldsize, vm_offset_t* newaddrp, vm_size_t newsize, vm_tag_t tag) {
+	vm_offset_t newaddr;
+	kern_return_t kr = kmem_alloc(map, &newaddr, newsize, tag);
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+	memcpy((void*)newaddr, (const void*)oldaddr, (oldsize < newsize) ? oldsize : newsize);
+	*newaddrp = newaddr;
+	return KERN_SUCCESS;
+};
+
 kern_return_t copyoutmap(vm_map_t map, void* fromdata, vm_map_address_t toaddr, vm_size_t length) {
 	if (map == kernel_map) {
 		memmove((void*)toaddr, fromdata, length);
@@ -605,8 +634,19 @@ kern_return_t kmem_suballoc(vm_map_t parent, vm_offset_t* addr, vm_size_t size, 
 	return KERN_SUCCESS;
 };
 
+// in XNU, this attributes an allocation to the kext that made it; darlingserver has no kexts
+vm_tag_t vm_tag_bt(void) {
+	return VM_KERN_MEMORY_NONE;
+};
+
+vm_map_t dtape_kernel_map(void) {
+	// there is no kernel map before dtape_init() creates the kernel task (e.g. when libkern is tested on its own);
+	// the kernel memory functions here do not depend on the map they are given
+	return kernel_task ? kernel_map : VM_MAP_NULL;
+};
+
 boolean_t vm_kernel_map_is_kernel(vm_map_t map) {
-	return map == kernel_map || map == ipc_kernel_map;
+	return map == dtape_kernel_map() || map == ipc_kernel_map;
 };
 
 void vm_map_copy_discard(vm_map_copy_t copy) {
