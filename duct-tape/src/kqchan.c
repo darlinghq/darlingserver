@@ -147,7 +147,7 @@ static void kqchan_notify(dtape_kqchan_mach_port_t* kqchan) {
 	void* context = __atomic_load_n(&kqchan->context, __ATOMIC_ACQUIRE);
 	dtape_kqchan_mach_port_notification_callback_f callback = __atomic_load_n(&kqchan->callback, __ATOMIC_RELAXED);
 
-	if (!callback) {
+	if (!callback || !context) {
 		return;
 	}
 

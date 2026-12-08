@@ -220,18 +220,25 @@ DarlingServer::Kqchan::MachPort::MachPort(std::shared_ptr<DarlingServer::Process
 DarlingServer::Kqchan::MachPort::~MachPort() {
 	kqchanMachPortLog.debug() << *this << ": Destroying Mach port kqchan" << kqchanMachPortLog.endLog;
 
+	auto* notifyContext = _notifyContext;
+	_notifyContext = nullptr;
+
 	if (_dtapeKqchan) {
 		auto kqchan = _dtapeKqchan;
 
-		// disable notifications so that `this` won't be used after we're destroyed
+		// disable notifications so that future callbacks bail out early
 		dtape_kqchan_mach_port_disable_notifications(kqchan);
 
-		// and schedule the duct-taped kqchan to be destroyed on a microthread
+		// and schedule the duct-taped kqchan (and its weak_ptr context) to be destroyed on a microthread
+		// after filt_machportdetach() and any waitq waiter have finished
 		auto debugID = _debugID;
 		Thread::kernelAsync([=]() {
 			kqchanMachPortLog.debug() << "Destroying duct-taped Mach port kqchan with ID " << debugID << kqchanMachPortLog.endLog;
 			dtape_kqchan_mach_port_destroy(kqchan);
+			delete notifyContext;
 		});
+	} else {
+		delete notifyContext;
 	}
 };
 
@@ -252,14 +259,18 @@ int DarlingServer::Kqchan::MachPort::setup() {
 
 	kqchanMachPortLog.debug() << *this << ": Setting up Mach port kqchan" << kqchanMachPortLog.endLog;
 
-	// NOTE: the duct-taped kqchan will never notify us after we die
-	//       since we disable notifications upon destruction,
-	//       so using `this` here is safe
+	// Hold a weak_ptr in a heap-allocated context freed only after dtape_kqchan_mach_port_destroy()
+	// completes, so an in-flight kqchan_notify() never dereferences a destroyed MachPort.
+	_notifyContext = new std::weak_ptr<MachPort>(shared_from_this());
 	_dtapeKqchan = dtape_kqchan_mach_port_create(proc->_dtapeTask, _port, _receiveBuffer, _receiveBufferSize, _savedFilterFlags, [](void* context) {
-		auto self = reinterpret_cast<MachPort*>(context);
-		self->_notify();
-	}, this);
+		auto* weakSelf = reinterpret_cast<std::weak_ptr<MachPort>*>(context);
+		if (auto self = weakSelf->lock()) {
+			self->_notify();
+		}
+	}, _notifyContext);
 	if (!_dtapeKqchan) {
+		delete _notifyContext;
+		_notifyContext = nullptr;
 		kqchanMachPortLog.debug() << *this << ": Failed to create duct-taped Mach port kqchan for port " << _port << kqchanMachPortLog.endLog;
 		throw std::system_error(ESRCH, std::generic_category());
 	}

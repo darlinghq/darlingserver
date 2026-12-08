@@ -75,6 +75,7 @@ namespace DarlingServer {
 		uint64_t _receiveBufferSize;
 		uint64_t _savedFilterFlags;
 		dtape_kqchan_mach_port_t* _dtapeKqchan = nullptr;
+		std::weak_ptr<MachPort>* _notifyContext = nullptr;
 
 		// inline delivery state (see dserver_kqchan_msgnum_mach_port_arm); guarded by _notificationMutex
 		bool _armed = false; // the client has sent an arm message
