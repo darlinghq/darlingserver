@@ -987,6 +987,15 @@ calls = [
 		('uid', 'int32_t'),
 		('gid', 'int32_t'),
 	]),
+
+	# for a tracer's wait4(): whether a process it traces is held while its debugger handles a signal exception that
+	# no earlier call reported. Reports each stop once; `signal` is the BSD signal number, 0 if there is nothing to
+	# report. Only the target's tracer may ask (-EPERM otherwise). appended so existing call numbers stay stable
+	('take_sigexc_stop', [
+		('target', 'int32_t'),
+	], [
+		('signal', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

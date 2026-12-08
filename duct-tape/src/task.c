@@ -83,6 +83,10 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->saved_pid = nsid;
 	task->architecture = architecture;
 	task->has_sigexc = false;
+	libsimple_lock_init(&task->sigexc_stop_lock);
+	task->sigexc_stops = 0;
+	task->sigexc_stop_signal = 0;
+	task->sigexc_stop_unreported = false;
 	task->category_role = TASK_UNSPECIFIED;
 	task->sq_region = NULL;
 	libsimple_lock_init(&task->debug_state_lock);
@@ -258,6 +262,35 @@ void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task)
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
 	// FIXME: we should probably have a lock for this
 	task->has_sigexc = enabled;
+};
+
+void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
+	libsimple_lock_lock(&task->sigexc_stop_lock);
+	++task->sigexc_stops;
+	task->sigexc_stop_signal = bsd_signal_number;
+	task->sigexc_stop_unreported = true;
+	libsimple_lock_unlock(&task->sigexc_stop_lock);
+};
+
+void dtape_task_sigexc_stop_end(dtape_task_t* task) {
+	libsimple_lock_lock(&task->sigexc_stop_lock);
+	if (task->sigexc_stops > 0 && --task->sigexc_stops == 0) {
+		task->sigexc_stop_unreported = false;
+	}
+	libsimple_lock_unlock(&task->sigexc_stop_lock);
+};
+
+bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number) {
+	bool stopped;
+
+	libsimple_lock_lock(&task->sigexc_stop_lock);
+	stopped = task->sigexc_stops > 0 && task->sigexc_stop_unreported;
+	if (stopped) {
+		task->sigexc_stop_unreported = false;
+		*bsd_signal_number = task->sigexc_stop_signal;
+	}
+	libsimple_lock_unlock(&task->sigexc_stop_lock);
+	return stopped;
 };
 
 bool dtape_task_try_resume(dtape_task_t* task) {

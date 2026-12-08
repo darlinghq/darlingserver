@@ -22,6 +22,7 @@
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
 #include <cstddef>
+#include <atomic>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/duct-tape.h>
@@ -104,7 +105,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		});
 
 		if (!process) {
-			callLog.error() << "Received call from non-existent process?" << callLog.endLog;
+			static std::atomic<uint64_t> unanswered_process{0};
+			callLog.error() << "Received call from non-existent process? Its client gets no reply (" << ++unanswered_process << " so far)" << callLog.endLog;
 
 			// ignore this call
 			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
@@ -138,7 +140,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		});
 
 		if (!thread) {
-			callLog.error() << "Received call from non-existent thread?" << callLog.endLog;
+			static std::atomic<uint64_t> unanswered_thread{0};
+			callLog.error() << "Received call from non-existent thread? Its client gets no reply (" << ++unanswered_thread << " so far)" << callLog.endLog;
 
 			// ignore this call
 			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
@@ -625,6 +628,38 @@ void DarlingServer::Call::StoppedAtStart::processCall() {
 	}
 
 	_sendReply(code, stopped);
+};
+
+void DarlingServer::Call::TakeSigexcStop::processCall() {
+	int code = 0;
+	int32_t signal = 0;
+
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		auto targetProcess = *maybeTargetProcess;
+		std::shared_ptr<Process> caller;
+
+		if (auto thread = _thread.lock()) {
+			caller = thread->process();
+		}
+
+		if (caller && caller == targetProcess->tracerProcess()) {
+			int bsdSignal = 0;
+			std::shared_lock lock(targetProcess->_rwlock);
+
+			// a process that is being torn down has no task any more
+			if (!targetProcess->_dtapeTask) {
+				code = -ESRCH;
+			} else if (dtape_task_take_sigexc_stop(targetProcess->_dtapeTask, &bsdSignal)) {
+				signal = bsdSignal;
+			}
+		} else {
+			code = -EPERM;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, signal);
 };
 
 void DarlingServer::Call::GetTracer::processCall() {

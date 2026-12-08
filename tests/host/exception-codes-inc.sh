@@ -3,8 +3,8 @@
 #
 # Writes the input of tests/host/exception_codes_test.c: the Mach and BSD constants taken from the imported
 # XNU headers, the LINUX_* constants of duct-tape/src/thread.c, and the real dtape_thread_process_signal()
-# and ux_exception() cut out of duct-tape/src/thread.c, with dtape_thread_arm_hw_breakpoints(); on x86 also its
-# debug register code (the DR6_/DR7_ constants, dtape_debug_state_validate(), debug_state_slots(),
+# and its signal_exception() and ux_exception() cut out of duct-tape/src/thread.c, with dtape_thread_arm_hw_breakpoints(); on x86 also
+# its debug register code (the DR6_/DR7_ constants, dtape_debug_state_validate(), debug_state_slots(),
 # dtape_thread_set_debug_state() and debug_trap_set_dr6()); on arm64 the DTAPE_ARM_ constants and
 # dtape_thread_arm_debug_hit_codes().
 set -eu
@@ -55,6 +55,8 @@ cut_out() {
 		cut_out "$src" '^static void debug_trap_set_dr6[(]' '^};?$'
 		echo
 	fi
+	cut_out "$src" '^static void signal_exception[(]' '^};?$'
+	echo
 	cut_out "$src" '^void dtape_thread_process_signal[(]' '^};?$'
 	echo
 	echo int

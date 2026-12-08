@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <new>
 #include <mutex>
+#include <atomic>
 #include <system_error>
 #include <darlingserver/logging.hpp>
 #include <cstring>
@@ -574,6 +575,8 @@ std::optional<DarlingServer::Message> DarlingServer::MessageQueue::pop() {
 bool DarlingServer::MessageQueue::sendMany(int socket) {
 	bool canSendMore = true;
 	std::scoped_lock lock(_lock);
+	const bool wasOutOfMemory = _outOfMemory;
+	_outOfMemory = false;
 	struct mmsghdr mmsgs[16];
 	size_t len = 0;
 	int ret = 0;
@@ -608,20 +611,33 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 		ret = sendmmsg(socket, mmsgs, len, MSG_DONTWAIT | MSG_NOSIGNAL);
 
 		if (ret < 0) {
-			if (errno == EAGAIN) {
+			const int err = errno;
+			if (err == EAGAIN) {
 				canSendMore = false;
 				break;
-			} else if (errno == EINTR) {
+			} else if (err == EINTR) {
 				ret = 0;
-			} else if (errno == ENOBUFS || errno == ENOMEM) {
+			} else if (err == ENOBUFS || err == ENOMEM) {
+				// logged once per stall, not at every retry
+				if (!wasOutOfMemory) {
+					static std::atomic<uint64_t> stalls{0};
+					messageLog.error() << "Cannot send replies (" << strerror(err) << "); retrying shortly (" << ++stalls << " stalls so far)" << messageLog.endLog;
+				}
+				_outOfMemory = true;
 				canSendMore = false;
 				break;
-			} else if (errno == EBADF || errno == ENOTSOCK || errno == EFAULT) {
-				throw std::system_error(errno, std::generic_category(), "Failed to send messages through socket");
+			} else if (err == EBADF || err == ENOTSOCK || err == EFAULT) {
+				throw std::system_error(err, std::generic_category(), "Failed to send messages through socket");
 			} else {
 				// sendmmsg reports an error only for the first message, so the failure belongs to that message's
 				// destination (e.g. its peer died or its address is unusable); drop it and keep sending the rest.
-				messageLog.warning() << "Dropping outgoing message: " << strerror(errno) << messageLog.endLog;
+				if (err == ENOENT || err == ECONNREFUSED) {
+					// the client is gone, nobody waits for this reply
+					messageLog.warning() << "Dropping outgoing message: " << strerror(err) << messageLog.endLog;
+				} else {
+					static std::atomic<uint64_t> dropped{0};
+					messageLog.error() << "Dropping outgoing message (its client gets no reply): " << strerror(err) << " (" << ++dropped << " so far)" << messageLog.endLog;
+				}
 				_messages.pop_front();
 				ret = 0;
 			}
@@ -637,6 +653,12 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 	}
 
 	return canSendMore;
+};
+
+int DarlingServer::MessageQueue::retryTimeoutMs() const {
+	static constexpr int outOfMemoryMs = 2;
+	std::scoped_lock lock(_lock);
+	return (_outOfMemory && !_messages.empty()) ? outOfMemoryMs : -1;
 };
 
 bool DarlingServer::MessageQueue::receiveMany(int socket) {
@@ -694,7 +716,8 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 			auto& message = *_receiveSlots[i];
 			if (mmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
 				// body or descriptor set did not fit; dropping it here lets its destructor close the received descriptors
-				messageLog.warning() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << ")" << messageLog.endLog;
+				static std::atomic<uint64_t> dropped{0};
+				messageLog.error() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << "; its client gets no reply; " << ++dropped << " so far)" << messageLog.endLog;
 				continue;
 			}
 			message.data().resize(mmsgs[i].msg_len);
