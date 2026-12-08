@@ -1,8 +1,9 @@
-// the SHA-2 digest KPI (see kpi-include/libkern/crypto/sha2.h), implemented with the host's libcrypto.
+// the SHA-1 and SHA-2 digest KPIs (see kpi-include/libkern/crypto/sha1.h and sha2.h), implemented with the host's libcrypto.
 // this file is built against the host's headers, not XNU's, so it lives in its own library.
 
 #include <openssl/evp.h>
 
+#include <libkern/crypto/sha1.h>
 #include <libkern/crypto/sha2.h>
 
 #include <stdio.h>
@@ -35,6 +36,18 @@ static void dtape_digest_final(void** state, void* digest) {
 
 	EVP_MD_CTX_free(*state);
 	*state = NULL;
+};
+
+void SHA1Init(SHA1_CTX* ctx) {
+	dtape_digest_init(&ctx->state, EVP_sha1());
+};
+
+void SHA1Update(SHA1_CTX* ctx, const void* data, size_t len) {
+	dtape_digest_update(ctx->state, data, len);
+};
+
+void SHA1Final(void* digest, SHA1_CTX* ctx) {
+	dtape_digest_final(&ctx->state, digest);
 };
 
 void SHA256_Init(SHA256_CTX* ctx) {

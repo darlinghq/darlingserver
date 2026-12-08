@@ -17,10 +17,13 @@ list(REMOVE_ITEM iokit_definitions
 list(APPEND iokit_definitions
 	LIBKERN_KERNEL_PRIVATE
 	IOKIT_KERNEL_PRIVATE
+	DRIVERKIT_PRIVATE=1
 	# XNU's libkern and IOKit configurations enable allocation and matching accounting
 	OSALLOCDEBUG=1
 	IOALLOCDEBUG=1
 	IOMATCHDEBUG=1
+	# from XNU's config/MASTER: the most IOConfigThreads matching may use
+	CONFIG_MAX_THREADS=500
 )
 set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "${iokit_definitions}")
 
@@ -66,6 +69,35 @@ foreach (defs IN ITEMS exc mach_exc memory_object_default)
 endforeach()
 
 #
+# libkern/version.h, from the kernel version Darling reports.
+#
+# libsystem_kernel publishes that version (DARLING_KERNEL_RELEASE) after darlingserver is configured,
+# so the files are written once the whole tree has been configured.
+#
+
+set(iokit_version_dir "${CMAKE_CURRENT_BINARY_DIR}/version-include")
+
+function(dserver_iokit_write_version source_dir binary_dir include_dir)
+	get_property(release GLOBAL PROPERTY DARLING_KERNEL_RELEASE)
+	if (NOT release MATCHES "^([0-9]+)\\.([0-9]+)(\\.[0-9]+)?$")
+		message(FATAL_ERROR "darlingserver: the kernel release (DARLING_KERNEL_RELEASE) is missing or malformed: '${release}'")
+	endif()
+	set(DSERVER_KERNEL_RELEASE "${release}")
+	set(DSERVER_VERSION_MAJOR "${CMAKE_MATCH_1}")
+	set(DSERVER_VERSION_MINOR "${CMAKE_MATCH_2}")
+	string(REGEX REPLACE "^\\." "" DSERVER_VERSION_VARIANT "${CMAKE_MATCH_3}")
+	configure_file("${source_dir}/templates/version.h.in" "${include_dir}/libkern/version.h" @ONLY)
+	configure_file("${source_dir}/templates/version.c.in" "${binary_dir}/version.c" @ONLY)
+endfunction()
+
+# the arguments of a deferred call are evaluated when it runs, so the paths are substituted now
+cmake_language(EVAL CODE "
+	cmake_language(DEFER DIRECTORY [[${CMAKE_SOURCE_DIR}]] CALL dserver_iokit_write_version
+		[[${CMAKE_CURRENT_SOURCE_DIR}]] [[${CMAKE_CURRENT_BINARY_DIR}]] [[${iokit_version_dir}]])
+")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/version.c" PROPERTIES GENERATED TRUE)
+
+#
 # the DriverKit headers that the kernel headers include (see scripts/generate-driverkit-headers.py)
 #
 
@@ -94,7 +126,7 @@ add_custom_target(darlingserver_iokit_headers
 		${iokit_driverkit_headers}
 )
 
-add_library(darlingserver_iokit STATIC
+add_library(darlingserver_iokit_objects OBJECT
 	../xnu/libkern/c++/OSArray.cpp
 	../xnu/libkern/c++/OSBoolean.cpp
 	../xnu/libkern/c++/OSCollection.cpp
@@ -114,30 +146,101 @@ add_library(darlingserver_iokit STATIC
 	../xnu/libkern/c++/OSUnserialize.cpp
 	../xnu/libkern/c++/OSUnserializeXML.cpp
 
+	# the kernel's zlib
+	../xnu/libkern/zlib/adler32.c
+	../xnu/libkern/zlib/compress.c
+	../xnu/libkern/zlib/deflate.c
+	../xnu/libkern/zlib/infback.c
+	../xnu/libkern/zlib/inffast.c
+	../xnu/libkern/zlib/inflate.c
+	../xnu/libkern/zlib/inftrees.c
+	../xnu/libkern/zlib/trees.c
+	../xnu/libkern/zlib/uncompr.c
+	../xnu/libkern/zlib/z_crc32.c
+	../xnu/libkern/zlib/zutil.c
+
 	# the kernel's blocks runtime
 	../xnu/libkern/libclosure/runtime.cpp
 	../xnu/libkern/libclosure/libclosuredata.c
 
 	../xnu/iokit/Kernel/IOLib.cpp
 	../xnu/iokit/Kernel/IOLocks.cpp
+	../xnu/iokit/Kernel/IOStringFuncs.c
 
+	../xnu/iokit/Kernel/IOStartIOKit.cpp
+	../xnu/iokit/KernelConfigTables.cpp
+	../xnu/iokit/Kernel/IOKitDebug.cpp
+	../xnu/iokit/Kernel/IORegistryEntry.cpp
+	../xnu/iokit/Kernel/IOService.cpp
+	../xnu/iokit/Kernel/IOServicePM.cpp
+	../xnu/iokit/Kernel/IOPMrootDomain.cpp
+	../xnu/iokit/Kernel/RootDomainUserClient.cpp
+	../xnu/iokit/Kernel/IOPMinformee.cpp
+	../xnu/iokit/Kernel/IOPMinformeeList.cpp
+	../xnu/iokit/Kernel/IOPMPowerStateQueue.cpp
+	../xnu/iokit/Kernel/IOPMPowerSource.cpp
+	../xnu/iokit/Kernel/IOPMPowerSourceList.cpp
+	../xnu/iokit/Kernel/IOPowerConnection.cpp
+	../xnu/iokit/Kernel/IOCatalogue.cpp
+	../xnu/iokit/Kernel/IOPlatformExpert.cpp
+	../xnu/iokit/Kernel/IOPlatformActions.cpp
+	../xnu/iokit/Kernel/IODeviceTreeSupport.cpp
+	../xnu/iokit/Kernel/IONVRAM.cpp
+	../xnu/iokit/Kernel/IOUserClient.cpp
+	../xnu/iokit/Kernel/IOWorkLoop.cpp
+	../xnu/iokit/Kernel/IOEventSource.cpp
+	../xnu/iokit/Kernel/IOCommandGate.cpp
+	../xnu/iokit/Kernel/IOTimerEventSource.cpp
+	../xnu/iokit/Kernel/IOInterruptEventSource.cpp
+	../xnu/iokit/Kernel/IOFilterInterruptEventSource.cpp
+	../xnu/iokit/Kernel/IOInterruptController.cpp
+	../xnu/iokit/Kernel/IOInterruptAccounting.cpp
+	../xnu/iokit/Kernel/IOStatistics.cpp
+	../xnu/iokit/Kernel/IOMemoryDescriptor.cpp
+	../xnu/iokit/Kernel/IOBufferMemoryDescriptor.cpp
+	../xnu/iokit/Kernel/IOSubMemoryDescriptor.cpp
+	../xnu/iokit/Kernel/IOMultiMemoryDescriptor.cpp
+	../xnu/iokit/Kernel/IODeviceMemory.cpp
+	../xnu/iokit/Kernel/IOMapper.cpp
+	../xnu/iokit/Kernel/IODMACommand.cpp
+	../xnu/iokit/Kernel/IOCommand.cpp
+	../xnu/iokit/Kernel/IOCommandPool.cpp
+	../xnu/iokit/Kernel/IOConditionLock.cpp
+	../xnu/iokit/Kernel/IODataQueue.cpp
+	../xnu/iokit/Kernel/IOSharedDataQueue.cpp
+	../xnu/iokit/Kernel/IORangeAllocator.cpp
+	../xnu/iokit/Kernel/IOPerfControl.cpp
+	../xnu/iokit/Kernel/IOReporter.cpp
+	../xnu/iokit/Kernel/IOStateReporter.cpp
+	../xnu/iokit/Kernel/IOSimpleReporter.cpp
+	../xnu/iokit/Kernel/IOHistogramReporter.cpp
+	../xnu/iokit/Kernel/IOReportLegend.cpp
+	../xnu/iokit/Kernel/IOPMGR.cpp
+	../xnu/iokit/Kernel/IOPlatformIO.cpp
+	../xnu/iokit/Kernel/IORTC.cpp
+
+	${CMAKE_CURRENT_BINARY_DIR}/version.c
+
+	src/driverkit.cpp
 	src/kext.cpp
+	src/platform.cpp
 	src/libkern.cpp
 )
 
 # the exported MIG headers and the generated DriverKit headers come before everything else
-target_include_directories(darlingserver_iokit BEFORE PRIVATE
+target_include_directories(darlingserver_iokit_objects BEFORE PRIVATE
 	${iokit_mig_dir}
 	${iokit_driverkit_dir}
+	${iokit_version_dir}
 )
 
-target_include_directories(darlingserver_iokit PRIVATE
+target_include_directories(darlingserver_iokit_objects PRIVATE
 	../internal-include
 	${CMAKE_CURRENT_BINARY_DIR}/../../internal-include
 	../../include
 )
 
-target_compile_options(darlingserver_iokit PRIVATE
+target_compile_options(darlingserver_iokit_objects PRIVATE
 	$<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17>
 	$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
 	$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
@@ -146,17 +249,52 @@ target_compile_options(darlingserver_iokit PRIVATE
 	$<$<COMPILE_LANGUAGE:CXX>:-fno-c++-static-destructors>
 )
 
-# IOKit and libkern are built on the duct-tape XNU code (allocators, locks, logging)
-target_link_libraries(darlingserver_iokit PRIVATE
-	darlingserver_duct_tape
+# IOKit and libkern are built on the duct-tape XNU code (allocators, locks, logging); the objects only need
+# its headers here (the library is linked through darlingserver_iokit below, and linking it here would
+# make the build order circular)
+target_include_directories(darlingserver_iokit_objects PRIVATE
+	$<TARGET_PROPERTY:darlingserver_duct_tape,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
-add_dependencies(darlingserver_iokit
+add_dependencies(darlingserver_iokit_objects
 	darlingserver_iokit_headers
 	kernel_mig_generate
 	generate_dserver_rpc_wrappers
 	rtsig_h
 )
+
+#
+# the library.
+#
+# in XNU, the kernel's C++ static constructors run while the kernel's classes are loaded, once IOKit's
+# basic services exist (OSlibkernInit(), called by InitIOKit() after IOLibInit()). in an ordinary process,
+# they would run before main(). so the objects are combined and their constructor list is moved out of
+# .init_array into a section of its own, which OSlibkernInit() runs at the time XNU does (see src/libkern.cpp).
+#
+
+set(iokit_combined "${CMAKE_CURRENT_BINARY_DIR}/darlingserver_iokit.o")
+set(iokit_archive "${CMAKE_CURRENT_BINARY_DIR}/libdarlingserver_iokit.a")
+add_custom_command(
+	OUTPUT ${iokit_archive}
+	COMMAND ${CMAKE_LINKER} -r -o ${iokit_combined} $<TARGET_OBJECTS:darlingserver_iokit_objects>
+	COMMAND ${CMAKE_OBJCOPY} --rename-section .init_array=dtape_kernel_ctors ${iokit_combined}
+	COMMAND ${CMAKE_COMMAND} -E rm -f ${iokit_archive}
+	COMMAND ${CMAKE_AR} rcs ${iokit_archive} ${iokit_combined}
+	DEPENDS $<TARGET_OBJECTS:darlingserver_iokit_objects>
+	COMMAND_EXPAND_LISTS
+	VERBATIM
+)
+add_custom_target(darlingserver_iokit_archive DEPENDS ${iokit_archive})
+add_dependencies(darlingserver_iokit_archive darlingserver_iokit_objects)
+
+add_library(darlingserver_iokit INTERFACE)
+# the two libraries refer to each other, so the linker has to rescan them
+# (the libraries of a group do not bring their own dependencies along, so the crypto library's is added here)
+target_link_libraries(darlingserver_iokit INTERFACE
+	"$<LINK_GROUP:RESCAN,${iokit_archive},darlingserver_duct_tape,darlingserver_crypto>"
+	${OPENSSL_CRYPTO_LIBRARY}
+)
+add_dependencies(darlingserver_iokit darlingserver_iokit_archive)
 
 # libkern's runtime as darlingserver starts it: class registration and the property serialization formats
 add_executable(dserver_libkern_test tests/libkern.cpp)

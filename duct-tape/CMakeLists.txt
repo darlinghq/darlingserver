@@ -122,6 +122,8 @@ add_compile_definitions(
 	KERNEL_USER=1
 	MACH_NOTIFY_SEND_POSSIBLE_EXPECTED
 	XNU_TARGET_OS_OSX=1
+	# the kernel includes IOKit (XNU's config/MASTER always enables it)
+	IOKIT
 
 	_CLOCK_T=1
 	NO_KDEBUG=1
@@ -360,6 +362,12 @@ add_library(darlingserver_duct_tape STATIC
 	$<IF:$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},aarch64>,src/rtclock_arm64.c,xnu/osfmk/i386/rtclock.c>
 
 	src/random.c
+
+	src/iokit_support.c
+	xnu/osfmk/device/device_init.c
+	xnu/osfmk/device/iokit_rpc.c
+	xnu/libkern/uuid/uuid.c
+	xnu/pexpert/gen/device_tree.c
 
 	xnu/osfmk/vm/vm32_user.c
 

@@ -692,6 +692,11 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr, 
 	return KERN_SUCCESS;
 };
 
+// osfmk uses the vm_map_copyin() macro; code outside osfmk (IOKit) calls the function
+kern_return_t (vm_map_copyin)(vm_map_t src_map, vm_map_address_t src_addr, vm_map_size_t len, boolean_t src_destroy, vm_map_copy_t* copy_result) {
+	return vm_map_copyin_common(src_map, src_addr, len, src_destroy, FALSE, copy_result, FALSE);
+};
+
 static kern_return_t vm_map_copyout_kernel_buffer(vm_map_t map, vm_map_address_t* addr, vm_map_copy_t copy, vm_map_size_t copy_size, boolean_t overwrite, boolean_t consume_on_success) {
 	kern_return_t kr = KERN_SUCCESS;
 

@@ -50,6 +50,67 @@ static DarlingServer::Server* sharedInstancePointer = nullptr;
 static DarlingServer::Log serverLog("server");
 static DarlingServer::Log codeSigningLog("codesign");
 
+// the model name the IORegistry reports for the machine
+static const char* const platformModel = "Darling1,1";
+
+// parse a UUID written as 32 hexadecimal digits (dashes allowed) into `out`
+static bool parseHexUUID(const char* text, uint8_t out[16]) {
+	size_t byte = 0;
+	int high = -1;
+
+	for (const char* c = text; *c && byte < 16; ++c) {
+		int value;
+		if (*c >= '0' && *c <= '9') {
+			value = *c - '0';
+		} else if (*c >= 'a' && *c <= 'f') {
+			value = *c - 'a' + 10;
+		} else if (*c >= 'A' && *c <= 'F') {
+			value = *c - 'A' + 10;
+		} else if (*c == '-') {
+			continue;
+		} else {
+			break;
+		}
+
+		if (high < 0) {
+			high = value;
+		} else {
+			out[byte++] = (uint8_t)((high << 4) | value);
+			high = -1;
+		}
+	}
+
+	return byte == 16;
+};
+
+// the host's SMBIOS system UUID (readable by root), or else the host's machine ID, which identifies the
+// installation in the same way and is what Darling's gethostuuid() reports
+static bool readHostSystemID(uint8_t out[16]) {
+	for (const char* path: { "/sys/class/dmi/id/product_uuid", "/etc/machine-id" }) {
+		char text[64] = {0};
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) {
+			continue;
+		}
+		ssize_t count = read(fd, text, sizeof(text) - 1);
+		close(fd);
+		if (count > 0 && parseHexUUID(text, out)) {
+			return true;
+		}
+	}
+	return false;
+};
+
+static inline void serverSpinHint() {
+#if defined(__i386__) || defined(__x86_64__)
+	__asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield" ::: "memory");
+#else
+	std::this_thread::yield();
+#endif
+}
+
 struct DTapeHooks {
 	static void dtape_hook_thread_suspend(void* thread_context, dtape_thread_continuation_callback_f continuationCallback, void* continuationContext, libsimple_lock_t* unlockMe) {
 		if (auto thread = DarlingServer::Thread::currentThread()) {
@@ -805,6 +866,14 @@ void DarlingServer::Server::start() {
 
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
+
+	// describe the machine to IOKit, like a booter would, and start it
+	dtape_platform_info_t platformInfo {};
+	platformInfo.model = platformModel;
+	platformInfo.has_system_id = readHostSystemID(platformInfo.system_id);
+	Thread::kernelSync([&]() {
+		dtape_iokit_start(&platformInfo);
+	});
 
 	while (true) {
 		if (_canRead) {

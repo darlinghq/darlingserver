@@ -63,6 +63,11 @@ uint64_t counter_load(scalable_counter_t* counter) {
 SYSCTL_NODE(, 0, sysctl, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Sysctl internal magic");
 SYSCTL_NODE(, CTL_KERN, kern, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "High kernel, proc, limits &c");
 
+// IOKit declares nodes under these; the trees are not registered, so the names under them still
+// resolve to ENOENT
+SYSCTL_NODE(, CTL_HW, hw, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "hardware");
+SYSCTL_EXTENSIBLE_NODE(, CTL_DEBUG, debug, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Debugging");
+
 // the nodes kern_newsysctl.c defines for the sysctl.* tree
 extern struct sysctl_oid sysctl__sysctl_debug;
 extern struct sysctl_oid sysctl__sysctl_name;

@@ -108,17 +108,6 @@ static struct StalledData {
 } * sStalled;
 IOLock * sStalledClassesLock = NULL;
 
-#ifdef __DARLING__
-/*
- * darlingserver is an ordinary process: the static constructors of the kernel's own classes
- * run when it starts, before dtape_libkern_init() calls preModLoad() for the kernel. The
- * classes constructed until then are kept here and handed to that first load.
- */
-static OSMetaClass ** sBootClasses;
-static unsigned int   sBootClassCount;
-static unsigned int   sBootClassCapacity;
-#endif
-
 struct ExpansionData {
 	OSOrderedSet    * instances;
 	OSKext          * kext;
@@ -618,24 +607,6 @@ OSMetaClass::OSMetaClass(
 	className = (const OSSymbol *)inClassName;
 
 	// sStalledClassesLock taken in preModLoad
-#ifdef __DARLING__
-	if (!sStalled && sBootstrapState == kNoDictionaries) {
-		if (sBootClassCount >= sBootClassCapacity) {
-			unsigned int newCapacity = sBootClassCapacity + kClassCapacityIncrement;
-			OSMetaClass ** newClasses = (OSMetaClass **)kalloc_tag(newCapacity * sizeof(OSMetaClass *), VM_KERN_MEMORY_OSKEXT);
-			if (!newClasses) {
-				panic("OSMetaClass: no memory to record class %s", inClassName);
-			}
-			if (sBootClasses) {
-				memmove(newClasses, sBootClasses, sBootClassCount * sizeof(OSMetaClass *));
-				kfree(sBootClasses, sBootClassCapacity * sizeof(OSMetaClass *));
-			}
-			sBootClasses = newClasses;
-			sBootClassCapacity = newCapacity;
-		}
-		sBootClasses[sBootClassCount++] = this;
-	} else
-#endif
 	if (!sStalled) {
 		/* There's no way we can look up the kext here, unfortunately.
 		 */
@@ -827,19 +798,6 @@ OSMetaClass::preModLoad(const char * kextIdentifier)
 		sStalled->count    = 0;
 		sStalled->kextIdentifier = kextIdentifier;
 		bzero(sStalled->classes, kKModCapacityIncrement * sizeof(OSMetaClass *));
-
-#ifdef __DARLING__
-		if (sBootClassCount) {
-			// the first load is the kernel's own; it gets the classes constructed at process start
-			kfree(sStalled->classes, sStalled->capacity * sizeof(OSMetaClass *));
-			sStalled->classes  = sBootClasses;
-			sStalled->capacity = sBootClassCapacity;
-			sStalled->count    = sBootClassCount;
-			sBootClasses       = NULL;
-			sBootClassCount    = 0;
-			sBootClassCapacity = 0;
-		}
-#endif
 	}
 
 	// keep sStalledClassesLock locked until postModLoad

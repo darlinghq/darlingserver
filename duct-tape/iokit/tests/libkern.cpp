@@ -12,7 +12,8 @@ extern "C" {
 #include <darlingserver/duct-tape/hooks.internal.h>
 }
 
-extern "C" void dtape_libkern_init(void);
+extern "C" void IOLibInit(void);
+extern "C" void dtape_libkern_load_kernel(void (*last)(void));
 extern "C" int printf(const char *, ...);
 
 static int failures = 0;
@@ -84,7 +85,9 @@ int main(void) {
 	hooks.log = log_message;
 	dtape_hooks = &hooks;
 
-	dtape_libkern_init();
+	// what InitIOKit() starts with, without starting IOKit's registry (that needs the rest of the kernel)
+	IOLibInit();
+	dtape_libkern_load_kernel(NULL);
 
 	check_registration();
 

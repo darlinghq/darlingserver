@@ -199,6 +199,26 @@ void lck_grp_free(lck_grp_t* grp) {
 	free(grp);
 };
 
+// nor are lock attributes used: every lock behaves the same
+lck_grp_attr_t* lck_grp_attr_alloc_init(void) {
+	return calloc(1, sizeof(lck_grp_attr_t));
+};
+
+void lck_grp_attr_free(lck_grp_attr_t* attr) {
+	free(attr);
+};
+
+lck_attr_t* lck_attr_alloc_init(void) {
+	return calloc(1, sizeof(lck_attr_t));
+};
+
+void lck_attr_rw_shared_priority(lck_attr_t* attr) {
+};
+
+void lck_attr_free(lck_attr_t* attr) {
+	free(attr);
+};
+
 void lck_mtx_init(lck_mtx_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
 	dtape_mutex_init(&lock->dtape_mutex);
 };
