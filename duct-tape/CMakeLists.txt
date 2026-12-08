@@ -276,6 +276,9 @@ add_custom_target(kernel_mig_generate
 		${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/UserNotification/UNDReplyServer.c
 )
 
+# libkern C++ and IOKit, built with their own configuration
+add_subdirectory(iokit)
+
 add_library(darlingserver_duct_tape STATIC
 	src/init.c
 	src/misc.c
@@ -416,4 +419,5 @@ target_link_libraries(darlingserver_duct_tape PUBLIC
 # private, so that the host include directories of its dependencies do not reach XNU code
 target_link_libraries(darlingserver_duct_tape PRIVATE
 	darlingserver_crypto
+	darlingserver_iokit
 )

@@ -458,8 +458,16 @@ extern kern_return_t vm_map_wire_and_extract_kernel(
 #endif  /* XNU_KERNEL_PRIVATE */
 
 #ifdef __DARLING__
+#ifdef MACH_KERNEL_PRIVATE
 #include <kern/task.h>
 #define kernel_map (kernel_task->map)
+#else
+// code outside osfmk (libkern, IOKit) cannot see struct task
+__BEGIN_DECLS
+extern vm_map_t dtape_kernel_map(void);
+__END_DECLS
+#define kernel_map (dtape_kernel_map())
+#endif
 #else
 extern vm_map_t kernel_map;
 #endif // __DARLING__
