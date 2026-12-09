@@ -16,7 +16,7 @@
 #include <mach/arm/thread_status.h>
 #endif
 
-char version[] = "Darling 11.5";
+// the kernel version comes from the generated version.h (see the IOKit target)
 
 #if __x86_64__ || __i386__
 	// <copied from="xnu://7195.141.2/osfmk/i386/pcb.c"

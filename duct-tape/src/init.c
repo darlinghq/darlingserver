@@ -38,7 +38,6 @@ void ipc_voucher_init(void);
 void mach_init_activity_id(void);
 
 void dtape_timer_init(void);
-void dtape_libkern_init(void);
 void dtape_sysctl_init(void);
 void dtape_mk_timer_init(void);
 
@@ -151,8 +150,6 @@ void dtape_init_in_thread(void) {
 	dtape_log_debug("dtape_sysctl_init");
 	dtape_sysctl_init();
 
-	dtape_log_debug("dtape_libkern_init");
-	dtape_libkern_init();
 };
 
 void dtape_deinit(void) {

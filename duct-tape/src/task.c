@@ -2476,3 +2476,83 @@ task_zone_info(
 }
 
 // </copied>
+
+//
+// task accessors for code outside osfmk (IOKit)
+//
+// osfmk reaches these through macros; code compiled outside osfmk can only call functions, so the
+// same few facts about a task are exposed here.
+//
+
+// osfmk uses the task_reference() macro; code outside osfmk calls the function
+void (task_reference)(task_t task) {
+	task_reference(task);
+};
+
+task_t (current_task)(void) {
+	return current_task_fast();
+};
+
+void* get_bsdtask_info(task_t task) {
+	return task->bsd_info;
+};
+
+vm_map_t get_task_map(task_t task) {
+	return task->map;
+};
+
+boolean_t get_task_pidsuspended(task_t task) {
+	return task->pidsuspended;
+};
+
+boolean_t get_task_suspended(task_t task) {
+	return task->suspend_count > 0;
+};
+
+queue_head_t* task_io_user_clients(task_t task) {
+	return &task->io_user_clients;
+};
+
+boolean_t task_is_gpu_denied(task_t task) {
+	return (task->t_flags & TF_GPU_DENIED) != 0;
+};
+
+void task_set_message_app_suspended(task_t task, boolean_t enable) {
+	task->message_app_suspended = enable;
+};
+
+// in XNU this suspends every user task while the system sleeps; darlingserver's system never sleeps
+void tasks_system_suspend(boolean_t suspend) {
+	dtape_stub_safe();
+};
+
+//
+// BSD process lookups for code outside the BSD kernel (IOKit)
+//
+
+// defined in psynch.c; the BSD kernel's own declaration is in <sys/vm.h>, which this file does not include
+extern struct proc* current_proc(void);
+
+proc_t proc_find(int pid) {
+	// the process returned is referenced until proc_rele(), like XNU's
+	struct proc* found = dtape_proc_find(pid);
+	if (found) {
+		dtape_task_retain(dtape_task_for_proc(found));
+	}
+	return found;
+};
+
+void proc_name(int pid, char* buf, int size) {
+	if (size <= 0) {
+		return;
+	}
+
+	struct proc* found = dtape_proc_find(pid);
+	if (found) {
+		strlcpy(buf, found->p_comm, size);
+	}
+};
+
+int proc_selfpid(void) {
+	return current_proc()->p_pid;
+};
