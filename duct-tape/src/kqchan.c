@@ -147,7 +147,7 @@ static void kqchan_notify(dtape_kqchan_mach_port_t* kqchan) {
 	void* context = __atomic_load_n(&kqchan->context, __ATOMIC_ACQUIRE);
 	dtape_kqchan_mach_port_notification_callback_f callback = __atomic_load_n(&kqchan->callback, __ATOMIC_RELAXED);
 
-	if (!callback) {
+	if (!callback || !context) {
 		return;
 	}
 
@@ -192,21 +192,41 @@ void knote_vanish(struct klist* list, bool make_active) {
 	}
 };
 
+// declares the waiter's intent to wait on the port set's waitq. unlike waitq_assert_wait64(), a waitq that was
+// invalidated in the meantime (the set was destroyed while the waiter was between reading kqchan->waitq and
+// waiting) is not a panic: the waiter is told it was interrupted, and exits. the waitq's memory stays valid until
+// knote_unlink_waitq() has seen the waiter exit, which the set's teardown calls after invalidating the waitq.
+static wait_result_t kqchan_waiter_assert_wait(struct waitq* wq) {
+	wait_result_t result;
+
+	waitq_lock(wq);
+	if (!waitq_valid(wq)) {
+		waitq_unlock(wq);
+		return THREAD_INTERRUPTED;
+	}
+	result = waitq_assert_wait64_locked(wq, IPC_MQUEUE_RECEIVE, THREAD_INTERRUPTIBLE, TIMEOUT_URGENCY_SYS_NORMAL, 0, TIMEOUT_NO_LEEWAY, current_thread());
+	waitq_unlock(wq);
+	return result;
+};
+
 static void kqchan_waitq_waiter_entry(void* context, wait_result_t wait_result) {
 	dtape_kqchan_mach_port_t* kqchan = context;
 	struct waitq* wq = NULL;
 
 	dtape_log_debug("kqchan waitq waiter thread entering");
 
-	while ((wq = kqchan->waitq) != NULL) {
-		if ((wait_result = waitq_assert_wait64(wq, IPC_MQUEUE_RECEIVE, THREAD_INTERRUPTIBLE, 0)) == THREAD_WAITING) {
+	while ((wq = __atomic_load_n(&kqchan->waitq, __ATOMIC_SEQ_CST)) != NULL) {
+		if ((wait_result = kqchan_waiter_assert_wait(wq)) == THREAD_WAITING) {
+			if (__atomic_load_n(&kqchan->waitq, __ATOMIC_SEQ_CST) == NULL) {
+				clear_wait(current_thread(), THREAD_INTERRUPTED);
+			}
 			wait_result = thread_block(NULL);
 		}
 
 		dtape_log_debug("kqchan waitq waiter thread unblocked with wait result: %d", wait_result);
 
-		if (wait_result == THREAD_INTERRUPTED) {
-			// a wakeup with "THREAD_INTERRUPTED" indicates we should die
+		if (wait_result == THREAD_INTERRUPTED || __atomic_load_n(&kqchan->waitq, __ATOMIC_SEQ_CST) == NULL) {
+			// a wakeup with "THREAD_INTERRUPTED" or a cleared waitq indicates we should die
 			break;
 		} else {
 			if (filt_machportpeek(&kqchan->knote) & FILTER_ACTIVE) {
@@ -256,17 +276,22 @@ int knote_unlink_waitq(struct knote *kn, struct waitq *wq) {
 	}
 
 	// the kernel thread will see this and terminate if it's not currently blocked waiting
-	kqchan->waitq = NULL;
+	__atomic_store_n(&kqchan->waitq, NULL, __ATOMIC_SEQ_CST);
 
 	// if the kernel thread *is* currently blocked waiting, wake it up with THREAD_INTERRUPTED (it will know it needs to terminate)
 	clear_wait(kqchan->waiter_thread, THREAD_INTERRUPTED);
+
+	// if the waiter thread was already woken with THREAD_AWAKENED right before we cleared waitq and called clear_wait(),
+	// it could still enter dtape_semaphore_down_simple(waiter_read_semaphore); wake it so it can observe waitq == NULL and exit
+	dtape_semaphore_up(kqchan->waiter_read_semaphore);
 
 	// now release our reference on the kernel thread
 	thread_deallocate(kqchan->waiter_thread);
 	kqchan->waiter_thread = NULL;
 
-	// wait for the waiter thread to die
-	dtape_semaphore_down_simple(kqchan->waiter_death_semaphore);
+	// wait for the waiter thread to die (loop if interrupted so we never destroy semaphores while the waiter still uses them)
+	while (!dtape_semaphore_down_simple(kqchan->waiter_death_semaphore)) {
+	}
 
 	// now destroy the waiter thread death semaphore
 	dtape_semaphore_destroy(kqchan->waiter_death_semaphore);

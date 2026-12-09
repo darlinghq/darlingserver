@@ -1324,9 +1324,16 @@ void DarlingServer::Thread::_s2cWakeForDeath() {
 	if (!_s2cPin(true)) {
 		return;
 	}
-	dtape_semaphore_up(_s2cPerformSempahore);
-	dtape_semaphore_up(_s2cInterruptEnterSemaphore);
-	dtape_semaphore_up(_s2cReplySempahore);
+	// threads the server starts itself (the waiter of a port set kqchan, for one) have no S2C semaphores
+	if (_s2cPerformSempahore) {
+		dtape_semaphore_up(_s2cPerformSempahore);
+	}
+	if (_s2cInterruptEnterSemaphore) {
+		dtape_semaphore_up(_s2cInterruptEnterSemaphore);
+	}
+	if (_s2cReplySempahore) {
+		dtape_semaphore_up(_s2cReplySempahore);
+	}
 	_s2cUnpin();
 };
 

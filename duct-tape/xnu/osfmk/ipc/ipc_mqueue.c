@@ -1646,6 +1646,7 @@ ipc_mqueue_set_peek(ipc_mqueue_t mq)
 	 * have an end-of-life event to deliver.
 	 */
 	if (!imq_is_valid(mq)) {
+		imq_unlock(mq);
 		return 1;
 	}
 
