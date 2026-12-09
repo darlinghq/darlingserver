@@ -1301,8 +1301,19 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	thread_unlock(&thread->xnu_thread);
 	libsimple_lock_unlock(&thread->suspension_gate);
 
-	// wake a thread waiting in thread_wait() for this one to park: a thread that is dying never will. taking the
-	// mutex orders this after a waiter's check of the flag (the waiter holds the mutex until it waits).
+	// x86Sim (willi/darlingserver#10): off its task's thread list, as XNU's thread_terminate_daemon() takes a terminated
+	// thread: task_threads() no longer lists it. A dead thread kept until its process dies is released later, and
+	// dtape_thread_destroy() then leaves the list alone.
+	task_lock(thread->xnu_thread.task);
+	if (!thread->off_task_list) {
+		queue_remove(&thread->xnu_thread.task->threads, &thread->xnu_thread, thread_t, task_threads);
+		thread->xnu_thread.task->thread_count--;
+		thread->off_task_list = true;
+	}
+	task_unlock(thread->xnu_thread.task);
+
+	// x86Sim (GitHub x86sim/x86sim#231): wake whoever waits in thread_wait() for this thread to park: it never will.
+	// Taking the mutex orders this after a waiter's check of the flag (it holds the mutex until it waits).
 	dtape_mutex_lock(&thread->suspension_mutex);
 	dtape_mutex_unlock(&thread->suspension_mutex);
 	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
@@ -2897,14 +2908,12 @@ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 	// like XNU's, this returns once the thread no longer runs user code: once it waits suspended, or while it waits
 	// for its exception to be handled. the latter matters for exception handlers that suspend the faulting thread
 	// before they reply; the thread can't take the suspension signal before it has the reply.
-	//
-	// Or once it is dying, as XNU's returns for a terminated thread. A thread suspended while it exits never parks:
-	// mldr's __darling_thread_terminate blocks every signal before it checks out, so the suspension signal is never
-	// handled, and thread_suspend() waited for ever (a stop-the-world collector that suspends every thread of a task
-	// hung on a short-lived one).
+	// x86Sim (GitHub x86sim/x86sim#231): or once it is dying, as XNU's returns for a terminated thread. A thread
+	// suspended while it exits never parks: it blocks every signal before it checks out (mldr's
+	// __darling_thread_terminate), so the suspension signal is never handled, and thread_suspend() waited for ever
+	// (a stop-the-world GC hung on a short-lived thread).
 	dtape_mutex_lock(&thread->suspension_mutex);
-	while (!thread->waiting_suspended && !thread->processing_signal &&
-	    !__atomic_load_n(&thread->suspension_dying, __ATOMIC_ACQUIRE)) {
+	while (!thread->waiting_suspended && !thread->processing_signal && !__atomic_load_n(&thread->suspension_dying, __ATOMIC_ACQUIRE)) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);
