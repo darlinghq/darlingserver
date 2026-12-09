@@ -1,0 +1,20 @@
+// the kernel version variables (see libkern/version.h)
+
+#include <libkern/version.h>
+
+const int version_major = VERSION_MAJOR;
+const int version_minor = VERSION_MINOR;
+const char version_variant[] = VERSION_VARIANT;
+const int version_revision = VERSION_REVISION;
+const int version_stage = VERSION_STAGE;
+const int version_prerelease_level = VERSION_PRERELEASE_LEVEL;
+const char osbuild_config[] = OSBUILD_CONFIG;
+const char ostype[] = OSTYPE;
+const char osrelease[] = OSRELEASE;
+const char osbuilder[] = "darling";
+
+// the same text Darling's uname() reports as the kernel version
+const char version[] = "Darwin Kernel Version " OSRELEASE;
+
+// the OS build version is set at run time
+char osversion[OSVERSIZE];

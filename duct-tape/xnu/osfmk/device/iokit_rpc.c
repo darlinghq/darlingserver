@@ -415,6 +415,7 @@ iokit_label_dext_task(task_t task)
 	return ipc_space_add_label(task->itk_space, IPC_LABEL_DEXT);
 }
 
+#ifndef __DARLING__
 /* need to create a pmap function to generalize */
 unsigned int
 IODefaultCacheBits(addr64_t pa)
@@ -578,6 +579,41 @@ IOGetLastPageNumber(void)
 #error unknown arch
 #endif
 }
+#else // __DARLING__
+// darlingserver has no physical memory and no pmap: device memory cannot be mapped,
+// so there is never anything to unmap or to change the cache mode of
+unsigned int
+IODefaultCacheBits(addr64_t pa)
+{
+	return VM_WIMG_DEFAULT;
+}
+
+kern_return_t
+IOMapPages(vm_map_t map, mach_vm_address_t va, mach_vm_address_t pa,
+    mach_vm_size_t length, unsigned int options)
+{
+	return KERN_NOT_SUPPORTED;
+}
+
+kern_return_t
+IOUnmapPages(vm_map_t map, mach_vm_address_t va, mach_vm_size_t length)
+{
+	return KERN_SUCCESS;
+}
+
+kern_return_t
+IOProtectCacheMode(vm_map_t map, mach_vm_address_t va,
+    mach_vm_size_t length, unsigned int options)
+{
+	return KERN_NOT_SUPPORTED;
+}
+
+ppnum_t
+IOGetLastPageNumber(void)
+{
+	return 0;
+}
+#endif // __DARLING__
 
 
 void IOGetTime( mach_timespec_t * clock_time);
