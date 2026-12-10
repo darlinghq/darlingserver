@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/code-signing.hpp>
@@ -1029,8 +1030,24 @@ std::string DarlingServer::Server::prefix() const {
 	return _prefix;
 };
 
+// a thread whose work throws (doWork() finding both a pending call and a pending continuation, for one) would end the
+// server, and with it every process: the thread's process is ended instead
+static void workThrew(const std::shared_ptr<DarlingServer::Thread>& thread, const char* what) {
+	auto process = thread->process();
+	serverLog.error() << *thread << ": its work threw (" << what << "); its process is ended" << serverLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
 void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
-	thread->doWork();
+	try {
+		thread->doWork();
+	} catch (const std::exception& e) {
+		workThrew(thread, e.what());
+	} catch (...) {
+		workThrew(thread, "not a std::exception");
+	}
 };
 
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
