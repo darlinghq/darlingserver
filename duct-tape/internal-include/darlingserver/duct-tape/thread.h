@@ -22,16 +22,39 @@ struct dtape_opaque_ksyn_waitq_element {
 	char opaque[64];
 };
 
+// The Mach ARM64 thread and NEON state layouts are guest ABI, even on an
+// x86-64 server. The XNU ARM state headers depend on the build architecture.
+#if __aarch64__
+typedef arm_thread_state64_t dtape_arm64_thread_state_t;
+typedef arm_neon_state64_t dtape_arm64_float_state_t;
+#else
+typedef struct dtape_arm64_thread_state {
+	uint64_t x[29];
+	uint64_t fp, lr, sp, pc;
+	uint32_t cpsr, flags;
+} dtape_arm64_thread_state_t;
+
+typedef struct dtape_arm64_float_state {
+	_Alignas(16) uint64_t q[32][2];
+	uint32_t fpsr, fpcr;
+} dtape_arm64_float_state_t;
+#endif
+
 typedef struct dtape_thread_user_state {
 	LIST_ENTRY(dtape_thread_user_state) link;
 
-#if __x86_64__
-	x86_thread_state_t thread_state;
-	x86_float_state_t float_state;
-#elif __aarch64__
-	arm_unified_thread_state_t thread_state;
-	arm_neon_state64_t float_state;
+	union {
+#if __x86_64__ || __i386__
+		struct {
+			x86_thread_state_t thread_state;
+			x86_float_state_t float_state;
+		};
 #endif
+		struct {
+			dtape_arm64_thread_state_t arm_thread_state;
+			dtape_arm64_float_state_t arm_float_state;
+		};
+	};
 
 	// the exception state of the signal frame, if the guest supplied it
 	bool has_exception_state;
