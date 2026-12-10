@@ -780,6 +780,18 @@ void DarlingServer::Server::_noteCallForSpin(uint64_t arrivalNs) {
 	_spinArmed = !_spinBackedOff && _gapAverageNs < _spinNs;
 };
 
+// a monitor's callback that throws (a kqchan socket's short message, an unknown number, a thread that has gone) would
+// leave the main loop and end the server: the monitor is dropped instead
+void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what) {
+	serverLog.error() << "a monitor's callback threw (" << what << "); the monitor is dropped" << serverLog.endLog;
+	try {
+		removeMonitor(monitor);
+	} catch (const std::exception& e) {
+		// the callback may have closed its descriptor already
+		serverLog.error() << "the monitor could not be removed (" << e.what() << ")" << serverLog.endLog;
+	}
+};
+
 void DarlingServer::Server::start() {
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
@@ -973,7 +985,13 @@ void DarlingServer::Server::start() {
 					continue;
 				}
 
-				aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				try {
+					aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				} catch (const std::exception& e) {
+					_dropMonitorThatThrew(aliveMonitor, e.what());
+				} catch (...) {
+					_dropMonitorThatThrew(aliveMonitor, "not a std::exception");
+				}
 			}
 		}
 

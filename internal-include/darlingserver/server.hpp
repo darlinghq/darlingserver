@@ -72,6 +72,7 @@ namespace DarlingServer {
 		std::mutex _monitorsLock;
 
 		void _worker(std::shared_ptr<Thread> thread);
+		void _dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what);
 
 		friend struct ::DTapeHooks;
 
