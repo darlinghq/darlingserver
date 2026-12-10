@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Lubos Dolezel */
 #include <darlingserver/kernel-control.hpp>
+#include <darlingserver/network-authority.hpp>
 #include <darlingserver/server.hpp>
 
 #include <arpa/inet.h>
@@ -13,6 +14,8 @@
 #include <linux/if_ether.h>
 #include <linux/if_tun.h>
 #include <limits>
+#include <map>
+#include <optional>
 #include <string_view>
 #include <system_error>
 #include <sys/ioctl.h>
@@ -24,6 +27,7 @@
 using DarlingServer::FD;
 using DarlingServer::Monitor;
 using DarlingServer::Server;
+using DarlingServer::KernelControl::ChannelID;
 
 namespace {
     // Darwin's AF_INET and AF_INET6 in the UTUN packet header.
@@ -31,6 +35,7 @@ namespace {
     constexpr uint32_t darwinInet6 = 30;
     constexpr size_t maxPacket = UINT16_MAX + 40 + sizeof(uint32_t);
     constexpr unsigned batchSize = 32;
+    constexpr uint8_t channelFrameVersion = 1;
 
     struct Packet {
         std::array<uint8_t, maxPacket> bytes;
@@ -137,6 +142,39 @@ namespace {
         return size < 0 ? -errno : static_cast<size_t>(size) == packet.length ? 0 : -EIO;
     }
 
+    int readChannel(int fd, Packet& packet) {
+        uint8_t version;
+        struct iovec vectors[] = {
+            { &version, sizeof version },
+            { packet.bytes.data(), packet.bytes.size() },
+        };
+        struct msghdr message = {};
+        message.msg_iov = vectors;
+        message.msg_iovlen = 2;
+        ssize_t size = recvmsg(fd, &message, MSG_DONTWAIT);
+        if (size < 0)
+            return -errno;
+        if (size == 0)
+            return -ENODATA;
+        if ((message.msg_flags & MSG_TRUNC) || version != channelFrameVersion || size == 1)
+            return -EMSGSIZE;
+        packet.length = size - 1;
+        return 0;
+    }
+
+    int writeChannel(int fd, Packet& packet) {
+        uint8_t version = channelFrameVersion;
+        struct iovec vectors[] = {
+            { &version, sizeof version },
+            { packet.bytes.data(), packet.length },
+        };
+        struct msghdr message = {};
+        message.msg_iov = vectors;
+        message.msg_iovlen = 2;
+        ssize_t size = sendmsg(fd, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
+        return size < 0 ? -errno : static_cast<size_t>(size) == packet.length + 1 ? 0 : -EIO;
+    }
+
     using PacketIO = int (*)(int, Packet&);
 
     bool relay(int from, int to, Packet& pending, PacketIO read, PacketIO write, bool peerClosed = false) {
@@ -176,16 +214,24 @@ namespace {
             Packet toSocket;
         };
 
+        struct Channel {
+            ChannelID id;
+            uint64_t owner;
+            std::shared_ptr<Monitor> peer;
+        };
+
         uint64_t cookie = 0;
         std::mutex lock;
         std::shared_ptr<Monitor> socketMonitor;
         std::unique_ptr<Link> link;
+        std::optional<Channel> channel;
         uint32_t unit = 0;
         bool closed = false;
     };
 
     std::mutex registryLock;
     std::unordered_map<uint64_t, std::shared_ptr<Connection>> registry;
+    std::map<ChannelID, std::weak_ptr<Connection>> channels;
 
     std::shared_ptr<Connection> lookup(int fd) {
         uint64_t cookie;
@@ -200,11 +246,43 @@ namespace {
         Server::sharedInstance().removeMonitor(connection.socketMonitor);
         if (connection.link)
             Server::sharedInstance().removeMonitor(connection.link->tunnelMonitor);
+        if (connection.channel && connection.channel->peer)
+            Server::sharedInstance().removeMonitor(connection.channel->peer);
         connection.closed = true;
         connection.link.reset();
         connection.socketMonitor.reset();
         std::lock_guard guard(registryLock);
+        if (connection.channel)
+            channels.erase(connection.channel->id);
         registry.erase(connection.cookie);
+    }
+
+    void updateMonitoring(Connection& connection) {
+        auto& link = *connection.link;
+        const auto& endpoint = connection.channel ? connection.channel->peer : connection.socketMonitor;
+        Monitor::Event socketEvents = Monitor::Event::HangUp;
+        Monitor::Event tunnelEvents = Monitor::Event::HangUp;
+        if (endpoint) {
+            // Watch only the side that can make each direction progress.
+            if (link.toTunnel.length)
+                tunnelEvents = tunnelEvents | Monitor::Event::Writable;
+            else
+                socketEvents = socketEvents | Monitor::Event::Readable;
+            if (link.toSocket.length)
+                socketEvents = socketEvents | Monitor::Event::Writable;
+            else
+                tunnelEvents = tunnelEvents | Monitor::Event::Readable;
+            endpoint->setEvents(socketEvents);
+        }
+        if (connection.channel)
+            connection.socketMonitor->setEvents(Monitor::Event::HangUp);
+        link.tunnelMonitor->setEvents(tunnelEvents);
+    }
+
+    void closeChannelPeer(Connection& connection) {
+        Server::sharedInstance().removeMonitor(connection.channel->peer);
+        connection.channel->peer.reset();
+        updateMonitoring(connection);
     }
 
     void service(const std::weak_ptr<Connection>& weak, const std::shared_ptr<Monitor>& ready, Monitor::Event events) {
@@ -215,45 +293,48 @@ namespace {
         if (connection->closed)
             return;
         auto& link = connection->link;
-        if (link && ready == connection->socketMonitor && !!(events & Monitor::Event::HangUp)) {
+        auto endpoint = connection->channel ? connection->channel->peer : connection->socketMonitor;
+        if (link && endpoint && ready == endpoint && !!(events & Monitor::Event::HangUp)) {
             // A final send may already be queued when the client closes. Drain
             // it before dropping the TUN fd, with the same per-event budget.
             int socket = ready->fd()->fd();
             int tunnel = link->tunnelMonitor->fd()->fd();
-            if (relay(socket, tunnel, link->toTunnel, readSocket, writeTunnel, true) && !link->toTunnel.length)
+            auto read = connection->channel ? readChannel : readSocket;
+            if (relay(socket, tunnel, link->toTunnel, read, writeTunnel, true) && !link->toTunnel.length)
                 return;
-            closeConnection(*connection);
+            if (connection->channel)
+                closeChannelPeer(*connection);
+            else
+                closeConnection(*connection);
             return;
         }
+        const bool control = ready == connection->socketMonitor;
+        const bool tunnelReady = link && ready == link->tunnelMonitor;
+        if (!control && !tunnelReady && ready != endpoint)
+            return; // Closing a channel can leave one event in the current epoll batch.
         if (!!(events & (Monitor::Event::Error | Monitor::Event::HangUp))) {
-            closeConnection(*connection);
+            if (!control && !tunnelReady && connection->channel)
+                closeChannelPeer(*connection);
+            else
+                closeConnection(*connection);
             return;
         }
 
-        if (!link)
+        if (!link || !endpoint || (control && connection->channel))
             return;
-        int socket = connection->socketMonitor->fd()->fd();
+        int socket = endpoint->fd()->fd();
         int tunnel = link->tunnelMonitor->fd()->fd();
-        if (!relay(socket, tunnel, link->toTunnel, readSocket, writeTunnel) ||
-            !relay(tunnel, socket, link->toSocket, readTunnel, writeSocket)) {
-            closeConnection(*connection);
+        auto read = connection->channel ? readChannel : readSocket;
+        auto write = connection->channel ? writeChannel : writeSocket;
+        if (!relay(socket, tunnel, link->toTunnel, read, writeTunnel) ||
+            !relay(tunnel, socket, link->toSocket, readTunnel, write)) {
+            if (connection->channel)
+                closeChannelPeer(*connection);
+            else
+                closeConnection(*connection);
             return;
         }
-
-        // Watch only the side that can make each direction progress. Bounded
-        // batches leave a busy fd level-triggered for the next event-loop pass.
-        Monitor::Event socketEvents = Monitor::Event::HangUp;
-        Monitor::Event tunnelEvents = Monitor::Event::HangUp;
-        if (link->toTunnel.length)
-            tunnelEvents = tunnelEvents | Monitor::Event::Writable;
-        else
-            socketEvents = socketEvents | Monitor::Event::Readable;
-        if (link->toSocket.length)
-            socketEvents = socketEvents | Monitor::Event::Writable;
-        else
-            tunnelEvents = tunnelEvents | Monitor::Event::Readable;
-        connection->socketMonitor->setEvents(socketEvents);
-        link->tunnelMonitor->setEvents(tunnelEvents);
+        updateMonitoring(*connection);
     }
 
     std::shared_ptr<Monitor> monitor(std::shared_ptr<FD> fd,
@@ -339,5 +420,118 @@ int DarlingServer::KernelControl::attachUtun(int client, FD tunnel, uint32_t& un
     }
     connection->link = std::move(link);
     connection->unit = unit;
+    return 0;
+}
+
+int DarlingServer::KernelControl::enableChannel(int client, int callerProcDirectory,
+    uint64_t callerIdentity) {
+    auto connection = lookup(client);
+    if (!connection)
+        return -ENOTTY;
+    std::lock_guard guard(connection->lock);
+    if (!connection->link)
+        return -EINVAL;
+    int status = checkTunnelNetworkAuthority(connection->link->tunnelMonitor->fd()->fd(),
+        callerProcDirectory);
+    if (status < 0)
+        return status;
+    if (connection->channel)
+        return -EEXIST;
+
+    ChannelID id;
+    if (getentropy(id.data(), id.size()) < 0)
+        return -errno;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    {
+        std::lock_guard registryGuard(registryLock);
+        if (!channels.emplace(id, connection).second)
+            return -EAGAIN;
+    }
+    connection->channel.emplace(Connection::Channel{id, callerIdentity, {}});
+    try {
+        updateMonitoring(*connection);
+    } catch (const std::system_error& error) {
+        connection->channel.reset();
+        std::lock_guard registryGuard(registryLock);
+        channels.erase(id);
+        return -error.code().value();
+    }
+    return 0;
+}
+
+int DarlingServer::KernelControl::disableChannel(int client) {
+    auto connection = lookup(client);
+    if (!connection)
+        return -ENOTTY;
+    std::lock_guard guard(connection->lock);
+    if (!connection->link)
+        return -EINVAL;
+    if (!connection->channel)
+        return -ENXIO;
+    auto& channel = *connection->channel;
+    if (channel.peer)
+        Server::sharedInstance().removeMonitor(channel.peer);
+    {
+        std::lock_guard registryGuard(registryLock);
+        channels.erase(channel.id);
+    }
+    connection->channel.reset();
+    updateMonitoring(*connection);
+    return 0;
+}
+
+int DarlingServer::KernelControl::getChannelID(int client, ChannelID& id) {
+    auto connection = lookup(client);
+    if (!connection)
+        return -ENOTTY;
+    std::lock_guard guard(connection->lock);
+    if (!connection->link)
+        return -EINVAL;
+    if (!connection->channel)
+        return -ENXIO;
+    id = connection->channel->id;
+    return 0;
+}
+
+int DarlingServer::KernelControl::openChannel(const ChannelID& id, uint64_t callerIdentity, FD& client) {
+    std::shared_ptr<Connection> connection;
+    {
+        std::lock_guard guard(registryLock);
+        auto entry = channels.find(id);
+        if (entry != channels.end())
+            connection = entry->second.lock();
+    }
+    if (!connection)
+        return -ENOENT;
+    std::lock_guard guard(connection->lock);
+    if (connection->closed || !connection->channel || connection->channel->id != id)
+        return -ENOENT;
+    auto& channel = *connection->channel;
+    if (channel.owner != callerIdentity)
+        return -EACCES;
+    if (channel.peer)
+        return -EBUSY;
+
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0)
+        return -errno;
+    FD serverEnd(pair[0]);
+    FD guestEnd(pair[1]);
+    int offset = 0;
+    if (setsockopt(guestEnd.fd(), SOL_SOCKET, SO_PEEK_OFF, &offset, sizeof offset) < 0)
+        return -errno;
+
+    auto peer = monitor(std::make_shared<FD>(std::move(serverEnd)), connection, Monitor::Event::HangUp);
+    Server::sharedInstance().addMonitor(peer);
+    channel.peer = peer;
+    try {
+        updateMonitoring(*connection);
+    } catch (const std::system_error& error) {
+        Server::sharedInstance().removeMonitor(peer);
+        channel.peer.reset();
+        return -error.code().value();
+    }
+    client = std::move(guestEnd);
     return 0;
 }

@@ -1014,6 +1014,26 @@ calls = [
 	], [
 		('unit', 'uint32_t'),
 	]),
+
+	('kernel_control_set_channel', [
+		('socket', '@fd'),
+		('enabled', 'bool'),
+	], []),
+
+	('kernel_control_channel_id', [
+		('socket', '@fd'),
+	], [
+		('id_first', 'uint64_t'),
+		('id_second', 'uint64_t'),
+	]),
+
+	('skywalk_open_channel', [
+		('id_first', 'uint64_t'),
+		('id_second', 'uint64_t'),
+		('port', 'uint32_t'),
+	], [
+		('channel', '@fd'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

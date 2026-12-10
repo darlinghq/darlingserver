@@ -59,6 +59,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	}
 
 	_pidfd = std::make_shared<FD>(std::move(pidfd));
+	_procDirectory = FD(open(("/proc/" + std::to_string(id)).c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
 
 	// we could use stat instead of status, but it's more complicated with comm potentially getting in the way of parsing (it can include whitespace and parentheses)
 	std::ifstream statusFile("/proc/" + std::to_string(id) + "/status");
@@ -174,6 +175,10 @@ DarlingServer::Process::NSID DarlingServer::Process::nsid() const {
 
 DarlingServer::EternalID DarlingServer::Process::eternalID() const {
 	return _eid;
+};
+
+int DarlingServer::Process::procDirectory() const {
+	return _procDirectory.fd();
 };
 
 void DarlingServer::Process::_setEternalID(EternalID eid) {
