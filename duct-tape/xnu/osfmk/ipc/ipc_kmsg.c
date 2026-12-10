@@ -3555,6 +3555,25 @@ ipc_kmsg_copyin_ool_descriptor(
 			return NULL;
 		}
 		dsc->address = (void *)*copy;
+#ifdef __DARLING__
+		/*
+		 * The region takes round_page(length) bytes of the copy space,
+		 * and the memset above touched all of them, but vm_map_copyin()
+		 * removes only the range rounded to the map's page size, which
+		 * is the host's. Where the host's page is smaller than ours
+		 * (4 KiB against 16 KiB on arm64), the rest of the slot stayed
+		 * mapped, and resident, for the life of the server.
+		 */
+		{
+			vm_map_offset_t copied_end = vm_map_round_page(*paddr + length,
+			    VM_MAP_PAGE_MASK(ipc_kernel_copy_map));
+			vm_map_offset_t slot_end = *paddr + round_page(length);
+			if (slot_end > copied_end) {
+				(void) vm_deallocate(ipc_kernel_copy_map, (vm_offset_t)copied_end,
+				    (vm_size_t)(slot_end - copied_end));
+			}
+		}
+#endif /* __DARLING__ */
 		*paddr += round_page(length);
 		*space_needed -= round_page(length);
 	} else {
