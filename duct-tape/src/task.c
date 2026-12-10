@@ -1171,6 +1171,13 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
 		goto out;
 	}
 
+	// never the kernel task's control, read or inspect port (pid 0): its map is the server's own memory. As on macOS,
+	// where task_for_pid(0) fails even for root; root gets its name port there, which serves info calls only, and so
+	// does this one (convert_task_name_to_port, below)
+	if (pid == 0 && flavor != TASK_FLAVOR_NAME) {
+		goto out;
+	}
+
 	looked_up_task = dtape_hooks->task_lookup(pid, true, true);
 	if (!looked_up_task) {
 		goto out;
