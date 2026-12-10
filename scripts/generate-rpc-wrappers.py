@@ -996,6 +996,16 @@ calls = [
 	], [
 		('signal', 'int32_t'),
 	]),
+
+	# The reply payload is a Darwin errno, separate from RPC transport errors.
+	('work_interval_ctl', [
+		('operation', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('argument', 'void*', 'uint64_t'),
+		('length', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
