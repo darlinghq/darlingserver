@@ -31,6 +31,7 @@
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <darlingserver/mach-sq.h>
+#include <darlingserver/kernel-control.hpp>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/platform-identity.hpp>
@@ -2426,3 +2427,43 @@ void DarlingServer::Call::IosurfaceGetState::processCall() {
 
 	_sendReply(code, state.holders, state.memoryUsers, state.flags);
 };
+
+void DarlingServer::Call::KernelControlOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = KernelControl::openSocket(client);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::KernelControlQuery::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t unit = 0;
+	int status = process ? KernelControl::querySocket(_body.socket, unit) : -ESRCH;
+	_sendReply(status, unit);
+}
+
+void DarlingServer::Call::KernelControlAttachUtun::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t unit = 0;
+	int status = -ESRCH;
+	if (process) {
+		FD tunnel(_body.tunnel);
+		_body.tunnel = -1;
+		try {
+			status = KernelControl::attachUtun(_body.socket, std::move(tunnel), unit);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, unit);
+}

@@ -96,6 +96,13 @@ namespace DarlingServer {
 			}
 			return -1;
 		}
+		int extractDescriptorAtSlot(size_t slot) {
+			if (slot >= fds.size() || fds[slot] == -1) return -1;
+			int fd = fds[slot];
+			fds[slot] = -1;
+			if (afterDescriptorExtract) afterDescriptorExtract(fd);
+			return fd;
+		}
 		void replaceDescriptors(const std::vector<int>& n) { fds = n; }
 	};
 

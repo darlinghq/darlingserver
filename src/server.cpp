@@ -1194,6 +1194,22 @@ void DarlingServer::Monitor::disable() {
 	}
 };
 
+void DarlingServer::Monitor::setEvents(Event events) {
+	std::unique_lock lock(_lock);
+	uint32_t mask = static_cast<uint32_t>(events) | (_events & (EPOLLET | EPOLLONESHOT));
+	if (mask == _events)
+		return;
+	if (_server) {
+		struct epoll_event settings{};
+		settings.data.ptr = this;
+		settings.events = mask;
+		if (epoll_ctl(_server->_epollFD, EPOLL_CTL_MOD, _fd->fd(), &settings) < 0)
+			throw std::system_error(errno, std::generic_category(), "Failed to modify descriptor in epoll context");
+	}
+	_events = mask;
+	_userEvents = events;
+};
+
 std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
 	return _fd;
 };
