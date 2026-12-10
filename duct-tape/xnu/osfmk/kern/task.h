@@ -249,7 +249,7 @@ struct task {
 	uint32_t  p_switch;                                /* total processor switches */
 	uint32_t  ps_switch;                       /* total pset switches */
 
-#ifdef  MACH_BSD
+#if defined(MACH_BSD) || defined(__DARLING__)
 	void * XNU_PTRAUTH_SIGNED_PTR("task.bsd_info") bsd_info;
 #endif
 	kcdata_descriptor_t             corpse_info;
