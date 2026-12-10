@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 Lubos Dolezel */
 
 #include <darlingserver/duct-tape.h>
+#include <darlingserver/rpc-supplement.h>
 #include <kern/ipc_tt.h>
 #include <kern/thread.h>
 #include <kern/work_interval.h>
@@ -120,4 +121,30 @@ int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argu
 	default:
 		return ENOTSUP;
 	}
+}
+
+int dtape_work_interval_instance(uint32_t phase, uint64_t interval, uint64_t start, uint64_t deadline,
+                                uint64_t finish, uint64_t complexity)
+{
+	if (!interval || phase < dserver_work_interval_start || phase > dserver_work_interval_finish) {
+		return EINVAL;
+	}
+
+	struct kern_work_interval_args args = {
+		.work_interval_id = interval,
+		.start = start,
+		.finish = finish,
+		.deadline = deadline,
+		.phase = phase,
+		.complexity = complexity,
+	};
+	kern_return_t result = kern_work_interval_notify(current_thread(), &args);
+	/* A detached update or finish is harmless on macOS. The kernel still
+	 * rejects the notification itself if the caller does not own and belong
+	 * to the interval. */
+	if (result == KERN_SUCCESS ||
+	    (result == KERN_INVALID_ARGUMENT && phase != dserver_work_interval_start)) {
+		return 0;
+	}
+	return EINVAL;
 }

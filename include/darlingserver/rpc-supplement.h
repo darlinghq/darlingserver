@@ -821,6 +821,12 @@ typedef struct dserver_iosurface_gpu_buffer {
 	char render_node[DSERVER_IOSURFACE_RENDER_NODE_MAX];
 } dserver_iosurface_gpu_buffer_t;
 
+typedef enum dserver_work_interval_phase {
+	dserver_work_interval_start = 1,
+	dserver_work_interval_update = 2,
+	dserver_work_interval_finish = 3,
+} dserver_work_interval_phase_t;
+
 DSERVER_RPC_WIRE_END
 
 #if __cplusplus

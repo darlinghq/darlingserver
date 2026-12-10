@@ -835,6 +835,11 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
 
 	uint64_t urgency_param1, urgency_param2;
 	kwi_args->urgency = (uint16_t)thread_get_urgency(thread, &urgency_param1, &urgency_param2);
+#ifdef __DARLING__
+	if (kwi_args->phase != 0) {
+		kwi_args->create_flags = work_interval->wi_create_flags;
+	}
+#endif
 
 	splx(s);
 
