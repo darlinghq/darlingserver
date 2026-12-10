@@ -58,6 +58,7 @@ cat >>"$work/harness.c" <<'C'
 /* Values from duct-tape/xnu/osfmk/mach/kern_return.h, mach/message.h and ipc/ipc_init.c. */
 #define KERN_SUCCESS 0
 #define KERN_INVALID_ADDRESS 1
+#define KERN_INVALID_ARGUMENT 4
 #define KERN_FAILURE 5
 #define KERN_RESOURCE_SHORTAGE 6
 #define MACH_MSG_SUCCESS 0
