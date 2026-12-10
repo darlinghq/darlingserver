@@ -57,6 +57,9 @@
 
 // bounds of the server's loops over words the task can also change
 #define SQ_ATTEMPTS 64
+// a set's selections that come back to be tried again, before the set leaves the mode: each may walk every member's
+// queue, and the task can make every one a retry
+#define SQ_SET_RETRIES 4
 
 typedef struct dtape_sq_slot {
 	struct dtape_sq_region* region;
@@ -1247,6 +1250,7 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
 		goto leave;
 	}
 
+	uint32_t retries = 0;
 	for (uint32_t attempt = 0; attempt < SQ_ATTEMPTS; attempt++) {
 		dsq_set_pick_t pick;
 		dtape_sq_slot_t* member;
@@ -1266,6 +1270,9 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
 		result = dsq_set_select(&region->view, pslot->index, DSQ_EPOCH_ANY, &pick);
 		if (result == DSQ_RETRY) {
 			dsq_set_exit(&region->view, pslot->index);
+			if (++retries >= SQ_SET_RETRIES) {
+				goto leave;
+			}
 			continue;
 		}
 		if (result == DSQ_EMPTY) {
