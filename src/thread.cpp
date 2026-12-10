@@ -514,6 +514,17 @@ bool DarlingServer::Thread::waitingForReply() const {
 
 static const auto microthreadLog = DarlingServer::Log("microthread");
 
+// a call of this thread's threw: nothing above the call would catch it, and std::terminate would end the server (and
+// with it every process). The call's process is ended instead, and said in the log. The reply can't be made up: each
+// call's has its own shape, and one may already have been sent.
+static void callThrew(DarlingServer::Thread* self, const char* what) {
+	auto process = self->process();
+	threadLog.error() << *self << ": a call threw (" << what << "); its process is ended, not the server" << threadLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
 // this runs in the context of the microthread (i.e. with the microthread's stack active)
 void DarlingServer::Thread::microthreadWorker() {
 	// The microthread can move to another host while processing a call. Its
@@ -526,7 +537,13 @@ void DarlingServer::Thread::microthreadWorker() {
 
 	self->_currentContinuation = nullptr;
 	self->makePendingCallActive();
-	self->_activeCall->processCall();
+	try {
+		self->_activeCall->processCall();
+	} catch (const std::exception& e) {
+		callThrew(self, e.what());
+	} catch (...) {
+		callThrew(self, "(not a std::exception)");
+	}
 
 	if (self->_handlingInterruptedCall) {
 		self->_didSyscallReturnDuringInterrupt = true;
