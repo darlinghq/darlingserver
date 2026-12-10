@@ -1831,35 +1831,47 @@ void DarlingServer::Call::Groups::processCall() {
 	_sendReply(code, oldGroups.size());
 };
 
+// A debug list is written into a memory file, rewound and sent. It used to go into a fresh pipe before the reply that
+// hands the reader its end, so a list longer than the pipe's buffer (64 KiB: a process with a few thousand ports)
+// blocked the server's thread in write() for good.
+static int debugListFile(int* fd) {
+	*fd = memfd_create("dserver-debug-list", MFD_CLOEXEC);
+	return *fd >= 0 ? 0 : -errno;
+}
+
+static void debugListRewind(int fd) {
+	if (fd >= 0)
+		lseek(fd, 0, SEEK_SET);
+}
+
 void DarlingServer::Call::DebugListProcesses::processCall() {
 	int code = 0;
 	auto processes = processRegistry().copyEntries();
-	int pipes[2] = {-1, -1};
+	int fd = -1;
 
-	code = pipe(pipes);
+	code = debugListFile(&fd);
 	if (code == 0) {
 		for (const auto& process: processes) {
 			dserver_debug_process_t debugProcess;
 			debugProcess.pid = process->nsid();
 			debugProcess.port_count = dtape_debug_task_port_count(process->_dtapeTask);
-			write(pipes[1], &debugProcess, sizeof(debugProcess));
+			write(fd, &debugProcess, sizeof(debugProcess));
 		}
-
-		close(pipes[1]);
 	}
 
-	_sendReply(code, processes.size(), pipes[0]);
+	debugListRewind(fd);
+	_sendReply(code, processes.size(), fd);
 };
 
 void DarlingServer::Call::DebugListPorts::processCall() {
 	int code = 0;
 	uint64_t portCount = 0;
-	int pipes[2] = {-1, -1};
+	int fd = -1;
 
 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
 		auto process = *maybeProcess;
 
-		code = pipe(pipes);
+		code = debugListFile(&fd);
 		if (code == 0) {
 			portCount = dtape_debug_task_list_ports(process->_dtapeTask, [](void* context, const dtape_debug_port_t* port) {
 				int& writeFD = *(int*)context;
@@ -1873,24 +1885,25 @@ void DarlingServer::Call::DebugListPorts::processCall() {
 				write(writeFD, &debugPort, sizeof(debugPort));
 
 				return true;
-			}, &pipes[1]);
+			}, &fd);
 		}
 	} else {
 		code = -ESRCH;
 	}
 
-	_sendReply(code, portCount, pipes[0]);
+	debugListRewind(fd);
+	_sendReply(code, portCount, fd);
 };
 
 void DarlingServer::Call::DebugListMembers::processCall() {
 	int code = 0;
 	uint64_t portCount = 0;
-	int pipes[2] = {-1, -1};
+	int fd = -1;
 
 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
 		auto process = *maybeProcess;
 
-		code = pipe(pipes);
+		code = debugListFile(&fd);
 		if (code == 0) {
 			portCount = dtape_debug_portset_list_members(process->_dtapeTask, _body.portset, [](void* context, const dtape_debug_port_t* port) {
 				int& writeFD = *(int*)context;
@@ -1904,24 +1917,25 @@ void DarlingServer::Call::DebugListMembers::processCall() {
 				write(writeFD, &debugPort, sizeof(debugPort));
 
 				return true;
-			}, &pipes[1]);
+			}, &fd);
 		}
 	} else {
 		code = -ESRCH;
 	}
 
-	_sendReply(code, portCount, pipes[0]);
+	debugListRewind(fd);
+	_sendReply(code, portCount, fd);
 };
 
 void DarlingServer::Call::DebugListMessages::processCall() {
 	int code = 0;
 	uint64_t portCount = 0;
-	int pipes[2] = {-1, -1};
+	int fd = -1;
 
 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
 		auto process = *maybeProcess;
 
-		code = pipe(pipes);
+		code = debugListFile(&fd);
 		if (code == 0) {
 			portCount = dtape_debug_port_list_messages(process->_dtapeTask, _body.port, [](void* context, const dtape_debug_message_t* port) {
 				int& writeFD = *(int*)context;
@@ -1933,13 +1947,14 @@ void DarlingServer::Call::DebugListMessages::processCall() {
 				write(writeFD, &debugMessage, sizeof(debugMessage));
 
 				return true;
-			}, &pipes[1]);
+			}, &fd);
 		}
 	} else {
 		code = -ESRCH;
 	}
 
-	_sendReply(code, portCount, pipes[0]);
+	debugListRewind(fd);
+	_sendReply(code, portCount, fd);
 };
 
 void DarlingServer::Call::HostPid::processCall() {
