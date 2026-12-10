@@ -82,6 +82,7 @@ extern void vm_map_copy_discard(vm_map_copy_t copy);
 task_t kernel_task = NULL;
 
 static uint64_t dtape_next_uniqueid = 1;
+static int dtape_next_pidversion;
 
 void dtape_task_init(void) {
 	dtape_mutex_init(&dtape_proc_list_lock);
@@ -168,6 +169,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->bsd_proc->p_pid = nsid;
 	task->bsd_proc->p_pgrpid = nsid;
 	task->bsd_proc->p_uniqueid = __atomic_fetch_add(&dtape_next_uniqueid, 1, __ATOMIC_RELAXED);
+	task->bsd_proc->p_idversion = __atomic_add_fetch(&dtape_next_pidversion, 1, __ATOMIC_RELAXED);
 	task->bsd_proc->p_csflags = 0;
 
 	if (parent_task && parent_task->bsd_proc && parent_task->bsd_proc->p_pid == nsid) {
@@ -457,6 +459,33 @@ int pid_from_task(task_t xtask) {
 	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
 	return task->saved_pid;
 };
+
+uint64_t get_task_uniqueid(task_t task) {
+	const struct proc* proc = task->bsd_info;
+	return proc ? proc->p_uniqueid : UINT64_MAX;
+}
+
+int get_task_version(task_t task) {
+	const struct proc* proc = task->bsd_info;
+	return proc ? proc->p_idversion : INT_MAX;
+}
+
+boolean_t task_is_app(task_t task) {
+	unsigned int type = task->requested_policy.trp_apptype;
+	return type == TASK_APPTYPE_APP_DEFAULT || type == TASK_APPTYPE_APP_TAL;
+}
+
+bool task_set_ca_client_wi(task_t task, boolean_t set) {
+	task_lock(task);
+	bool available = !(task->t_flags & TF_CA_CLIENT_WI);
+	if (set) {
+		task->t_flags |= TF_CA_CLIENT_WI;
+	} else {
+		task->t_flags &= ~TF_CA_CLIENT_WI;
+	}
+	task_unlock(task);
+	return !set || available;
+}
 
 int proc_get_effective_task_policy(task_t task, int flavor) {
 	dtape_stub();

@@ -161,10 +161,6 @@ void waitq_set__CALLING_PREPOST_HOOK__(waitq_set_prepost_hook_t* kq_hook) {
 	dtape_stub();
 };
 
-void work_interval_port_notify(mach_msg_header_t* msg) {
-	dtape_stub();
-};
-
 int proc_get_effective_thread_policy(thread_t thread, int flavor) {
 	switch (flavor) {
 		case TASK_POLICY_LATENCY_QOS:
@@ -222,11 +218,6 @@ uint32_t PE_i_can_has_debugger(uint32_t* debug_flags) {
 		*debug_flags = 0;
 	}
 	return 0;
-};
-
-bool work_interval_port_type_render_server(mach_port_name_t port_name) {
-	dtape_stub_safe();
-	return false;
 };
 
 ipc_port_t convert_suid_cred_to_port(suid_cred_t sc) {
