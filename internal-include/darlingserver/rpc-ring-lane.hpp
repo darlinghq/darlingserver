@@ -32,7 +32,7 @@ namespace DarlingServer {
 
 	class RpcRingLane : public std::enable_shared_from_this<RpcRingLane> {
 	public:
-		RpcRingLane(const std::shared_ptr<Thread>& thread, pid_t peer);
+		RpcRingLane(const std::shared_ptr<Thread>& thread, pid_t peer, uint32_t version);
 		~RpcRingLane();
 
 		void attach(Message& reply);
@@ -44,6 +44,7 @@ namespace DarlingServer {
 
 		std::weak_ptr<Thread> _thread;
 		pid_t _peer;
+	uint32_t _version;
 		std::shared_ptr<FD> _socket;
 		FD _client;
 		FD _memory;

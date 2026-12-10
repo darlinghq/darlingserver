@@ -276,13 +276,16 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	}
 
-	bool offersRpcRing = false;
+	uint32_t rpcRingOffer = 0;
 	if (header->number == dserver_callnum_host_self_trap &&
 		requestMessage.data().size() == sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer) &&
 		requestMessage.descriptors().empty()) {
 		dserver_rpc_ring_offer offer;
 		memcpy(&offer, requestMessage.data().data() + sizeof(dserver_rpc_call_host_self_trap_t), sizeof(offer));
-		offersRpcRing = offer.magic == DSERVER_RPC_RING_MAGIC && offer.version == DSERVER_RPC_RING_VERSION;
+		if (offer.magic == DSERVER_RPC_RING_MAGIC &&
+			(offer.version == DSERVER_RPC_RING_VERSION || offer.version == DSERVER_RPC_RING_FUTEX_VERSION)) {
+			rpcRingOffer = offer.version;
+		}
 	}
 
 	// finally, let's construct the call class
@@ -304,7 +307,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	#undef CALL_CASE
 
-	result->_offersRpcRing = offersRpcRing;
+	result->_rpcRingOffer = rpcRingOffer;
 
 	if (thread) {
 		try {
@@ -581,18 +584,21 @@ void DarlingServer::Call::TaskSelfTrap::processCall() {
 
 void DarlingServer::Call::HostSelfTrap::processCall() {
 	const auto hostSelfPort = dtape_host_self_trap();
-	static const bool ringEnabled = [] {
+	static const uint32_t ringVersion = [] {
 		const char* value = getenv("DSERVER_RPC_RING");
-		return value && strcmp(value, "1") == 0;
+		if (value && strcmp(value, "2") == 0) {
+			return DSERVER_RPC_RING_FUTEX_VERSION;
+		}
+		return value && strcmp(value, "1") == 0 ? DSERVER_RPC_RING_VERSION : 0U;
 	}();
-	if (_offersRpcRing && ringEnabled) {
+	if (_rpcRingOffer && ringVersion) {
 		auto thread = _thread.lock();
 		auto process = thread ? thread->process() : nullptr;
 		if (process) {
 			std::shared_ptr<RpcRingLane> lane;
 			std::optional<Message> extendedReply;
 			try {
-				lane = std::make_shared<RpcRingLane>(thread, process->id());
+				lane = std::make_shared<RpcRingLane>(thread, process->id(), std::min(ringVersion, _rpcRingOffer));
 				if (thread->attachRpcRingLane(lane)) {
 					extendedReply.emplace(sizeof(dserver_rpc_reply_host_self_trap_t), 2);
 					extendedReply->setAddress(_replyAddress);

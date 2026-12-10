@@ -38,6 +38,7 @@ enum {
 // normal reply and sends the memfd and the doorbell socket, in that order.
 #define DSERVER_RPC_RING_MAGIC UINT32_C(0x474e5244)
 #define DSERVER_RPC_RING_VERSION UINT32_C(1)
+#define DSERVER_RPC_RING_FUTEX_VERSION UINT32_C(2)
 #define DSERVER_RPC_RING_WAKE UINT8_C(1)
 
 struct dserver_rpc_ring_offer {
@@ -72,7 +73,7 @@ struct dserver_rpc_ring_pair {
 };
 
 // Reset only after collecting the previous completion. The exchange publishes
-// the reply and tells the server whether the client committed to a socket read.
+// the reply and tells the server whether the client armed the wait.
 static inline int dserver_rpc_ring_complete(struct dserver_rpc_ring_pair* pair)
 {
 	return __atomic_exchange_n(&pair->completion, DSERVER_RPC_RING_READY, __ATOMIC_ACQ_REL) == DSERVER_RPC_RING_WAITING;
