@@ -1214,6 +1214,10 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 
 	{
 		std::unique_lock lock(_rwlock);
+		// a signal processed outside an interrupt: there is no interrupt to take it (top() of an empty stack)
+		if (_interrupts.empty()) {
+			throw std::system_error(EINVAL, std::generic_category());
+		}
 		_interrupts.top().signal = 0;
 		_processingSignal = true;
 	}
