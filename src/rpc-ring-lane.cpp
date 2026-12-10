@@ -25,6 +25,8 @@
 #include <darlingserver/thread.hpp>
 
 #include <cerrno>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <system_error>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -32,9 +34,10 @@
 
 namespace DarlingServer {
 
-RpcRingLane::RpcRingLane(const std::shared_ptr<Thread>& thread, pid_t peer):
+RpcRingLane::RpcRingLane(const std::shared_ptr<Thread>& thread, pid_t peer, uint32_t version):
 	_thread(thread),
-	_peer(peer)
+	_peer(peer),
+	_version(version)
 {
 	int pair[2];
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0) {
@@ -62,7 +65,7 @@ RpcRingLane::~RpcRingLane() {
 }
 
 void RpcRingLane::attach(Message& reply) {
-	const dserver_rpc_ring_offer accepted{DSERVER_RPC_RING_MAGIC, DSERVER_RPC_RING_VERSION};
+	const dserver_rpc_ring_offer accepted{DSERVER_RPC_RING_MAGIC, _version};
 	const auto size = reply.data().size();
 	reply.data().resize(size + sizeof(accepted));
 	memcpy(reply.data().data() + size, &accepted, sizeof(accepted));
@@ -85,6 +88,9 @@ void RpcRingLane::attach(Message& reply) {
 
 void RpcRingLane::shutDown() {
 	shutdown(_socket->fd(), SHUT_RDWR);
+	if (_version == DSERVER_RPC_RING_FUTEX_VERSION) {
+		syscall(SYS_futex, &_pair->completion, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+	}
 }
 
 // The doorbell is a capability handed to a registered thread. Check Linux
@@ -165,6 +171,10 @@ void RpcRingLane::publish(Message&& reply) {
 	// The next request can arrive as soon as the peer receives this wake.
 	_inFlight.store(false, std::memory_order_release);
 	if (!dserver_rpc_ring_complete(_pair)) {
+		return;
+	}
+	if (_version == DSERVER_RPC_RING_FUTEX_VERSION) {
+		syscall(SYS_futex, &_pair->completion, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 		return;
 	}
 	const uint8_t wake = DSERVER_RPC_RING_WAKE;

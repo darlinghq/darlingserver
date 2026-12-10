@@ -185,7 +185,7 @@ namespace DarlingServer {
 	};
 
 	struct Call {
-		bool _offersRpcRing = false;
+		uint32_t _rpcRingOffer = 0;
 		enum class Number { InterruptEnter, Other };
 		virtual ~Call() = default;
 		Number number() const { return Number::Other; }
