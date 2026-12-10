@@ -1033,8 +1033,15 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 
 		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
 
-		// perform the work
-		func();
+		// perform the work. A throw here had no catch on the way up, and std::terminate ended the server: the work is
+		// dropped instead, and said in the log
+		try {
+			func();
+		} catch (const std::exception& e) {
+			threadLog.error() << "kernel work threw (" << e.what() << "); dropped" << threadLog.endLog;
+		} catch (...) {
+			threadLog.error() << "kernel work threw (not a std::exception); dropped" << threadLog.endLog;
+		}
 	} while (permanent);
 
 	self = nullptr;
