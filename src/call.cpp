@@ -2267,6 +2267,20 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 	_sendReply(code, status, flags, codeLimit, pageSizeLog2, libraryValidationOk);
 };
 
+void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
+	uint64_t signedEnd = 0;
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, signedEnd);
+		return;
+	}
+
+	int code = CodeSigning::verifySimulatorLoader(_body.image, _body.image_offset, _body.signature_offset,
+		_body.signature_size, signedEnd);
+	_sendReply(code, signedEnd);
+}
+
 //
 // IOSurface service (see "IOSurface service" in rpc-supplement.h)
 //

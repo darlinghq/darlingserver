@@ -996,6 +996,17 @@ calls = [
 	], [
 		('signal', 'int32_t'),
 	]),
+
+	# F_ADDFILESIGS_FOR_DYLD_SIM validates an Apple software signature independently of the
+	# caller's ordinary code-signing policy and returns the signed end within the slice.
+	('cs_verify_simulator_loader', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+		('signature_offset', 'uint64_t'),
+		('signature_size', 'uint64_t'),
+	], [
+		('signed_end', 'uint64_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
