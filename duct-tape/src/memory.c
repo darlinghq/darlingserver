@@ -624,6 +624,13 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr, 
 
 	kern_return_t kr;
 
+	// a size that wraps the allocation below (sizeof + len), or a range that wraps the address space: the size comes from
+	// the caller (mach_vm_read_overwrite and mach_vm_read_list take 64-bit ones), and the copy into a wrapped allocation
+	// would overrun it
+	if (len > SIZE_MAX - sizeof(struct vm_map_copy) || src_addr + len < src_addr) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	vm_map_copy_t copy = malloc(sizeof(struct vm_map_copy) + len);
 	if (copy == NULL) {
 		return KERN_RESOURCE_SHORTAGE;

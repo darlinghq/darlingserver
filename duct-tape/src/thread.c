@@ -157,6 +157,10 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	return thread;
 };
 
+// defined below: cancels a pending wait timer; a running expiration drops its own reference
+// under the thread lock, so it must not be waited for while that lock is held
+static void dtape_thread_cancel_wait_timer_locked(thread_t xthread);
+
 void dtape_thread_destroy(dtape_thread_t* thread) {
 	dtape_log_debug("%llu: thread being destroyed", thread->xnu_thread.thread_id);
 
@@ -183,15 +187,15 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	 *	Cancel wait timer, and wait for
 	 *	concurrent expirations.
 	 */
-	if (thread->xnu_thread.wait_timer_is_set) {
-		thread->xnu_thread.wait_timer_is_set = FALSE;
+	dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
 
-		if (timer_call_cancel(&thread->xnu_thread.wait_timer)) {
-			thread->xnu_thread.wait_timer_active--;
-		}
+	// An expiration that is already running drops its own reference under this lock, so waiting for it
+	// while holding the lock deadlocks. Release the lock while waiting for those expirations.
+	while (thread->xnu_thread.wait_timer_active > 0) {
+		thread_unlock(&thread->xnu_thread);
+		delay(1);
+		thread_lock(&thread->xnu_thread);
 	}
-
-	while (thread->xnu_thread.wait_timer_active > 0);
 
 	// pull the thread from any waitqs it might have been waiting on
 	thread->xnu_thread.state |= TH_TERMINATE;
@@ -1198,6 +1202,24 @@ wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interrup
 
 kern_return_t thread_terminate(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+	if (xthread->task != kernel_task && xthread == current_thread()) {
+		// a thread of a process ending itself: XNU's call never returns, and the thread runs no more. The Linux thread
+		// can only be ended from inside itself, so it waits in this call until its process ends (an interrupt's
+		// handling goes on meanwhile, as for any long wait).
+		dtape_log_debug("thread_terminate of the calling thread %llu: it waits for its process's end",
+			(unsigned long long) xthread->thread_id);
+		while (!thread->suspension_dying) {
+			assert_wait((event_t) &thread->suspension_dying, THREAD_INTERRUPTIBLE);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		return KERN_TERMINATED;
+	}
+	if (xthread->task != kernel_task) {
+		// the hook ends the server's own kernel threads only, and throws for any other
+		dtape_log_error("thread_terminate of thread %llu of pid %d: not supported", (unsigned long long) xthread->thread_id,
+			dtape_task_for_thread(thread)->saved_pid);
+		return KERN_NOT_SUPPORTED;
+	}
 	dtape_hooks->thread_terminate(thread->context);
 	return KERN_SUCCESS;
 };

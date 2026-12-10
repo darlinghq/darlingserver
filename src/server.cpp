@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/code-signing.hpp>
@@ -454,7 +455,12 @@ struct DTapeHooks {
 	};
 
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
-		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		// a dead process has no regions; getNextRegion()'s ESRCH must not be thrown through the duct-tape's C code
+		try {
+			return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		} catch (...) {
+			return 0;
+		}
 	};
 
 	static bool dtape_hook_task_get_region_residency(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages) {
@@ -780,6 +786,18 @@ void DarlingServer::Server::_noteCallForSpin(uint64_t arrivalNs) {
 	_spinArmed = !_spinBackedOff && _gapAverageNs < _spinNs;
 };
 
+// a monitor's callback that throws (a kqchan socket's short message, an unknown number, a thread that has gone) would
+// leave the main loop and end the server: the monitor is dropped instead
+void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what) {
+	serverLog.error() << "a monitor's callback threw (" << what << "); the monitor is dropped" << serverLog.endLog;
+	try {
+		removeMonitor(monitor);
+	} catch (const std::exception& e) {
+		// the callback may have closed its descriptor already
+		serverLog.error() << "the monitor could not be removed (" << e.what() << ")" << serverLog.endLog;
+	}
+};
+
 void DarlingServer::Server::start() {
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
@@ -973,7 +991,13 @@ void DarlingServer::Server::start() {
 					continue;
 				}
 
-				aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				try {
+					aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				} catch (const std::exception& e) {
+					_dropMonitorThatThrew(aliveMonitor, e.what());
+				} catch (...) {
+					_dropMonitorThatThrew(aliveMonitor, "not a std::exception");
+				}
 			}
 		}
 
@@ -1024,8 +1048,24 @@ std::string DarlingServer::Server::prefix() const {
 	return _prefix;
 };
 
+// a thread whose work throws (doWork() finding both a pending call and a pending continuation, for one) would end the
+// server, and with it every process: the thread's process is ended instead
+static void workThrew(const std::shared_ptr<DarlingServer::Thread>& thread, const char* what) {
+	auto process = thread->process();
+	serverLog.error() << *thread << ": its work threw (" << what << "); its process is ended" << serverLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
 void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
-	thread->doWork();
+	try {
+		thread->doWork();
+	} catch (const std::exception& e) {
+		workThrew(thread, e.what());
+	} catch (...) {
+		workThrew(thread, "not a std::exception");
+	}
 };
 
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
