@@ -57,6 +57,23 @@
 #define LINUX_SIGFPE 8
 #define LINUX_SIGTRAP 5
 
+// Mach ARM flavors from <mach/arm/thread_status.h>. The names in the
+// native headers are architecture-specific.
+enum {
+	DTAPE_ARM_THREAD_STATE64 = 6,
+	DTAPE_ARM_NEON_STATE64 = 17,
+	DTAPE_ARM_THREAD_STATE64_COUNT = sizeof(dtape_arm64_thread_state_t) / sizeof(natural_t),
+	DTAPE_ARM_NEON_STATE64_COUNT = sizeof(dtape_arm64_float_state_t) / sizeof(natural_t),
+};
+_Static_assert(sizeof(dtape_arm64_thread_state_t) == 272, "Mach ARM64 general register layout");
+_Static_assert(sizeof(dtape_arm64_float_state_t) == 528, "Mach ARM64 vector register layout");
+#if __aarch64__
+_Static_assert(DTAPE_ARM_THREAD_STATE64 == ARM_THREAD_STATE64, "Mach ARM64 thread state flavor");
+_Static_assert(DTAPE_ARM_NEON_STATE64 == ARM_NEON_STATE64, "Mach ARM64 NEON state flavor");
+_Static_assert(DTAPE_ARM_THREAD_STATE64_COUNT == ARM_THREAD_STATE64_COUNT, "Mach ARM64 thread state count");
+_Static_assert(DTAPE_ARM_NEON_STATE64_COUNT == ARM_NEON_STATE64_COUNT, "Mach ARM64 NEON state count");
+#endif
+
 // stub
 uint32_t sched_mach_factor = 0;
 
@@ -311,19 +328,20 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 		thread_set_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
 	} else
 #endif
-#if __aarch64__
 	if (task->architecture == dserver_rpc_architecture_arm64) {
-		arm_thread_state64_t tstate;
-		arm_neon_state64_t fstate;
+		dtape_arm64_thread_state_t tstate;
+		dtape_arm64_float_state_t fstate;
 
 		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, ARM_THREAD_STATE64_COUNT);
-		thread_set_state(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, ARM_NEON_STATE64_COUNT);
+		thread_t current = current_thread();
+		if (thread_set_state(current, DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_ARM_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
+			thread_set_state(current, DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, DTAPE_ARM_NEON_STATE64_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else
-#endif
 	{
 		dtape_log_error("dtape_thread_load_state_from_user() unimplemented for architecture: %d", task->architecture);
 		return -LINUX_ENOSYS;
@@ -370,23 +388,26 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 		}
 	} else
 #endif
-#if __aarch64__
 	if (task->architecture == dserver_rpc_architecture_arm64) {
-		arm_thread_state64_t tstate;
-		arm_neon_state64_t fstate;
+		dtape_arm64_thread_state_t tstate;
+		dtape_arm64_float_state_t fstate;
 		mach_msg_type_number_t count;
 
-		count = ARM_THREAD_STATE64_COUNT;
-		thread_get_state(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, &count);
+		thread_t current = current_thread();
+		count = DTAPE_ARM_THREAD_STATE64_COUNT;
+		if (thread_get_state(current, DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
-		count = ARM_NEON_STATE64_COUNT;
-		thread_get_state(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, &count);
+		count = DTAPE_ARM_NEON_STATE64_COUNT;
+		if (thread_get_state(current, DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 	} else
-#endif
 	{
 		dtape_log_error("dtape_thread_save_state_to_user() unimplemented for architecture: %d", task->architecture);
 		return -LINUX_ENOSYS;
@@ -1465,38 +1486,38 @@ thread_set_state(
 		}
 	}
 #endif
-#if __aarch64__
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
-			case ARM_THREAD_STATE64:
+			case DTAPE_ARM_THREAD_STATE64:
 			{
-				if (state_count < ARM_THREAD_STATE64_COUNT)
+				if (state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				const arm_thread_state64_t* s = (arm_thread_state64_t*) state;
+				const dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
 
-				memcpy(&user_state->thread_state.ts_64, s, sizeof(*s));
+				memcpy(&user_state->arm_thread_state, s, sizeof(*s));
 				return KERN_SUCCESS;
 			}
-			case ARM_NEON_STATE64:
+			case DTAPE_ARM_NEON_STATE64:
 			{
-				if (state_count < ARM_NEON_STATE64_COUNT)
+				if (state_count < DTAPE_ARM_NEON_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				const arm_neon_state64_t* s = (arm_neon_state64_t*) state;
+				const dtape_arm64_float_state_t* s = (dtape_arm64_float_state_t*) state;
 
-				memcpy(&user_state->float_state, s, sizeof(*s));
+				memcpy(&user_state->arm_float_state, s, sizeof(*s));
 				return KERN_SUCCESS;
 			}
+#if __aarch64__
 			case ARM_THREAD_STATE:
 			{
 				// Unified thread state: auto-select 64-bit for ARM64 tasks
-				arm_thread_state64_t* s64 = (arm_thread_state64_t*) state;
-				if (state_count < ARM_THREAD_STATE64_COUNT)
+				dtape_arm64_thread_state_t* s64 = (dtape_arm64_thread_state_t*) state;
+				if (state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				memcpy(&user_state->thread_state.ts_64, s64, sizeof(*s64));
+				memcpy(&user_state->arm_thread_state, s64, sizeof(*s64));
 				return KERN_SUCCESS;
 			}
 			case ARM_DEBUG_STATE64:
@@ -1506,11 +1527,11 @@ thread_set_state(
 
 				return dtape_thread_set_arm_debug_state64(dthread, (const arm_debug_state64_t*) state);
 			}
+#endif
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
 	return KERN_FAILURE;
 }
 
@@ -1800,43 +1821,43 @@ thread_get_state_internal(
 		}
 	}
 #endif
-#if __aarch64__
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
-			case ARM_THREAD_STATE64:
+			case DTAPE_ARM_THREAD_STATE64:
 			{
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
+				if (*state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				*state_count = ARM_THREAD_STATE64_COUNT;
+				dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
+				*state_count = DTAPE_ARM_THREAD_STATE64_COUNT;
 
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
+				memcpy(s, &user_state->arm_thread_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
-			case ARM_NEON_STATE64:
+			case DTAPE_ARM_NEON_STATE64:
 			{
-				if (*state_count < ARM_NEON_STATE64_COUNT)
+				if (*state_count < DTAPE_ARM_NEON_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				arm_neon_state64_t* s = (arm_neon_state64_t*) state;
-				*state_count = ARM_NEON_STATE64_COUNT;
+				dtape_arm64_float_state_t* s = (dtape_arm64_float_state_t*) state;
+				*state_count = DTAPE_ARM_NEON_STATE64_COUNT;
 
-				memcpy(s, &user_state->float_state, sizeof(*s));
+				memcpy(s, &user_state->arm_float_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
+#if __aarch64__
 			case ARM_THREAD_STATE:
 			{
 				// Unified thread state: return 64-bit for ARM64 tasks
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
+				dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
+				if (*state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				*state_count = ARM_THREAD_STATE64_COUNT;
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
+				*state_count = DTAPE_ARM_THREAD_STATE64_COUNT;
+				memcpy(s, &user_state->arm_thread_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
@@ -1851,11 +1872,11 @@ thread_get_state_internal(
 				*state_count = ARM_DEBUG_STATE64_COUNT;
 				return KERN_SUCCESS;
 			}
+#endif
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
 	return KERN_FAILURE;
 }
 
