@@ -2331,6 +2331,16 @@ kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, 
 	return KERN_SUCCESS;
 };
 
+// Takes ownership of the new voucher reference.
+static void thread_replace_voucher(thread_t thread, ipc_voucher_t voucher, mach_port_name_t name) {
+	thread_mtx_lock(thread);
+	ipc_voucher_t old_voucher = thread->ith_voucher;
+	thread->ith_voucher = voucher;
+	thread->ith_voucher_name = name;
+	thread_mtx_unlock(thread);
+	ipc_voucher_release(old_voucher);
+}
+
 kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
 	// guest-reachable through MIG.
 	// XNU's thread_set_mach_voucher() without the bank ledger / thread group parts. XNU allows it for the current
@@ -2342,14 +2352,30 @@ kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
 		return KERN_INVALID_ARGUMENT;
 	}
 	ipc_voucher_reference(voucher);
-	thread_mtx_lock(thread);
-	ipc_voucher_t old_voucher = thread->ith_voucher;
-	thread->ith_voucher = voucher;
-	thread->ith_voucher_name = MACH_PORT_NULL;
-	thread_mtx_unlock(thread);
-	ipc_voucher_release(old_voucher);
+	thread_replace_voucher(thread, voucher, MACH_PORT_NULL);
 	return KERN_SUCCESS;
 };
+
+kern_return_t thread_set_voucher_name(mach_port_name_t name) {
+	if (name == MACH_PORT_DEAD) {
+		return KERN_INVALID_RIGHT;
+	}
+
+	ipc_voucher_t voucher = IPC_VOUCHER_NULL;
+	if (name != MACH_PORT_NULL) {
+		voucher = convert_port_name_to_voucher(name);
+		if (voucher == IPC_VOUCHER_NULL) {
+			return KERN_INVALID_ARGUMENT;
+		}
+	}
+
+	thread_replace_voucher(current_thread(), voucher, name);
+	return KERN_SUCCESS;
+}
+
+int dtape_thread_set_voucher(uint32_t voucher_name) {
+	return thread_set_voucher_name(voucher_name);
+}
 
 kern_return_t thread_set_policy(thread_t thread, processor_set_t pset, policy_t policy, policy_base_t base, mach_msg_type_number_t base_count, policy_limit_t limit, mach_msg_type_number_t limit_count) {
 	// guest-reachable through MIG.

@@ -1048,6 +1048,10 @@ calls = [
 		('recipe', 'unsigned char*', 'uint64_t'),
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('thread_set_voucher', [
+		('voucher_name', 'uint32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
