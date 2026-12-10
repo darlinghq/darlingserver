@@ -31,6 +31,7 @@
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <darlingserver/mach-sq.h>
+#include <darlingserver/rpc-ring-lane.hpp>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/platform-identity.hpp>
@@ -41,6 +42,7 @@
 #include <kern/cs_blobs.h>
 #include <limits.h>
 #include <list>
+#include <optional>
 #include <map>
 #include <mutex>
 
@@ -274,6 +276,15 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	}
 
+	bool offersRpcRing = false;
+	if (header->number == dserver_callnum_host_self_trap &&
+		requestMessage.data().size() == sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer) &&
+		requestMessage.descriptors().empty()) {
+		dserver_rpc_ring_offer offer;
+		memcpy(&offer, requestMessage.data().data() + sizeof(dserver_rpc_call_host_self_trap_t), sizeof(offer));
+		offersRpcRing = offer.magic == DSERVER_RPC_RING_MAGIC && offer.version == DSERVER_RPC_RING_VERSION;
+	}
+
 	// finally, let's construct the call class
 
 	#define CALL_CASE(_callName, _className) \
@@ -292,6 +303,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	#undef CALL_CASE
+
+	result->_offersRpcRing = offersRpcRing;
 
 	if (thread) {
 		try {
@@ -313,6 +326,42 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		return nullptr;
 	}
 };
+
+bool DarlingServer::Call::submitRingRequest(const std::shared_ptr<Thread>& thread,
+	const std::shared_ptr<RpcRingLane>& lane, dserver_rpc_callhdr_t header)
+{
+	auto process = thread->process();
+	if (!process) {
+		return false;
+	}
+	header.pid = process->nsid();
+	header.tid = thread->nsid();
+	header.architecture = static_cast<dserver_rpc_architecture_t>(process->architecture());
+
+	std::shared_ptr<Call> call;
+	switch (header.number) {
+		case dserver_callnum_host_self_trap: {
+			dserver_rpc_call_host_self_trap_t request{};
+			request.header = header;
+			call = std::make_shared<HostSelfTrap>(thread, &request, Message(0, 0));
+			break;
+		}
+		case dserver_callnum_thread_self_trap: {
+			dserver_rpc_call_thread_self_trap_t request{};
+			request.header = header;
+			call = std::make_shared<ThreadSelfTrap>(thread, &request, Message(0, 0));
+			break;
+		}
+		default:
+			return false;
+	}
+	call->_rpcRingReply = lane;
+	if (!thread->armRingCall(call, lane)) {
+		return false;
+	}
+	Server::sharedInstance().dispatchRingCall(thread);
+	return true;
+}
 
 DarlingServer::Call::Call(std::shared_ptr<Thread> thread, Address replyAddress, dserver_rpc_callhdr_t* callHeader):
 	_thread(thread),
@@ -532,6 +581,39 @@ void DarlingServer::Call::TaskSelfTrap::processCall() {
 
 void DarlingServer::Call::HostSelfTrap::processCall() {
 	const auto hostSelfPort = dtape_host_self_trap();
+	static const bool ringEnabled = [] {
+		const char* value = getenv("DSERVER_RPC_RING");
+		return value && strcmp(value, "1") == 0;
+	}();
+	if (_offersRpcRing && ringEnabled) {
+		auto thread = _thread.lock();
+		auto process = thread ? thread->process() : nullptr;
+		if (process) {
+			std::shared_ptr<RpcRingLane> lane;
+			std::optional<Message> extendedReply;
+			try {
+				lane = std::make_shared<RpcRingLane>(thread, process->id());
+				if (thread->attachRpcRingLane(lane)) {
+					extendedReply.emplace(sizeof(dserver_rpc_reply_host_self_trap_t), 2);
+					extendedReply->setAddress(_replyAddress);
+					auto* body = reinterpret_cast<dserver_rpc_reply_host_self_trap_t*>(extendedReply->data().data());
+					body->header.number = dserver_callnum_host_self_trap;
+					body->header.code = 0;
+					body->body.port_name = hostSelfPort;
+					lane->attach(*extendedReply);
+				}
+			} catch (const std::exception&) {
+				if (lane) {
+					thread->dropRpcRingLane(lane.get());
+				}
+				extendedReply.reset();
+			}
+			if (extendedReply) {
+				thread->pushCallReply(shared_from_this(), std::move(*extendedReply));
+				return;
+			}
+		}
+	}
 	_sendReply(0, hostSelfPort);
 };
 

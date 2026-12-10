@@ -94,6 +94,8 @@ namespace DarlingServer {
 		static Server& sharedInstance();
 
 		void scheduleThread(std::shared_ptr<Thread> thread);
+		void dispatchCall(std::shared_ptr<Thread> thread);
+		void dispatchRingCall(std::shared_ptr<Thread> thread);
 
 		void addMonitor(std::shared_ptr<Monitor> monitor);
 		void removeMonitor(std::shared_ptr<Monitor> monitor);

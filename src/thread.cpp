@@ -18,6 +18,7 @@
  */
 
 #include "darlingserver/registry.hpp"
+#include <darlingserver/rpc-ring-lane.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/process.hpp>
 #include <darlingserver/call.hpp>
@@ -375,6 +376,38 @@ void DarlingServer::Thread::setPendingCall(std::shared_ptr<Call> newPendingCall)
 	}
 	_pendingCall = newPendingCall;
 };
+
+bool DarlingServer::Thread::attachRpcRingLane(const std::shared_ptr<RpcRingLane>& lane) {
+	std::unique_lock lock(_rwlock);
+	if (_dead || _rpcRingLane) {
+		return false;
+	}
+	_rpcRingLane = lane;
+	return true;
+}
+
+bool DarlingServer::Thread::armRingCall(const std::shared_ptr<Call>& call, const std::shared_ptr<RpcRingLane>& lane) {
+	std::unique_lock lock(_rwlock);
+	if (_dead || _rpcRingLane != lane || _activeCall || _pendingCall || _interruptedForSignal || _deferReplyForS2C) {
+		return false;
+	}
+	_pendingCall = call;
+	return true;
+}
+
+void DarlingServer::Thread::dropRpcRingLane(const RpcRingLane* expected) {
+	std::shared_ptr<RpcRingLane> lane;
+	{
+		std::unique_lock lock(_rwlock);
+		if (expected && _rpcRingLane.get() != expected) {
+			return;
+		}
+		lane = std::move(_rpcRingLane);
+	}
+	if (lane) {
+		lane->shutDown();
+	}
+}
 
 std::shared_ptr<DarlingServer::Call> DarlingServer::Thread::activeCall() const {
 	std::shared_lock lock(_rwlock);
@@ -1939,6 +1972,17 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 		_deactivateCallLocked(expectedCall);
 	}
 
+	if (expectedCall && expectedCall->rpcRingReply()) {
+		auto lane = expectedCall->rpcRingReply();
+		// These calls require the client to block signals until completion.
+		if (!_dead && !_interruptedForSignal && !_deferReplyForS2C && lane == _rpcRingLane) {
+			lane->publish(std::move(reply));
+		} else {
+			lane->shutDown();
+		}
+		return;
+	}
+
 	if (_interruptedForSignal) {
 		_interrupts.top().savedReplies.push_back(std::move(reply));
 	} else if (_deferReplyForS2C) {
@@ -2142,6 +2186,8 @@ void DarlingServer::Thread::notifyDead() {
 			canRelease = true;
 		}
 	}
+
+	dropRpcRingLane();
 
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();

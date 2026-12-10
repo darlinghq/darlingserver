@@ -117,9 +117,26 @@ static void test_cross_process(void)
 	CHECK(munmap(pair, sizeof(*pair)) == 0);
 }
 
+static void test_completion(void)
+{
+	struct dserver_rpc_ring_pair pair = {0};
+
+	// If the server publishes first, the client can consume the reply directly.
+	CHECK(!dserver_rpc_ring_complete(&pair));
+	CHECK(!dserver_rpc_ring_arm_wait(&pair));
+	CHECK(pair.completion == DSERVER_RPC_RING_READY);
+
+	// If the client parks first, the server must wake it exactly once.
+	pair.completion = DSERVER_RPC_RING_RUNNING;
+	CHECK(dserver_rpc_ring_arm_wait(&pair));
+	CHECK(dserver_rpc_ring_complete(&pair));
+	CHECK(pair.completion == DSERVER_RPC_RING_READY);
+}
+
 int main(void)
 {
 	test_bounds();
 	test_cross_process();
+	test_completion();
 	return 0;
 }

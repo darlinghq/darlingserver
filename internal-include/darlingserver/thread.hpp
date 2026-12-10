@@ -47,6 +47,8 @@ namespace DarlingServer {
 	class Process;
 	class Call;
 
+	class RpcRingLane;
+
 	class Thread: public std::enable_shared_from_this<Thread>, public Loggable {
 		friend class Process;
 		friend class Call; // HACK, see call.cpp
@@ -104,6 +106,7 @@ namespace DarlingServer {
 		bool _running = false;
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
+		std::shared_ptr<RpcRingLane> _rpcRingLane;
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
@@ -231,6 +234,9 @@ namespace DarlingServer {
 
 		std::shared_ptr<Call> pendingCall() const;
 		void setPendingCall(std::shared_ptr<Call> newPendingCall);
+		bool attachRpcRingLane(const std::shared_ptr<RpcRingLane>& lane);
+		bool armRingCall(const std::shared_ptr<Call>& call, const std::shared_ptr<RpcRingLane>& lane);
+		void dropRpcRingLane(const RpcRingLane* expected = nullptr);
 
 		std::shared_ptr<Call> activeCall() const;
 		void makePendingCallActive();
