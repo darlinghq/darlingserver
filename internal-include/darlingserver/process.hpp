@@ -59,6 +59,11 @@ namespace DarlingServer {
 		friend class Registry<Process>;
 
 	public:
+		struct SpawnExecOptions {
+			std::optional<bool> datalessPolicy;
+			std::optional<dtape_spawn_bootstrap_port_t*> bootstrapPort;
+		};
+
 		enum class Architecture {
 			Invalid = dserver_rpc_architecture_invalid,
 			i386 = dserver_rpc_architecture_i386,
@@ -167,6 +172,8 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _parentProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
+		// Only the checked-in fork image can receive a spawn bootstrap action.
+		bool _spawnBootstrapEligible = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
 		// Process-scoped I/O policy, inherited at fork and kept across exec.
@@ -176,8 +183,9 @@ namespace DarlingServer {
 		unsigned int _execsInFlight = 0;
 		unsigned int _nativeExecsInFlight = 0;
 		uint64_t _execGeneration = 0;
-		std::optional<bool> _execDatalessMaterialization;
+		std::optional<SpawnExecOptions> _execSpawnOptions;
 		void _completeExecCheckoutLocked();
+		dtape_spawn_bootstrap_port_t* _discardSpawnExecOptionsLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -282,10 +290,10 @@ namespace DarlingServer {
 		 */
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
 		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
-		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<bool> datalessPolicy);
+		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<SpawnExecOptions> options);
 		// An exec announced by noteExecCheckout() failed (its exec pipe got the failure byte).
 		void noteExecFailed(uint64_t generation, bool managed);
-		void cancelDatalessExec(uint64_t generation);
+		void cancelSpawnExec(uint64_t generation);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
