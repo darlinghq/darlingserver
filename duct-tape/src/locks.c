@@ -8,6 +8,16 @@
 #include <kern/thread.h>
 
 #include <stdlib.h>
+#include <stddef.h>
+#include <string.h>
+
+#if __x86_64__ || __i386__
+	#define DTAPE_CPU_PAUSE() __builtin_ia32_pause()
+#elif __aarch64__
+	#define DTAPE_CPU_PAUSE() __asm__ volatile("yield")
+#else
+	#error Missing CPU pause for this architecture
+#endif
 
 //
 // mutex
@@ -73,11 +83,7 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 				return;
 			}
 			libsimple_lock_unlock(&mutex->dtape_queue_lock);
-#if __x86_64__ || __i386__
-			__builtin_ia32_pause();
-#elif __aarch64__
-			__asm__ volatile("yield");
-#endif
+			DTAPE_CPU_PAUSE();
 		}
 	}
 
@@ -351,28 +357,41 @@ void lck_ticket_assert_owned(lck_ticket_t* tlock) {
 // the interlock is only ever held for a few instructions and never across a sleep, so spinning on it is fine.
 // all sleeping is done with assert_wait()/thread_block(), which only suspends the microthread.
 
-#define DTAPE_RW_READER_EVENT(lock) ((event_t)&(lock)->lck_rw_tag)
-#define DTAPE_RW_WRITER_EVENT(lock) ((event_t)&(lock)->lck_rw_pad8)
+// the first 32-bit word is `data` on i386/x86_64 and `word.data` (exposed as `lck_rw_data`) on arm.
+// the 8-byte word at offset 8 is `lck_rw_owner` on both, so the writer event stays at offset 8 on every architecture.
+// the reader event is the word at offset 4 (`lck_rw_tag` on x86, `word.lck_rw_pad4` on arm64); arm's own `lck_rw_tag`
+// aliases offset 0, which is the lock's address and could collide with an event keyed on an enclosing object.
+#ifdef lck_rw_data
+	#define DTAPE_RW_DATA(lock) ((lock)->lck_rw_data)
+	#define DTAPE_RW_READER_MEMBER word.lck_rw_pad4
+#else
+	#define DTAPE_RW_DATA(lock) ((lock)->data)
+	#define DTAPE_RW_READER_MEMBER lck_rw_tag
+#endif
+
+static_assert(sizeof(lck_rw_t) == 16, "lck_rw_t must be 16 bytes");
+static_assert(offsetof(lck_rw_t, lck_rw_owner) == 8, "lck_rw_owner must sit at offset 8");
+static_assert(offsetof(lck_rw_t, DTAPE_RW_READER_MEMBER) == 4, "reader event must sit at offset 4, distinct from the writer event");
+
+#define DTAPE_RW_READER_EVENT(lock) ((event_t)&(lock)->DTAPE_RW_READER_MEMBER)
+#define DTAPE_RW_WRITER_EVENT(lock) ((event_t)&(lock)->lck_rw_owner)
 
 static uint32_t dtape_rw_interlock_acquire(lck_rw_t* lock) {
 	while (true) {
-		uint32_t data = __atomic_load_n(&lock->data, __ATOMIC_RELAXED);
-		if (!(data & LCK_RW_INTERLOCK) && __atomic_compare_exchange_n(&lock->data, &data, data | LCK_RW_INTERLOCK, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+		uint32_t data = __atomic_load_n(&DTAPE_RW_DATA(lock), __ATOMIC_RELAXED);
+		if (!(data & LCK_RW_INTERLOCK) && __atomic_compare_exchange_n(&DTAPE_RW_DATA(lock), &data, data | LCK_RW_INTERLOCK, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
 			return data | LCK_RW_INTERLOCK;
 		}
-		__builtin_ia32_pause();
+		DTAPE_CPU_PAUSE();
 	}
 };
 
 static void dtape_rw_interlock_release(lck_rw_t* lock, uint32_t data) {
-	__atomic_store_n(&lock->data, data & ~LCK_RW_INTERLOCK, __ATOMIC_RELEASE);
+	__atomic_store_n(&DTAPE_RW_DATA(lock), data & ~LCK_RW_INTERLOCK, __ATOMIC_RELEASE);
 };
 
 void lck_rw_init(lck_rw_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
-	__atomic_store_n(&lock->data, 0, __ATOMIC_RELAXED);
-	lock->lck_rw_pad4 = 0;
-	lock->lck_rw_pad8 = 0;
-	lock->lck_rw_pad12 = 0;
+	memset(lock, 0, sizeof(*lock));
 };
 
 lck_rw_t* lck_rw_alloc_init(lck_grp_t* grp, lck_attr_t* attr) {
@@ -385,7 +404,7 @@ lck_rw_t* lck_rw_alloc_init(lck_grp_t* grp, lck_attr_t* attr) {
 };
 
 void lck_rw_destroy(lck_rw_t* lock, lck_grp_t* grp) {
-	if (__atomic_load_n(&lock->data, __ATOMIC_RELAXED) & (LCK_RW_SHARED_MASK | LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE)) {
+	if (__atomic_load_n(&DTAPE_RW_DATA(lock), __ATOMIC_RELAXED) & (LCK_RW_SHARED_MASK | LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE)) {
 		panic("Attempt to destroy read-write lock while being held");
 	}
 };
@@ -542,7 +561,7 @@ wait_result_t lck_rw_sleep(lck_rw_t* lock, lck_sleep_action_t lck_sleep_action, 
 };
 
 void lck_rw_assert(lck_rw_t* lock, unsigned int type) {
-	uint32_t data = __atomic_load_n(&lock->data, __ATOMIC_RELAXED);
+	uint32_t data = __atomic_load_n(&DTAPE_RW_DATA(lock), __ATOMIC_RELAXED);
 	bool shared = (data & LCK_RW_SHARED_MASK) != 0;
 	bool exclusive = !shared && (data & (LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE)) != 0;
 
@@ -779,13 +798,7 @@ hw_wait_while_equals(void **address, void *current)
 	for (;;) {
 		for (int i = 0; i < LOCK_SNOOP_SPINS; i++) {
 #ifdef __DARLING__
-#if __x86_64__ || __i386__
-			__builtin_ia32_pause();
-#elif __aarch64__
-			__asm__ volatile("yield");
-#else
-			#warning Missing CPU pause for this architecture
-#endif
+			DTAPE_CPU_PAUSE();
 #else
 			cpu_pause();
 #endif
