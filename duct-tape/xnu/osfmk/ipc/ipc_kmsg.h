@@ -156,7 +156,13 @@ struct ipc_kmsg {
  *	IKM_SAVED_KMSG_SIZE includes overhead; IKM_SAVED_MSG_SIZE doesn't.
  */
 extern zone_t ipc_kmsg_zone;
+#ifdef __DARLING__
+/* Preallocated messages use the data pointer's storage for the owning port.
+ * Keep the original inline capacity when reserving auxiliary metadata. */
+#define IKM_SAVED_KMSG_SIZE     (256 + sizeof(struct ipc_kmsg) - __builtin_offsetof(struct ipc_kmsg, ikm_auxiliary))
+#else
 #define IKM_SAVED_KMSG_SIZE     256
+#endif
 #define IKM_SAVED_MSG_SIZE      ikm_less_overhead(IKM_SAVED_KMSG_SIZE)
 
 #define ikm_prealloc_inuse_port(kmsg)                                   \

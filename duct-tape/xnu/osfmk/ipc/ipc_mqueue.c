@@ -114,19 +114,12 @@ static boolean_t
 ipc_mqueue_message_too_large(ipc_kmsg_t kmsg, thread_t state, mach_msg_size_t message_size,
     mach_msg_size_t trailer_size, mach_msg_size_t capacity)
 {
-	uint64_t needed = (uint64_t)message_size + trailer_size;
 #ifdef __DARLING__
-	dtape_thread_t *thread = dtape_thread_for_xnu_thread(state);
-	if (thread != NULL && thread->receive_auxiliary.enabled) {
-		thread->receive_auxiliary.required = kmsg->ikm_auxiliary_size;
-		if (thread->receive_auxiliary.linear) {
-			needed += kmsg->ikm_auxiliary_size;
-		} else if (kmsg->ikm_auxiliary_size > thread->receive_auxiliary.capacity) {
-			return TRUE;
-		}
-	}
+	return dtape_receive_message_too_large(dtape_thread_for_xnu_thread(state), kmsg->ikm_auxiliary_size,
+	    message_size, trailer_size, capacity);
+#else
+	return (uint64_t)message_size + trailer_size > capacity;
 #endif
-	return needed > capacity;
 }
 int ipc_mqueue_rcv;             /* address is event for message arrival */
 

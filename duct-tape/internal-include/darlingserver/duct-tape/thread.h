@@ -186,6 +186,22 @@ static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
 	return (dtape_thread_t*)((char*)xnu_thread - offsetof(dtape_thread_t, xnu_thread));
 };
 
+/* Use the same capacity and required-size rules in ordinary and shared queues. */
+static inline bool dtape_receive_message_too_large(dtape_thread_t* thread, mach_msg_size_t auxiliary_size,
+    mach_msg_size_t message_size, mach_msg_size_t trailer_size, mach_msg_size_t capacity)
+{
+	uint64_t needed = (uint64_t)message_size + trailer_size;
+	if (thread != NULL && thread->receive_auxiliary.enabled) {
+		thread->receive_auxiliary.required = auxiliary_size;
+		if (thread->receive_auxiliary.linear) {
+			needed += auxiliary_size;
+		} else if (auxiliary_size > thread->receive_auxiliary.capacity) {
+			return true;
+		}
+	}
+	return needed > capacity;
+}
+
 __attribute__((always_inline))
 static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {
 	if (!thread) {
