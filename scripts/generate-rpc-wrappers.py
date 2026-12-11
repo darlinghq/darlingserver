@@ -1052,6 +1052,10 @@ calls = [
 	('thread_set_voucher', [
 		('voucher_name', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+	('thread_set_requested_qos', [
+		('qos_tier', 'int32_t'),
+		('tier_importance', 'int32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
