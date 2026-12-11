@@ -31,6 +31,7 @@
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <darlingserver/mach-sq.h>
+#include <darlingserver/kernel-control.hpp>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/platform-identity.hpp>
@@ -2426,3 +2427,100 @@ void DarlingServer::Call::IosurfaceGetState::processCall() {
 
 	_sendReply(code, state.holders, state.memoryUsers, state.flags);
 };
+
+void DarlingServer::Call::KernelControlOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = KernelControl::openSocket(client);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::KernelControlQuery::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t unit = 0;
+	int status = process ? KernelControl::querySocket(_body.socket, unit) : -ESRCH;
+	_sendReply(status, unit);
+}
+
+void DarlingServer::Call::KernelControlSetChannel::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = _body.enabled
+				? KernelControl::enableChannel(_body.socket, process->procDirectory(), process->eternalID())
+				: KernelControl::disableChannel(_body.socket);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		} catch (const std::system_error& error) {
+			status = -error.code().value();
+		}
+	}
+	_sendReply(status);
+}
+
+void DarlingServer::Call::KernelControlChannelId::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	KernelControl::ChannelID id = {};
+	uint64_t first = 0;
+	uint64_t second = 0;
+	int status = process ? KernelControl::getChannelID(_body.socket, id) : -ESRCH;
+	if (status == 0) {
+		memcpy(&first, id.data(), sizeof first);
+		memcpy(&second, id.data() + sizeof first, sizeof second);
+	}
+	_sendReply(status, first, second);
+}
+
+void DarlingServer::Call::SkywalkOpenChannel::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	KernelControl::ChannelID id;
+	memcpy(id.data(), &_body.id_first, sizeof _body.id_first);
+	memcpy(id.data() + sizeof _body.id_first, &_body.id_second, sizeof _body.id_second);
+	FD channel;
+	int status = -ESRCH;
+	if (process) {
+		// The UTUN kernel pipe has a single client port.
+		if (_body.port != 0) {
+			_sendReply(-EINVAL, -1);
+			return;
+		}
+		try {
+			status = KernelControl::openChannel(id, process->eternalID(), channel);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		} catch (const std::system_error& error) {
+			status = -error.code().value();
+		}
+	}
+	_sendReply(status, channel.extract());
+}
+
+void DarlingServer::Call::KernelControlAttachUtun::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t unit = 0;
+	int status = -ESRCH;
+	if (process) {
+		FD tunnel(_body.tunnel);
+		_body.tunnel = -1;
+		try {
+			status = KernelControl::attachUtun(_body.socket, std::move(tunnel), unit);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, unit);
+}

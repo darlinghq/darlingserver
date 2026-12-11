@@ -57,6 +57,23 @@
 #define LINUX_SIGFPE 8
 #define LINUX_SIGTRAP 5
 
+// Mach ARM flavors from <mach/arm/thread_status.h>. The names in the
+// native headers are architecture-specific.
+enum {
+	DTAPE_ARM_THREAD_STATE64 = 6,
+	DTAPE_ARM_NEON_STATE64 = 17,
+	DTAPE_ARM_THREAD_STATE64_COUNT = sizeof(dtape_arm64_thread_state_t) / sizeof(natural_t),
+	DTAPE_ARM_NEON_STATE64_COUNT = sizeof(dtape_arm64_float_state_t) / sizeof(natural_t),
+};
+_Static_assert(sizeof(dtape_arm64_thread_state_t) == 272, "Mach ARM64 general register layout");
+_Static_assert(sizeof(dtape_arm64_float_state_t) == 528, "Mach ARM64 vector register layout");
+#if __aarch64__
+_Static_assert(DTAPE_ARM_THREAD_STATE64 == ARM_THREAD_STATE64, "Mach ARM64 thread state flavor");
+_Static_assert(DTAPE_ARM_NEON_STATE64 == ARM_NEON_STATE64, "Mach ARM64 NEON state flavor");
+_Static_assert(DTAPE_ARM_THREAD_STATE64_COUNT == ARM_THREAD_STATE64_COUNT, "Mach ARM64 thread state count");
+_Static_assert(DTAPE_ARM_NEON_STATE64_COUNT == ARM_NEON_STATE64_COUNT, "Mach ARM64 NEON state count");
+#endif
+
 // stub
 uint32_t sched_mach_factor = 0;
 
@@ -311,19 +328,20 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 		thread_set_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
 	} else
 #endif
-#if __aarch64__
 	if (task->architecture == dserver_rpc_architecture_arm64) {
-		arm_thread_state64_t tstate;
-		arm_neon_state64_t fstate;
+		dtape_arm64_thread_state_t tstate;
+		dtape_arm64_float_state_t fstate;
 
 		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, ARM_THREAD_STATE64_COUNT);
-		thread_set_state(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, ARM_NEON_STATE64_COUNT);
+		thread_t current = current_thread();
+		if (thread_set_state(current, DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_ARM_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
+			thread_set_state(current, DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, DTAPE_ARM_NEON_STATE64_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else
-#endif
 	{
 		dtape_log_error("dtape_thread_load_state_from_user() unimplemented for architecture: %d", task->architecture);
 		return -LINUX_ENOSYS;
@@ -370,23 +388,26 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 		}
 	} else
 #endif
-#if __aarch64__
 	if (task->architecture == dserver_rpc_architecture_arm64) {
-		arm_thread_state64_t tstate;
-		arm_neon_state64_t fstate;
+		dtape_arm64_thread_state_t tstate;
+		dtape_arm64_float_state_t fstate;
 		mach_msg_type_number_t count;
 
-		count = ARM_THREAD_STATE64_COUNT;
-		thread_get_state(current_thread(), ARM_THREAD_STATE64, (thread_state_t) &tstate, &count);
+		thread_t current = current_thread();
+		count = DTAPE_ARM_THREAD_STATE64_COUNT;
+		if (thread_get_state(current, DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
-		count = ARM_NEON_STATE64_COUNT;
-		thread_get_state(current_thread(), ARM_NEON_STATE64, (thread_state_t) &fstate, &count);
+		count = DTAPE_ARM_NEON_STATE64_COUNT;
+		if (thread_get_state(current, DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 	} else
-#endif
 	{
 		dtape_log_error("dtape_thread_save_state_to_user() unimplemented for architecture: %d", task->architecture);
 		return -LINUX_ENOSYS;
@@ -1018,7 +1039,8 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	// a thread that has not parked yet sees this and doesn't (see dtape_thread_wait_while_user_suspended());
 	// one that has is resumed by the caller
 	libsimple_lock_lock(&thread->suspension_gate);
-	thread->suspension_dying = true;
+	// published with a release store: thread_wait() reads the flag without the gate
+	__atomic_store_n(&thread->suspension_dying, true, __ATOMIC_RELEASE);
 	thread_lock(&thread->xnu_thread);
 	// see dtape_thread_sigexc_enter()
 	dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
@@ -1028,6 +1050,12 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	thread_unlock(&thread->xnu_thread);
 	libsimple_lock_unlock(&thread->suspension_gate);
+
+	// wake a thread waiting in thread_wait() for this one to park: a thread that is dying never will. taking the
+	// mutex orders this after a waiter's check of the flag (the waiter holds the mutex until it waits).
+	dtape_mutex_lock(&thread->suspension_mutex);
+	dtape_mutex_unlock(&thread->suspension_mutex);
+	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 };
 
 thread_t current_thread(void) {
@@ -1458,38 +1486,38 @@ thread_set_state(
 		}
 	}
 #endif
-#if __aarch64__
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
-			case ARM_THREAD_STATE64:
+			case DTAPE_ARM_THREAD_STATE64:
 			{
-				if (state_count < ARM_THREAD_STATE64_COUNT)
+				if (state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				const arm_thread_state64_t* s = (arm_thread_state64_t*) state;
+				const dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
 
-				memcpy(&user_state->thread_state.ts_64, s, sizeof(*s));
+				memcpy(&user_state->arm_thread_state, s, sizeof(*s));
 				return KERN_SUCCESS;
 			}
-			case ARM_NEON_STATE64:
+			case DTAPE_ARM_NEON_STATE64:
 			{
-				if (state_count < ARM_NEON_STATE64_COUNT)
+				if (state_count < DTAPE_ARM_NEON_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				const arm_neon_state64_t* s = (arm_neon_state64_t*) state;
+				const dtape_arm64_float_state_t* s = (dtape_arm64_float_state_t*) state;
 
-				memcpy(&user_state->float_state, s, sizeof(*s));
+				memcpy(&user_state->arm_float_state, s, sizeof(*s));
 				return KERN_SUCCESS;
 			}
+#if __aarch64__
 			case ARM_THREAD_STATE:
 			{
 				// Unified thread state: auto-select 64-bit for ARM64 tasks
-				arm_thread_state64_t* s64 = (arm_thread_state64_t*) state;
-				if (state_count < ARM_THREAD_STATE64_COUNT)
+				dtape_arm64_thread_state_t* s64 = (dtape_arm64_thread_state_t*) state;
+				if (state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				memcpy(&user_state->thread_state.ts_64, s64, sizeof(*s64));
+				memcpy(&user_state->arm_thread_state, s64, sizeof(*s64));
 				return KERN_SUCCESS;
 			}
 			case ARM_DEBUG_STATE64:
@@ -1499,11 +1527,11 @@ thread_set_state(
 
 				return dtape_thread_set_arm_debug_state64(dthread, (const arm_debug_state64_t*) state);
 			}
+#endif
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
 	return KERN_FAILURE;
 }
 
@@ -1793,43 +1821,43 @@ thread_get_state_internal(
 		}
 	}
 #endif
-#if __aarch64__
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
-			case ARM_THREAD_STATE64:
+			case DTAPE_ARM_THREAD_STATE64:
 			{
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
+				if (*state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				*state_count = ARM_THREAD_STATE64_COUNT;
+				dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
+				*state_count = DTAPE_ARM_THREAD_STATE64_COUNT;
 
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
+				memcpy(s, &user_state->arm_thread_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
-			case ARM_NEON_STATE64:
+			case DTAPE_ARM_NEON_STATE64:
 			{
-				if (*state_count < ARM_NEON_STATE64_COUNT)
+				if (*state_count < DTAPE_ARM_NEON_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				arm_neon_state64_t* s = (arm_neon_state64_t*) state;
-				*state_count = ARM_NEON_STATE64_COUNT;
+				dtape_arm64_float_state_t* s = (dtape_arm64_float_state_t*) state;
+				*state_count = DTAPE_ARM_NEON_STATE64_COUNT;
 
-				memcpy(s, &user_state->float_state, sizeof(*s));
+				memcpy(s, &user_state->arm_float_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
+#if __aarch64__
 			case ARM_THREAD_STATE:
 			{
 				// Unified thread state: return 64-bit for ARM64 tasks
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
+				dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
+				if (*state_count < DTAPE_ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				*state_count = ARM_THREAD_STATE64_COUNT;
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
+				*state_count = DTAPE_ARM_THREAD_STATE64_COUNT;
+				memcpy(s, &user_state->arm_thread_state, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
@@ -1844,11 +1872,11 @@ thread_get_state_internal(
 				*state_count = ARM_DEBUG_STATE64_COUNT;
 				return KERN_SUCCESS;
 			}
+#endif
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
 	}
-#endif
 	return KERN_FAILURE;
 }
 
@@ -2439,8 +2467,14 @@ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 	// like XNU's, this returns once the thread no longer runs user code: once it waits suspended, or while it waits
 	// for its exception to be handled. the latter matters for exception handlers that suspend the faulting thread
 	// before they reply; the thread can't take the suspension signal before it has the reply.
+	//
+	// Or once it is dying, as XNU's returns for a terminated thread. A thread suspended while it exits never parks:
+	// mldr's __darling_thread_terminate blocks every signal before it checks out, so the suspension signal is never
+	// handled, and thread_suspend() waited for ever (a stop-the-world collector that suspends every thread of a task
+	// hung on a short-lived one).
 	dtape_mutex_lock(&thread->suspension_mutex);
-	while (!thread->waiting_suspended && !thread->processing_signal) {
+	while (!thread->waiting_suspended && !thread->processing_signal &&
+	    !__atomic_load_n(&thread->suspension_dying, __ATOMIC_ACQUIRE)) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);
@@ -3036,6 +3070,13 @@ thread_suspend(thread_t thread)
 
 	if (thread != current_thread() && result == KERN_SUCCESS) {
 		thread_wait(thread, FALSE);
+#ifdef __DARLING__
+		// it died instead of stopping (see thread_wait()): answer as XNU does for a thread that is no longer active,
+		// so a collector skips it, where a success sent it on to thread_get_state() of a dead thread.
+		if (__atomic_load_n(&dtape_thread_for_xnu_thread(thread)->suspension_dying, __ATOMIC_ACQUIRE)) {
+			result = KERN_TERMINATED;
+		}
+#endif
 	}
 
 	return result;

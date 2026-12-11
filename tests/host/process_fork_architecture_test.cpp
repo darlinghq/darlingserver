@@ -78,6 +78,7 @@ namespace DarlingServer {
 		NSID _nspid;
 		Architecture _architecture;
 		std::shared_ptr<FD> _pidfd;
+		FD _procDirectory;
 		mutable std::shared_mutex _rwlock;
 		std::string _cachedVchrootPath;
 		std::shared_ptr<FD> _vchrootDescriptor;
