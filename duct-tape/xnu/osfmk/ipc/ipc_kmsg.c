@@ -2601,7 +2601,8 @@ ipc_kmsg_put_internal(
 	mach_msg_size_t         *sizep,
 	thread_t                thread,
 	mach_vm_address_t       auxiliary,
-	mach_msg_size_t         auxiliary_capacity)
+	mach_msg_size_t         auxiliary_capacity,
+	mach_msg_size_t         *linear_auxiliary_size)
 {
 	mach_msg_size_t size = kmsg->ikm_header->msgh_size + trailer_size;
 	mach_msg_return_t mr;
@@ -2659,10 +2660,29 @@ ipc_kmsg_put_internal(
 	}
 	__unreachable_ok_pop
 
+	mach_msg_size_t total = size;
+#ifdef __DARLING__
+	if (linear_auxiliary_size != NULL) {
+		mach_msg_size_t auxiliary_size = kmsg->ikm_auxiliary_size;
+		if (size > rcv_size || auxiliary_size > rcv_size - size) {
+			ipc_kmsg_free(kmsg);
+			*sizep = 0;
+			return MACH_RCV_INVALID_DATA;
+		}
+		total += auxiliary_size;
+		auxiliary_capacity = auxiliary_size;
+	}
+#endif
+
 	/* Re-Compute target address if using stack-style delivery */
 	if (option & MACH_RCV_STACK) {
-		rcv_addr += rcv_size - size;
+		rcv_addr += rcv_size - total;
 	}
+#ifdef __DARLING__
+	if (linear_auxiliary_size != NULL && auxiliary_capacity != 0) {
+		auxiliary = rcv_addr + size;
+	}
+#endif
 
 	if (dtape_copyoutmsg_on_map(thread->map, (const char *) kmsg->ikm_header, rcv_addr, size)) {
 		mr = MACH_RCV_INVALID_DATA;
@@ -2672,6 +2692,13 @@ ipc_kmsg_put_internal(
 #ifdef __DARLING__
 		if (auxiliary != 0) {
 			mr = dtape_kmsg_copyout_auxiliary(kmsg, auxiliary, auxiliary_capacity, thread->map);
+		}
+		if (linear_auxiliary_size != NULL) {
+			if (mr == MACH_MSG_SUCCESS) {
+				*linear_auxiliary_size = auxiliary_capacity;
+			} else {
+				size = 0;
+			}
 		}
 #endif
 	}
@@ -2695,17 +2722,17 @@ mach_msg_return_t
 ipc_kmsg_put_on_thread(ipc_kmsg_t kmsg, mach_msg_option_t option, mach_vm_address_t rcv_addr,
 	mach_msg_size_t rcv_size, mach_msg_size_t trailer_size, mach_msg_size_t *sizep, thread_t thread)
 {
-	return ipc_kmsg_put_internal(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep, thread, 0, 0);
+	return ipc_kmsg_put_internal(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep, thread, 0, 0, NULL);
 }
 
 #ifdef __DARLING__
 mach_msg_return_t
 dtape_kmsg_put_with_auxiliary(ipc_kmsg_t kmsg, mach_msg_option_t option, mach_vm_address_t rcv_addr,
 	mach_msg_size_t rcv_size, mach_msg_size_t trailer_size, mach_msg_size_t *sizep,
-	mach_vm_address_t auxiliary, mach_msg_size_t auxiliary_capacity, thread_t thread)
+	mach_vm_address_t auxiliary, mach_msg_size_t auxiliary_capacity, thread_t thread, mach_msg_size_t *linear_auxiliary_size)
 {
 	return ipc_kmsg_put_internal(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep,
-		thread, auxiliary, auxiliary_capacity);
+		thread, auxiliary, auxiliary_capacity, linear_auxiliary_size);
 }
 #endif
 

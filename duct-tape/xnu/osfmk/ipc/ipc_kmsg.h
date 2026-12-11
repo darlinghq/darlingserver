@@ -290,7 +290,7 @@ extern mach_msg_return_t dtape_kmsg_copyin_auxiliary(ipc_kmsg_t kmsg,
 extern mach_msg_return_t dtape_kmsg_put_with_auxiliary(ipc_kmsg_t kmsg,
 	mach_msg_option_t option, mach_vm_address_t address, mach_msg_size_t capacity,
 	mach_msg_size_t trailer_size, mach_msg_size_t *size, mach_vm_address_t auxiliary,
-	mach_msg_size_t auxiliary_capacity, thread_t thread);
+	mach_msg_size_t auxiliary_capacity, thread_t thread, mach_msg_size_t *linear_auxiliary_size);
 
 /* Make the kmsg of a simple message queued in a task's shared region */
 extern ipc_kmsg_t dtape_kmsg_from_shared(

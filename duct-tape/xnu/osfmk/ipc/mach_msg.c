@@ -389,6 +389,7 @@ typedef struct{
 mach_msg_return_t
 mach_msg_receive_results_for_receiver(
 	mach_msg_size_t *sizep,
+	mach_msg_size_t *linear_auxiliary_size,
 	thread_t          self,
 	thread_t          receiver)
 {
@@ -410,6 +411,9 @@ mach_msg_receive_results_for_receiver(
 #ifdef __DARLING__
 	dtape_thread_t *dthread = dtape_thread_for_xnu_thread(self);
 	typeof(dthread->receive_auxiliary) auxiliary = {0};
+	if (linear_auxiliary_size != NULL) {
+		*linear_auxiliary_size = 0;
+	}
 	boolean_t restart_allowed = dthread != NULL && dthread->receive_restart_allowed && IO_VALID(object);
 	if (dthread != NULL) {
 		dthread->receive_restart_allowed = FALSE;
@@ -444,6 +448,11 @@ mach_msg_receive_results_for_receiver(
 			 * header.
 			 */
 			if (option & MACH_RCV_LARGE) {
+#ifdef __DARLING__
+				if (linear_auxiliary_size != NULL) {
+					*linear_auxiliary_size = auxiliary.required;
+				} else
+#endif
 				if ((option & MACH_RCV_STACK) == 0 &&
 				    rcv_size >= offsetof(mach_msg_user_header_t, msgh_reserved)) {
 					/*
@@ -556,7 +565,7 @@ mach_msg_receive_results_for_receiver(
 			ipc_kmsg_add_trailer(kmsg, space, option, receiver, seqno, FALSE, context);
 #ifdef __DARLING__
 			if (dtape_kmsg_put_with_auxiliary(kmsg, option, rcv_addr, rcv_size,
-			    trailer_size, &size, auxiliary.address, auxiliary.capacity, receiver) == MACH_RCV_INVALID_DATA) {
+			    trailer_size, &size, auxiliary.address, auxiliary.capacity, receiver, linear_auxiliary_size) == MACH_RCV_INVALID_DATA) {
 #else
 			if (ipc_kmsg_put_on_thread(kmsg, option, rcv_addr, rcv_size, trailer_size, &size, receiver) == MACH_RCV_INVALID_DATA) {
 #endif
@@ -575,7 +584,7 @@ mach_msg_receive_results_for_receiver(
 		ipc_kmsg_add_trailer(kmsg, space, option, receiver, seqno, FALSE, context);
 #ifdef __DARLING__
 		mr = dtape_kmsg_put_with_auxiliary(kmsg, option, rcv_addr, rcv_size,
-		    trailer_size, &size, auxiliary.address, auxiliary.capacity, receiver);
+		    trailer_size, &size, auxiliary.address, auxiliary.capacity, receiver, linear_auxiliary_size);
 #else
 		mr = ipc_kmsg_put_on_thread(kmsg, option, rcv_addr, rcv_size, trailer_size, &size, receiver);
 #endif
@@ -597,7 +606,7 @@ mach_msg_receive_results(
 	mach_msg_size_t *sizep)
 {
 	thread_t self = current_thread();
-	return mach_msg_receive_results_for_receiver(sizep, self, self);
+	return mach_msg_receive_results_for_receiver(sizep, NULL, self, self);
 }
 
 /*
@@ -781,7 +790,7 @@ mach_msg_overwrite_trap(
 			mr |= ipc_kmsg_copyout_pseudo(kmsg, space, map, MACH_MSG_BODY_NULL);
 #ifdef __DARLING__
 			mach_msg_return_t put_mr = dtape_kmsg_put_with_auxiliary(kmsg, option, msg_addr,
-			    send_size, 0, NULL, args->send_auxiliary, args->send_auxiliary_size, current_thread());
+			    send_size, 0, NULL, args->send_auxiliary, args->send_auxiliary_size, current_thread(), NULL);
 			if (restart && mr == MACH_SEND_INTERRUPTED && put_mr == MACH_MSG_SUCCESS) {
 				/*
 				 * A kernel object could not perform the request because of a signal (see ipc_kobject_server()).

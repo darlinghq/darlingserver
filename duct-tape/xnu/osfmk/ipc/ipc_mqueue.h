@@ -318,6 +318,7 @@ extern void ipc_mqueue_select_on_thread(
 /* Copy out the worker's receive state into the named recipient. */
 extern mach_msg_return_t mach_msg_receive_results_for_receiver(
 	mach_msg_size_t         *sizep,
+	mach_msg_size_t         *linear_auxiliary_size,
 	thread_t                state,
 	thread_t                receiver);
 

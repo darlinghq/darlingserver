@@ -102,6 +102,7 @@ struct dtape_thread {
 	// buffer still validates that the queued message has no auxiliary data.
 	struct {
 		bool enabled;
+		bool linear;
 		uint64_t address;
 		uint32_t capacity;
 		uint32_t required;
