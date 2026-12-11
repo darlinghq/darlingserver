@@ -1048,6 +1048,22 @@ calls = [
 		('recipe', 'unsigned char*', 'uint64_t'),
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('spawn_bootstrap_prepare', [
+		('ports', 'const uint32_t*', 'uint64_t'),
+		('count', 'uint32_t'),
+	], [
+		('ticket', 'uint64_t'),
+	]),
+
+	('spawn_bootstrap_apply', [
+		('parent_tid', 'int32_t'),
+		('ticket', 'uint64_t'),
+	], []),
+
+	('spawn_bootstrap_cancel', [
+		('ticket', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

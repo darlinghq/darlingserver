@@ -166,6 +166,8 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _parentProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
+		// Only the checked-in fork image can receive a spawn bootstrap action.
+		bool _spawnBootstrapEligible = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
@@ -272,8 +274,8 @@ namespace DarlingServer {
 		 * main thread; only such a check-in can be the one an exec'd image makes.
 		 */
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
-		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
-		void noteExecCheckout();
+		// An execve is about to happen, before the checkout reply lets it go ahead.
+		void noteExecCheckout(bool executingDarling);
 		// an execve announced by noteExecCheckout() failed (its exec pipe got the failure byte)
 		void noteExecFailed();
 

@@ -19,7 +19,11 @@
 #include <kern/sync_sema.h>
 #include <mach/mach_traps.h>
 #include <mach/mach_port.h>
+#include <mach/task_server.h>
+#include <mach/task_special_ports.h>
 #include <ipc/ipc_hash.h>
+#include <ipc/ipc_object.h>
+#include <ipc/ipc_space.h>
 
 #include <sys/proc_internal.h>
 
@@ -30,6 +34,50 @@
 
 #include <stdlib.h>
 #include <string.h>
+
+bool dtape_spawn_bootstrap_copy(uint32_t name, dtape_spawn_bootstrap_port_t** port) {
+	*port = IP_NULL;
+	if (name == MACH_PORT_NULL) {
+		return true;
+	}
+	if (name == MACH_PORT_DEAD) {
+		*port = IP_DEAD;
+		return true;
+	}
+
+	ipc_object_t object;
+	if (ipc_object_copyin(current_space(), name, MACH_MSG_TYPE_COPY_SEND, &object, 0, NULL,
+	    IPC_OBJECT_COPYIN_FLAGS_SOFT_FAIL_IMMOVABLE_SEND) != KERN_SUCCESS || !IO_VALID(object)) {
+		return false;
+	}
+
+	ipc_port_t right = ip_object_to_port(object);
+	// Match task_set_special_port for every action, including those replaced by a later action.
+	if (right->ip_immovable_receive || right->ip_immovable_send) {
+		ipc_port_release_send(right);
+		return false;
+	}
+	*port = right;
+	return true;
+}
+
+int dtape_spawn_bootstrap_set(dtape_task_t* child, dtape_spawn_bootstrap_port_t* port) {
+	kern_return_t result = task_set_special_port(&child->xnu_task, TASK_BOOTSTRAP_PORT, port);
+	switch (result) {
+		case KERN_SUCCESS:
+			return 0;
+		case KERN_FAILURE:
+			return -ESRCH;
+		default:
+			return -EINVAL;
+	}
+}
+
+void dtape_spawn_bootstrap_release(dtape_spawn_bootstrap_port_t* port) {
+	if (IP_VALID(port)) {
+		ipc_port_release_send(port);
+	}
+}
 
 struct dtape_proc {
 	struct proc proc;
