@@ -781,6 +781,35 @@ static void testSharedCacheSignature() {
 	writeLE(48, 8, 8);
 	auto shortSignature = verifyCache("shared-cache-short-signature");
 	CHECK(shortSignature && shortSignature->state.status == dserver_cs_status_invalid, "reject a truncated cache SuperBlob header");
+
+	// Use a sparse file to exercise the size gate without allocating gigabytes or hashing its pages.
+	auto verifySparseCache = [&](const char* name, uint64_t signedOffset) -> std::optional<Image> {
+		constexpr size_t sparseSignatureSize = 12;
+		writeLE(40, signedOffset, 8);
+		writeLE(48, sparseSignatureSize, 8);
+		auto path = writeWork(name, std::vector<uint8_t>(cache.begin(), cache.begin() + 56));
+		int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+		if (fd < 0) {
+			CHECK(false, "open a sparse shared-cache fixture");
+			return std::nullopt;
+		}
+		if (ftruncate(fd, static_cast<off_t>(signedOffset + sparseSignatureSize)) != 0) {
+			CHECK(false, "extend a sparse shared-cache fixture");
+			close(fd);
+			return std::nullopt;
+		}
+		auto result = verifySharedCache(fd, 0);
+		close(fd);
+		return result;
+	};
+	constexpr uint64_t gibibyte = 1024ull * 1024 * 1024;
+	auto largerCache = verifySparseCache("shared-cache-over-two-gib", 2 * gibibyte + 16384);
+	CHECK(largerCache && largerCache->state.status == dserver_cs_status_invalid
+		&& largerCache->error.find("bad SuperBlob magic") == 0,
+		"a cache over 2 GiB reaches signature verification and rejects the malformed signature");
+	auto oversizedCache = verifySparseCache("shared-cache-over-four-gib", 4 * gibibyte + 16384);
+	CHECK(oversizedCache && oversizedCache->state.status == dserver_cs_status_invalid
+		&& oversizedCache->error == "invalid shared-cache header", "reject a shared cache above the per-file work limit");
 }
 
 static void testDarlingFlagLifetime() {

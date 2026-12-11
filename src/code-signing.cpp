@@ -354,7 +354,8 @@ std::optional<DarlingServer::CodeSigning::Image> DarlingServer::CodeSigning::ver
 	};
 	static_assert(sizeof(CacheHeader) == 56);
 	constexpr uint64_t mappingEntrySize = 32;
-	constexpr uint64_t maxVerifiedCacheSize = 2ull * 1024 * 1024 * 1024;
+	// Apple's ARM64 simulator cache builder can put more than 2 GiB in one file.
+	constexpr uint64_t maxVerifiedCacheSize = 4ull * 1024 * 1024 * 1024;
 	struct stat st;
 	CacheHeader header;
 	if (imageOffset != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
