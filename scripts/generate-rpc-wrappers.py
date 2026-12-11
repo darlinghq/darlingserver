@@ -1055,6 +1055,17 @@ calls = [
 	], [
 		('allowed', 'bool'),
 	]),
+
+	('dataless_exec_checkout', [
+		('exec_listener_pipe', '@fd'),
+		('allow', 'bool'),
+	], [
+		('generation', 'uint64_t'),
+	]),
+
+	('dataless_exec_cancel', [
+		('generation', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
