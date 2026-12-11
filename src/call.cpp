@@ -409,7 +409,7 @@ void DarlingServer::Call::Checkin::processCall() {
 };
 
 static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& process, int& pipe,
-		bool managed, std::optional<bool> datalessPolicy, uint64_t& generation) {
+		bool managed, std::optional<DarlingServer::Process::SpawnExecOptions> options, uint64_t& generation) {
 	using namespace DarlingServer;
 
 	int flags = fcntl(pipe, F_GETFL);
@@ -419,7 +419,7 @@ static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& proc
 
 	auto fd = std::make_shared<FD>(pipe);
 	pipe = -1;
-	auto checkout = process->noteExecCheckout(managed, datalessPolicy);
+	auto checkout = process->noteExecCheckout(managed, options);
 	if (!checkout) {
 		return -EBUSY;
 	}
@@ -450,29 +450,56 @@ static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& proc
 	return 0;
 }
 
-void DarlingServer::Call::DatalessExecCheckout::processCall() {
-	int code = -ESRCH;
+using SpawnBootstrapRight = std::unique_ptr<dtape_spawn_bootstrap_port_t, decltype(&dtape_spawn_bootstrap_release)>;
+
+void DarlingServer::Call::SpawnExecCheckout::processCall() {
 	uint64_t generation = 0;
-	if (auto thread = _thread.lock()) {
-		if (auto process = thread->process()) {
-			code = watchExecCheckout(process, _body.exec_listener_pipe, true, _body.allow, generation);
-			if (code == 0) {
-				dtape_spawn_bootstrap_port_t* pending;
-				{
-					std::unique_lock lock(thread->_rwlock);
-					pending = thread->_takeSpawnBootstrapPortLocked();
-				}
-				dtape_spawn_bootstrap_release(pending);
+	auto checkout = [&]() -> int {
+		if (_body.dataless_policy < -1 || _body.dataless_policy > 1 ||
+				(_body.dataless_policy == -1 && !_body.bootstrap_ticket)) {
+			return -EINVAL;
+		}
+		auto thread = _thread.lock();
+		auto process = thread ? thread->process() : nullptr;
+		if (!process) {
+			return -ESRCH;
+		}
+
+		Process::SpawnExecOptions options;
+		if (_body.dataless_policy != -1) {
+			options.datalessPolicy = _body.dataless_policy == 1;
+		}
+		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
+		if (_body.bootstrap_ticket) {
+			std::unique_lock lock(thread->_rwlock);
+			if (thread->_dead) {
+				return -ESRCH;
+			}
+			if (!thread->_spawnBootstrap || thread->_spawnBootstrap->ticket != _body.bootstrap_ticket) {
+				return -ENOENT;
+			}
+			right.reset(thread->_takeSpawnBootstrapPortLocked());
+			options.bootstrapPort = right.get();
+		}
+
+		int code = watchExecCheckout(process, _body.exec_listener_pipe, true, options, generation);
+		if (code == 0) {
+			right.release(); // The process owns the right until commit or cancellation.
+			{
+				std::unique_lock lock(thread->_rwlock);
+				right.reset(thread->_takeSpawnBootstrapPortLocked());
 			}
 		}
-	}
+		return code;
+	};
+	int code = checkout();
 	_sendReply(code, generation);
 };
 
-void DarlingServer::Call::DatalessExecCancel::processCall() {
+void DarlingServer::Call::SpawnExecCancel::processCall() {
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			process->cancelDatalessExec(_body.generation);
+			process->cancelSpawnExec(_body.generation);
 			_sendReply(0);
 			return;
 		}
@@ -511,8 +538,6 @@ static std::optional<pid_t> liveProcParent(int procDirectory) {
 	}
 	return parent;
 }
-
-using SpawnBootstrapRight = std::unique_ptr<dtape_spawn_bootstrap_port_t, decltype(&dtape_spawn_bootstrap_release)>;
 
 void DarlingServer::Call::SpawnBootstrapPrepare::processCall() {
 	uint64_t ticket = 0;

@@ -527,26 +527,43 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 };
 
 void DarlingServer::Process::_completeExecCheckoutLocked() {
-	if (_execDatalessMaterialization) {
-		_materializeDatalessFiles = *_execDatalessMaterialization;
-		_execDatalessMaterialization.reset();
+	if (_execSpawnOptions) {
+		if (_execSpawnOptions->datalessPolicy) {
+			_materializeDatalessFiles = *_execSpawnOptions->datalessPolicy;
+		}
+		if (_execSpawnOptions->bootstrapPort) {
+			auto* port = *_execSpawnOptions->bootstrapPort;
+			int error = dtape_spawn_bootstrap_set(_dtapeTask, port);
+			if (error != 0) {
+				dtape_spawn_bootstrap_release(port);
+				processLog.warning() << *this << ": Failed to set bootstrap port after exec (" << error
+					<< ")" << processLog.endLog;
+			}
+		}
+		_execSpawnOptions.reset();
 	}
 	_execsInFlight = 0;
 	_nativeExecsInFlight = 0;
 	++_execGeneration;
 };
 
-std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, std::optional<bool> datalessPolicy) {
+dtape_spawn_bootstrap_port_t* DarlingServer::Process::_discardSpawnExecOptionsLocked() {
+	auto* port = _execSpawnOptions ? _execSpawnOptions->bootstrapPort.value_or(nullptr) : nullptr;
+	_execSpawnOptions.reset();
+	return port;
+};
+
+std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, std::optional<SpawnExecOptions> options) {
 	std::unique_lock lock(_rwlock);
 
 	// Linux closes all exec listener pipes when any competing exec succeeds.
 	// Give an exec carrying process state an unambiguous checkout.
-	if (_execDatalessMaterialization || (datalessPolicy && (_execsInFlight || _nativeExecsInFlight))) {
+	if (_dead || _execSpawnOptions || (options && (!managed || _execsInFlight || _nativeExecsInFlight))) {
 		return std::nullopt;
 	}
-	if (datalessPolicy) {
+	if (options) {
 		++_execGeneration;
-		_execDatalessMaterialization = datalessPolicy;
+		_execSpawnOptions = options;
 	}
 	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
 
@@ -565,18 +582,24 @@ void DarlingServer::Process::noteExecFailed(uint64_t generation, bool managed) {
 	if (inFlight > 0) {
 		--inFlight;
 	}
-	if (_execDatalessMaterialization) {
-		_execDatalessMaterialization.reset();
+	if (_execSpawnOptions) {
+		auto* port = _discardSpawnExecOptionsLocked();
 		++_execGeneration;
+		lock.unlock();
+		if (port) {
+			Thread::kernelAsync([port]() { dtape_spawn_bootstrap_release(port); });
+		}
 	}
 };
 
-void DarlingServer::Process::cancelDatalessExec(uint64_t generation) {
+void DarlingServer::Process::cancelSpawnExec(uint64_t generation) {
 	std::unique_lock lock(_rwlock);
-	if (generation == _execGeneration && _execDatalessMaterialization) {
-		_execDatalessMaterialization.reset();
+	if (generation == _execGeneration && _execSpawnOptions) {
+		auto* port = _discardSpawnExecOptionsLocked();
 		_execsInFlight = 0;
 		++_execGeneration;
+		lock.unlock();
+		dtape_spawn_bootstrap_release(port);
 	}
 };
 
@@ -1553,6 +1576,7 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 
 void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
+	dtape_spawn_bootstrap_port_t* pendingExecPort;
 	{
 		std::unique_lock lock(_rwlock);
 		if (_dead) {
@@ -1562,6 +1586,7 @@ void DarlingServer::Process::notifyDead() {
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
 		threads = _threads;
+		pendingExecPort = _discardSpawnExecOptionsLocked();
 
 		// clear out all kqchannels we own
 		_kqchannels.clear();
@@ -1589,7 +1614,8 @@ void DarlingServer::Process::notifyDead() {
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	// also destroy the fork-wait semaphore here
 	// tearing down the IPC space sends port notifications, so dtape_task_dying runs here too
-	Thread::kernelAsync([self = shared_from_this()]() {
+	Thread::kernelAsync([self = shared_from_this(), pendingExecPort]() {
+		dtape_spawn_bootstrap_release(pendingExecPort);
 		dtape_task_dying(self->_dtapeTask);
 
 		dtape_semaphore_t* forkWaitSemaphore = nullptr;

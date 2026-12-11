@@ -1072,14 +1072,15 @@ calls = [
 		('allowed', 'bool'),
 	]),
 
-	('dataless_exec_checkout', [
+	('spawn_exec_checkout', [
 		('exec_listener_pipe', '@fd'),
-		('allow', 'bool'),
+		('dataless_policy', 'int32_t'),
+		('bootstrap_ticket', 'uint64_t'),
 	], [
 		('generation', 'uint64_t'),
 	]),
 
-	('dataless_exec_cancel', [
+	('spawn_exec_cancel', [
 		('generation', 'uint64_t'),
 	], []),
 ]
