@@ -73,6 +73,7 @@ struct dtape_thread {
 	dtape_thread_user_state_head_t user_states;
 	dtape_thread_user_state_t default_state;
 	bool processing_signal;
+	bool bank_cpu_sample_valid;
 
 	// a mach_msg send to a kernel object that fails only because a server-to-client call it needed was interrupted
 	// is handed back to the sender to be restarted (see ipc_kobject_server()).
