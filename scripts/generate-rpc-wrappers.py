@@ -1048,6 +1048,12 @@ calls = [
 		('recipe', 'unsigned char*', 'uint64_t'),
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	# Reads the caller's registered image hashes into a dserver_executable_hashes_t.
+	# Returns -ENOENT if the image has no registered CodeDirectory hash.
+	('cs_get_executable_hashes', [
+		('hashes', 'void*', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
