@@ -185,6 +185,15 @@ static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
 	return (dtape_thread_t*)((char*)xnu_thread - offsetof(dtape_thread_t, xnu_thread));
 };
 
+static inline bool dtape_receive_auxiliary_too_large(dtape_thread_t* thread, mach_msg_size_t size)
+{
+	if (thread == NULL || !thread->receive_auxiliary.enabled) {
+		return false;
+	}
+	thread->receive_auxiliary.required = size;
+	return size > thread->receive_auxiliary.capacity;
+}
+
 __attribute__((always_inline))
 static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {
 	if (!thread) {
