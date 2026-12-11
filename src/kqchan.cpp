@@ -483,8 +483,9 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 
 	auto maybeThread = threadRegistry().lookupEntryByNSID(nstid);
 
-	if (!maybeThread) {
-		throw std::runtime_error("No thread for Mach port kqchan read?");
+	auto process = _process.lock();
+	if (!process || !maybeThread || (*maybeThread)->process() != process) {
+		throw std::runtime_error("Unknown Mach port channel reader");
 	}
 
 	auto thread = *maybeThread;
@@ -516,8 +517,7 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 		bool reopen = false;
 		bool awaitRead = false;
 
-		Thread::currentThread()->impersonate(thread);
-		if (!dtape_kqchan_mach_port_fill(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize, stackData)) {
+		if (!thread->fillMachPortChannel(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize, stackData)) {
 			kqchanMachPortLog.debug() << *self << ": no events to read" << kqchanMachPortLog.endLog;
 			reply->header.code = 0xdead;
 			reopen = true;
@@ -530,7 +530,6 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 				reopen = true;
 			}
 		}
-		Thread::currentThread()->impersonate(nullptr);
 
 		self->_outbox.push(std::move(msg));
 
@@ -756,8 +755,7 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 				dserver_kqchan_reply_mach_port_read_t reply;
 				memset(&reply, 0, sizeof(reply));
 
-				Thread::currentThread()->impersonate(thread);
-				bool processed = dtape_kqchan_mach_port_fill(_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize, false);
+				bool processed = thread->fillMachPortChannel(_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize, false);
 				if (processed) {
 					event->kind = dserver_kqchan_mach_port_event_processed;
 					static_assert(sizeof(event->kev) == sizeof(reply.kev), "kevent layouts must match");
@@ -777,7 +775,6 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 					event->kind = dserver_kqchan_mach_port_event_none;
 					reopen = true;
 				}
-				Thread::currentThread()->impersonate(nullptr);
 			}
 		}
 	}
@@ -1008,7 +1005,7 @@ void DarlingServer::Kqchan::Process::_read() {
 					} catch (...) {
 						kqchanProcLog.error() << *this << ": failed to setup new kqchan for child process" << kqchanProcLog.endLog;
 						reply->fflags |= NOTE_TRACKERR;
-					}
+			}
 				} else if (event.events & NOTE_FORK) {
 					kqchanProcLog.error() << *this << ": read NOTE_FORK event and user has requested NOTE_TRACK, but no new kqchan was associated with event" << kqchanProcLog.endLog;
 					reply->fflags |= NOTE_TRACKERR;

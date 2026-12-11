@@ -1118,12 +1118,13 @@ filt_machporttouch(
 	return result;
 }
 
+/* The executing worker owns the receive state. The requester provides the destination. */
 #ifdef __DARLING__
 int
 #else
 static int
 #endif // __DARLING__
-filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
+filt_machportprocess_on_thread(struct knote *kn, struct kevent_qos_s *kev, thread_t requester)
 {
 	ipc_mqueue_t mqueue = kn->kn_mqueue;
 	ipc_object_t object = imq_to_object(mqueue);
@@ -1199,13 +1200,13 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	self->ith_state = MACH_RCV_IN_PROGRESS;
 	self->ith_knote = kn;
 
-	wresult = ipc_mqueue_receive_on_thread(
+	wresult = ipc_mqueue_receive_for_receiver(
 		mqueue,
 		option,
 		size,         /* max_size */
 		0,         /* immediate timeout */
 		THREAD_INTERRUPTIBLE,
-		self);
+		self, requester);
 	/* mqueue unlocked */
 
 	/*
@@ -1238,7 +1239,7 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	 * Attempt to receive the message directly, returning
 	 * the results in the fflags field.
 	 */
-	kev->fflags = mach_msg_receive_results(&size);
+	kev->fflags = mach_msg_receive_results_for_receiver(&size, self, requester);
 
 	/* kmsg and object reference consumed */
 
@@ -1289,6 +1290,21 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	}
 
 	return FILTER_ACTIVE;
+}
+
+/*
+ * ordinary entrypoint. XNU's own kevent/select
+ * processing calls this on the receiving thread, so the ambient thread IS the
+ * requester; forward it and keep the historical signature.
+ */
+#ifdef __DARLING__
+int
+#else
+static int
+#endif // __DARLING__
+filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
+{
+	return filt_machportprocess_on_thread(kn, kev, current_thread());
 }
 
 /*

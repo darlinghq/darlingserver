@@ -2162,6 +2162,34 @@ void DarlingServer::Thread::notifyDead() {
 	threadRegistry().unregisterEntry(shared_from_this());
 };
 
+dtape_thread_t* DarlingServer::Thread::retainDuctTapeThread() {
+	std::shared_lock lock(_rwlock);
+	if (_dead || !_dtapeThread) {
+		return nullptr;
+	}
+	dtape_thread_retain(_dtapeThread);
+	return _dtapeThread;
+};
+
+bool DarlingServer::Thread::fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
+		dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData) {
+	std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)> requester(
+		retainDuctTapeThread(), dtape_thread_release);
+	if (!requester) {
+		return false;
+	}
+
+	auto worker = currentThread();
+	struct RestoreMemoryTarget {
+		std::shared_ptr<Thread>& target;
+		std::shared_ptr<Thread> previous;
+		~RestoreMemoryTarget() { target = std::move(previous); }
+	} restore{ worker->_channelMemoryTarget,
+		std::exchange(worker->_channelMemoryTarget, shared_from_this()) };
+
+	return dtape_kqchan_mach_port_fill(channel, requester.get(), reply, buffer, bufferSize, stackData);
+};
+
 bool DarlingServer::Thread::isDead() const {
 	std::shared_lock lock(_rwlock);
 	return _dead;
@@ -2180,8 +2208,10 @@ void DarlingServer::Thread::_scheduleRelease() {
 		// S2C calls that still wait on this thread were woken by its death (`notifyDead()`); the last of them to leave
 		// destroys the semaphores
 		self->_s2cRetire();
-		dtape_thread_release(self->_dtapeThread);
-		self->_dtapeThread = nullptr;
+		std::unique_lock lock(self->_rwlock);
+		auto thread = std::exchange(self->_dtapeThread, nullptr);
+		lock.unlock();
+		dtape_thread_release(thread);
 	});
 };
 

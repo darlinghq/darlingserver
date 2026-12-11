@@ -582,9 +582,14 @@ int (copyin)(const user_addr_t user_addr, void* kernel_addr, vm_size_t nbytes) {
 	return (copyinmap(current_map(), user_addr, kernel_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
 };
 
-int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
+/* explicit destination map (see memory.h). */
+int dtape_copyout_on_map(vm_map_t map, const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
 	// it doesn't actually modify kernel_addr
-	return (copyoutmap(current_map(), (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
+	return (copyoutmap(map, (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
+};
+
+int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) {
+	return dtape_copyout_on_map(current_map(), kernel_addr, user_addr, nbytes);
 };
 
 #ifndef copyinmsg
@@ -593,9 +598,13 @@ int copyinmsg(const user_addr_t user_addr, char* kernel_addr, mach_msg_size_t nb
 };
 #endif
 
+int dtape_copyoutmsg_on_map(vm_map_t map, const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
+	return dtape_copyout_on_map(map, kernel_addr, user_addr, nbytes);
+};
+
 #ifndef copyoutmsg
 int copyoutmsg(const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
-	return (copyout)(kernel_addr, user_addr, nbytes);
+	return dtape_copyoutmsg_on_map(current_map(), kernel_addr, user_addr, nbytes);
 };
 #endif
 
