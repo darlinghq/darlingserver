@@ -1199,8 +1199,12 @@ filt_machportprocess_on_thread(struct knote *kn, struct kevent_qos_s *kev, threa
 	self->ith_continuation = NULL;
 	option |= MACH_RCV_TIMEOUT; // never wait
 	self->ith_state = MACH_RCV_IN_PROGRESS;
-	self->ith_knote = kn;
 #ifdef __DARLING__
+	/*
+	 * The channel's knote has no owning XNU kqueue and cannot
+	 * inherit synchronous IPC priority from copied-out port rights.
+	 */
+	self->ith_knote = ITH_KNOTE_NULL;
 	dtape_thread_t *worker = dtape_thread_for_xnu_thread(self);
 	if (worker != NULL) {
 		worker->receive_auxiliary = (typeof(worker->receive_auxiliary)){
@@ -1208,6 +1212,8 @@ filt_machportprocess_on_thread(struct knote *kn, struct kevent_qos_s *kev, threa
 			.linear = true,
 		};
 	}
+#else
+	self->ith_knote = kn;
 #endif
 
 	wresult = ipc_mqueue_receive_for_receiver(
