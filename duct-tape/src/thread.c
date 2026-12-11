@@ -2222,9 +2222,8 @@ kern_return_t thread_policy(thread_t thread, policy_t policy, policy_base_t base
 	return KERN_SUCCESS;
 };
 
-// Darling keeps no per-thread scheduling policy (thread_policy_set accepts and ignores it), so every
-// thread reports what a thread with nothing set reports on macOS. Each flavor fills in only its own
-// count of integers; `get_default` is left as the caller passed it unless noted.
+// QoS requested by the current pthread is recorded independently of the default.
+// Each flavor fills in only its own count; `get_default` is left as passed unless noted.
 kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
 	if (!thread || !policy_info || !count || !get_default) {
 		return KERN_INVALID_ARGUMENT;
@@ -2304,8 +2303,16 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
 			// Rosetta (tier 2).
 			// Test: tests/src/thread_policy_get.c (main tree), "QOS".
 			thread_qos_policy_t info = (thread_qos_policy_t)policy_info;
-			info->qos_tier = *get_default ? THREAD_QOS_UNSPECIFIED : THREAD_QOS_LEGACY;
+			info->qos_tier = THREAD_QOS_UNSPECIFIED;
 			info->tier_importance = 0;
+			if (!*get_default) {
+				thread_mtx_lock(thread);
+				info->qos_tier = thread->requested_policy.thrp_qos;
+				info->tier_importance = -(int)thread->requested_policy.thrp_qos_relprio;
+				thread_mtx_unlock(thread);
+				if (info->qos_tier == THREAD_QOS_UNSPECIFIED)
+					info->qos_tier = THREAD_QOS_LEGACY;
+			}
 			*count = THREAD_QOS_POLICY_COUNT;
 			return KERN_SUCCESS;
 		}
@@ -2325,6 +2332,29 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
 			return KERN_INVALID_ARGUMENT;
 	}
 };
+
+// BSDTHREAD_CTL_SET_SELF acts on the caller's own thread. The public Mach
+// thread_policy_set entry point follows separate access and policy rules.
+int dtape_thread_set_requested_qos(int32_t qos_tier, int32_t tier_importance) {
+	if (qos_tier <= THREAD_QOS_UNSPECIFIED || qos_tier >= THREAD_QOS_LAST ||
+			tier_importance < THREAD_QOS_MIN_TIER_IMPORTANCE || tier_importance > 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	thread_t thread = current_thread();
+	if (thread == THREAD_NULL)
+		return KERN_INVALID_ARGUMENT;
+
+	thread_mtx_lock(thread);
+	if (!thread->active) {
+		thread_mtx_unlock(thread);
+		return KERN_TERMINATED;
+	}
+	thread->requested_policy.thrp_qos = qos_tier;
+	thread->requested_policy.thrp_qos_relprio = -tier_importance;
+	thread_mtx_unlock(thread);
+	return KERN_SUCCESS;
+}
 
 kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t count) {
 	dtape_stub_safe();
