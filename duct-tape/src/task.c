@@ -82,6 +82,7 @@ extern void vm_map_copy_discard(vm_map_copy_t copy);
 task_t kernel_task = NULL;
 
 static uint64_t dtape_next_uniqueid = 1;
+static int dtape_next_pidversion;
 
 void dtape_task_init(void) {
 	dtape_mutex_init(&dtape_proc_list_lock);
@@ -168,6 +169,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->bsd_proc->p_pid = nsid;
 	task->bsd_proc->p_pgrpid = nsid;
 	task->bsd_proc->p_uniqueid = __atomic_fetch_add(&dtape_next_uniqueid, 1, __ATOMIC_RELAXED);
+	task->bsd_proc->p_idversion = __atomic_add_fetch(&dtape_next_pidversion, 1, __ATOMIC_RELAXED);
 	task->bsd_proc->p_csflags = 0;
 
 	if (parent_task && parent_task->bsd_proc && parent_task->bsd_proc->p_pid == nsid) {
@@ -239,6 +241,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	}
 
 	task->xnu_task.audit_token.val[5] = task->saved_pid;
+	task->xnu_task.audit_token.val[7] = task->bsd_proc->p_idversion;
 
 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
 		task_set_64Bit_addr(&task->xnu_task);
@@ -290,6 +293,43 @@ void dtape_task_set_executable_path(dtape_task_t* task, const char* path) {
 	memcpy(proc->p_name, base, namelen);
 	proc->p_name[namelen] = '\0';
 };
+
+void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]) {
+	task_lock(&task->xnu_task);
+	memcpy(task->bsd_proc->p_uuid, uuid, sizeof(task->bsd_proc->p_uuid));
+	task_unlock(&task->xnu_task);
+}
+
+void proc_getexecutableuuid(proc_t proc, unsigned char* uuid, unsigned long size) {
+	if (size < sizeof(proc->p_uuid)) {
+		return;
+	}
+
+	task_t task = &dtape_task_for_proc(proc)->xnu_task;
+	task_lock(task);
+	memcpy(uuid, proc->p_uuid, sizeof(proc->p_uuid));
+	task_unlock(task);
+}
+
+int proc_pidversion(proc_t proc) {
+	return proc->p_idversion;
+}
+
+uint64_t proc_uniqueid(proc_t proc) {
+	return proc->p_uniqueid;
+}
+
+uint32_t proc_getuid(proc_t proc) {
+	int uid;
+	dtape_task_uidgid(dtape_task_for_proc(proc), -1, -1, &uid, NULL);
+	return uid;
+}
+
+uint32_t proc_getgid(proc_t proc) {
+	int gid;
+	dtape_task_uidgid(dtape_task_for_proc(proc), -1, -1, NULL, &gid);
+	return gid;
+}
 
 void dtape_task_destroy(dtape_task_t* task) {
 	dtape_log_debug("%d: task being destroyed", task->saved_pid);

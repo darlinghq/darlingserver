@@ -1350,6 +1350,9 @@ std::array<uint8_t, 16> DarlingServer::Process::executableUuid() const {
 void DarlingServer::Process::setExecutableUuid(const std::array<uint8_t, 16>& uuid) {
 	std::unique_lock lock(_rwlock);
 	_executableUuid = uuid;
+	if (_dtapeTask) {
+		dtape_task_set_executable_uuid(_dtapeTask, uuid.data());
+	}
 };
 
 uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
