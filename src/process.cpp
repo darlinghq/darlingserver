@@ -51,6 +51,7 @@ static DarlingServer::Log processLog("process");
 DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
+	_spawnBootstrapEligible(forkChild),
 	_architecture(architecture)
 {
 	FD pidfd(pipe.fd() >= 0 ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
@@ -394,6 +395,12 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		}
 		_threads[mainThread->nsid()] = mainThread;
 
+		dtape_spawn_bootstrap_port_t* oldSpawnBootstrap;
+		{
+			std::unique_lock threadLock(mainThread->_rwlock);
+			oldSpawnBootstrap = mainThread->_takeSpawnBootstrapPortLocked();
+		}
+
 		// update the process architecture
 		_architecture = architecture;
 
@@ -441,6 +448,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		// release the old task; destroying it retires its context (Process::_dispose), which takes the lock this
 		// function holds
 		lock.unlock();
+		dtape_spawn_bootstrap_release(oldSpawnBootstrap);
 		dtape_task_release(oldTask);
 		lock.lock();
 
@@ -542,6 +550,7 @@ std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, s
 	}
 	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
 
+	_spawnBootstrapEligible = false;
 	++(managed ? _execsInFlight : _nativeExecsInFlight);
 	return _execGeneration;
 };
