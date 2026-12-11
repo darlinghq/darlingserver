@@ -408,8 +408,11 @@ void DarlingServer::Call::Checkin::processCall() {
 	_sendReply(code);
 };
 
+using SpawnBootstrapRight = std::unique_ptr<dtape_spawn_bootstrap_port_t, decltype(&dtape_spawn_bootstrap_release)>;
+
 static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& process, int& pipe,
-		bool managed, std::optional<DarlingServer::Process::SpawnExecOptions> options, uint64_t& generation) {
+		bool managed, std::optional<DarlingServer::Process::SpawnExecOptions> options,
+		uint64_t& generation, SpawnBootstrapRight* right = nullptr) {
 	using namespace DarlingServer;
 
 	int flags = fcntl(pipe, F_GETFL);
@@ -424,33 +427,47 @@ static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& proc
 		return -EBUSY;
 	}
 	generation = *checkout;
+	if (right) {
+		right->release(); // The process owns the right until commit or cancellation.
+	}
 
 	// Record checkout before replying, so the new image can check in before the
 	// monitor handles the old image's exec pipe.
 	std::weak_ptr<Process> weakProcess = process;
-	Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp,
-		false, true, [fd, weakProcess, managed, generation](std::shared_ptr<Monitor> monitor, Monitor::Event) {
-			Server::sharedInstance().removeMonitor(monitor);
-			auto process = weakProcess.lock();
-			if (!process) {
-				return;
-			}
+	auto onHangUp = [fd, weakProcess, managed, generation](std::shared_ptr<Monitor> monitor, Monitor::Event) {
+		Server::sharedInstance().removeMonitor(monitor);
+		auto process = weakProcess.lock();
+		if (!process) {
+			return;
+		}
 
-			char failure;
-			int result = read(fd->fd(), &failure, sizeof(failure));
-			if (result < 0) {
-				throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
-			}
-			if (result > 0) {
-				process->noteExecFailed(generation, managed);
-			} else if (!managed) {
-				process->notifyDead();
-			}
-		}));
-	return 0;
+		char failure;
+		int result = read(fd->fd(), &failure, sizeof(failure));
+		if (result < 0) {
+			throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
+		}
+		if (result > 0) {
+			process->noteExecFailed(generation, managed);
+		} else if (!managed) {
+			process->notifyDead();
+		}
+	};
+	int error = 0;
+	try {
+		Server::sharedInstance().addMonitor(std::make_shared<Monitor>(
+			fd, Monitor::Event::HangUp, false, true, onHangUp));
+	} catch (const std::system_error& failure) {
+		error = failure.code().value();
+	} catch (const std::bad_alloc&) {
+		error = ENOMEM;
+	} catch (const std::length_error&) {
+		error = ENOMEM;
+	}
+	if (error != 0) {
+		process->noteExecFailed(generation, managed);
+	}
+	return -error;
 }
-
-using SpawnBootstrapRight = std::unique_ptr<dtape_spawn_bootstrap_port_t, decltype(&dtape_spawn_bootstrap_release)>;
 
 void DarlingServer::Call::SpawnExecCheckout::processCall() {
 	uint64_t generation = 0;
@@ -482,13 +499,10 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 			options.bootstrapPort = right.get();
 		}
 
-		int code = watchExecCheckout(process, _body.exec_listener_pipe, true, options, generation);
+		int code = watchExecCheckout(process, _body.exec_listener_pipe, true, options, generation, &right);
 		if (code == 0) {
-			right.release(); // The process owns the right until commit or cancellation.
-			{
-				std::unique_lock lock(thread->_rwlock);
-				right.reset(thread->_takeSpawnBootstrapPortLocked());
-			}
+			std::unique_lock lock(thread->_rwlock);
+			right.reset(thread->_takeSpawnBootstrapPortLocked());
 		}
 		return code;
 	};
