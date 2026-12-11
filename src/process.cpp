@@ -51,7 +51,7 @@ static DarlingServer::Log processLog("process");
 DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
-	_spawnBootstrapEligible(forkChild),
+	_spawnPortsEligible(forkChild),
 	_architecture(architecture)
 {
 	FD pidfd(pipe.fd() >= 0 ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
@@ -395,10 +395,10 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		}
 		_threads[mainThread->nsid()] = mainThread;
 
-		dtape_spawn_bootstrap_port_t* oldSpawnBootstrap;
+		dtape_spawn_port_actions_t* oldSpawnPorts;
 		{
 			std::unique_lock threadLock(mainThread->_rwlock);
-			oldSpawnBootstrap = mainThread->_takeSpawnBootstrapPortLocked();
+			oldSpawnPorts = mainThread->_takeSpawnPortsLocked();
 		}
 
 		// update the process architecture
@@ -448,7 +448,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		// release the old task; destroying it retires its context (Process::_dispose), which takes the lock this
 		// function holds
 		lock.unlock();
-		dtape_spawn_bootstrap_release(oldSpawnBootstrap);
+		dtape_spawn_port_actions_destroy(oldSpawnPorts);
 		dtape_task_release(oldTask);
 		lock.lock();
 
@@ -531,12 +531,11 @@ void DarlingServer::Process::_completeExecCheckoutLocked() {
 		if (_execSpawnOptions->datalessPolicy) {
 			_materializeDatalessFiles = *_execSpawnOptions->datalessPolicy;
 		}
-		if (_execSpawnOptions->bootstrapPort) {
-			auto* port = *_execSpawnOptions->bootstrapPort;
-			int error = dtape_spawn_bootstrap_set(_dtapeTask, port);
+		if (auto* actions = _execSpawnOptions->portActions) {
+			int error = dtape_spawn_port_actions_apply(_dtapeTask, actions);
+			dtape_spawn_port_actions_destroy(actions);
 			if (error != 0) {
-				dtape_spawn_bootstrap_release(port);
-				processLog.warning() << *this << ": Failed to set bootstrap port after exec (" << error
+				processLog.warning() << *this << ": Failed to apply spawn port actions after exec (" << error
 					<< ")" << processLog.endLog;
 			}
 		}
@@ -547,10 +546,10 @@ void DarlingServer::Process::_completeExecCheckoutLocked() {
 	++_execGeneration;
 };
 
-dtape_spawn_bootstrap_port_t* DarlingServer::Process::_discardSpawnExecOptionsLocked() {
-	auto* port = _execSpawnOptions ? _execSpawnOptions->bootstrapPort.value_or(nullptr) : nullptr;
+dtape_spawn_port_actions_t* DarlingServer::Process::_discardSpawnExecOptionsLocked() {
+	auto* actions = _execSpawnOptions ? _execSpawnOptions->portActions : nullptr;
 	_execSpawnOptions.reset();
-	return port;
+	return actions;
 };
 
 std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, std::optional<SpawnExecOptions> options) {
@@ -567,7 +566,7 @@ std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, s
 	}
 	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
 
-	_spawnBootstrapEligible = false;
+	_spawnPortsEligible = false;
 	++(managed ? _execsInFlight : _nativeExecsInFlight);
 	return _execGeneration;
 };
@@ -583,11 +582,11 @@ void DarlingServer::Process::noteExecFailed(uint64_t generation, bool managed) {
 		--inFlight;
 	}
 	if (_execSpawnOptions) {
-		auto* port = _discardSpawnExecOptionsLocked();
+		auto* actions = _discardSpawnExecOptionsLocked();
 		++_execGeneration;
 		lock.unlock();
-		if (port) {
-			Thread::kernelAsync([port]() { dtape_spawn_bootstrap_release(port); });
+		if (actions) {
+			Thread::kernelAsync([actions]() { dtape_spawn_port_actions_destroy(actions); });
 		}
 	}
 };
@@ -595,11 +594,11 @@ void DarlingServer::Process::noteExecFailed(uint64_t generation, bool managed) {
 void DarlingServer::Process::cancelSpawnExec(uint64_t generation) {
 	std::unique_lock lock(_rwlock);
 	if (generation == _execGeneration && _execSpawnOptions) {
-		auto* port = _discardSpawnExecOptionsLocked();
+		auto* actions = _discardSpawnExecOptionsLocked();
 		_execsInFlight = 0;
 		++_execGeneration;
 		lock.unlock();
-		dtape_spawn_bootstrap_release(port);
+		dtape_spawn_port_actions_destroy(actions);
 	}
 };
 
@@ -1576,7 +1575,7 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 
 void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
-	dtape_spawn_bootstrap_port_t* pendingExecPort;
+	dtape_spawn_port_actions_t* pendingExecPorts;
 	{
 		std::unique_lock lock(_rwlock);
 		if (_dead) {
@@ -1586,7 +1585,7 @@ void DarlingServer::Process::notifyDead() {
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
 		threads = _threads;
-		pendingExecPort = _discardSpawnExecOptionsLocked();
+		pendingExecPorts = _discardSpawnExecOptionsLocked();
 
 		// clear out all kqchannels we own
 		_kqchannels.clear();
@@ -1614,8 +1613,8 @@ void DarlingServer::Process::notifyDead() {
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	// also destroy the fork-wait semaphore here
 	// tearing down the IPC space sends port notifications, so dtape_task_dying runs here too
-	Thread::kernelAsync([self = shared_from_this(), pendingExecPort]() {
-		dtape_spawn_bootstrap_release(pendingExecPort);
+	Thread::kernelAsync([self = shared_from_this(), pendingExecPorts]() {
+		dtape_spawn_port_actions_destroy(pendingExecPorts);
 		dtape_task_dying(self->_dtapeTask);
 
 		dtape_semaphore_t* forkWaitSemaphore = nullptr;

@@ -1049,19 +1049,20 @@ calls = [
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
-	('spawn_bootstrap_prepare', [
-		('ports', 'const uint32_t*', 'uint64_t'),
-		('count', 'uint32_t'),
+	('spawn_ports_prepare', [
+		('names', 'const uint32_t*', 'uint64_t'),
+		('bootstrap_count', 'uint32_t'),
+		('registered_count', 'uint32_t'),
 	], [
 		('ticket', 'uint64_t'),
 	]),
 
-	('spawn_bootstrap_apply', [
+	('spawn_ports_apply', [
 		('parent_tid', 'int32_t'),
 		('ticket', 'uint64_t'),
 	], []),
 
-	('spawn_bootstrap_cancel', [
+	('spawn_ports_cancel', [
 		('ticket', 'uint64_t'),
 	], []),
 
@@ -1075,7 +1076,7 @@ calls = [
 	('spawn_exec_checkout', [
 		('exec_listener_pipe', '@fd'),
 		('dataless_policy', 'int32_t'),
-		('bootstrap_ticket', 'uint64_t'),
+		('ports_ticket', 'uint64_t'),
 	], [
 		('generation', 'uint64_t'),
 	]),
