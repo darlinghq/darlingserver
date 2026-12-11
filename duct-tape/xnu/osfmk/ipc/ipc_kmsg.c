@@ -1358,6 +1358,14 @@ ipc_kmsg_free(
 
 	assert(!IP_VALID(kmsg->ikm_voucher));
 
+#ifdef __DARLING__
+	if (kmsg->ikm_auxiliary != NULL) {
+		kheap_free(KHEAP_DATA_BUFFERS, kmsg->ikm_auxiliary, kmsg->ikm_auxiliary_size);
+		kmsg->ikm_auxiliary = NULL;
+		kmsg->ikm_auxiliary_size = 0;
+	}
+#endif
+
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_FREE) | DBG_FUNC_NONE,
 	    VM_KERNEL_ADDRPERM((uintptr_t)kmsg),
 	    0, 0, 0, 0);
@@ -1395,6 +1403,62 @@ ipc_kmsg_free(
 	}
 	zfree(ipc_kmsg_zone, kmsg);
 }
+
+#ifdef __DARLING__
+mach_msg_return_t
+dtape_kmsg_copyin_auxiliary(
+	ipc_kmsg_t kmsg,
+	mach_vm_address_t address,
+	mach_msg_size_t size)
+{
+	if (size == 0) {
+		return MACH_MSG_SUCCESS;
+	}
+	if (address == 0 || address > (mach_vm_address_t)-1 - size) {
+		return MACH_SEND_INVALID_DATA;
+	}
+	if (size < sizeof(darling_mach_msg_aux_header_t)) {
+		return MACH_SEND_AUX_TOO_SMALL;
+	}
+	if (size > DARLING_MACH_MSG_AUX_LIMIT) {
+		return MACH_SEND_AUX_TOO_LARGE;
+	}
+
+	darling_mach_msg_aux_header_t *auxiliary = kheap_alloc(KHEAP_DATA_BUFFERS, size, Z_WAITOK);
+	if (auxiliary == NULL) {
+		return MACH_SEND_NO_BUFFER;
+	}
+	if (size > sizeof(*auxiliary) &&
+	    copyinmsg(address + sizeof(*auxiliary), (char *)(auxiliary + 1), size - sizeof(*auxiliary))) {
+		kheap_free(KHEAP_DATA_BUFFERS, auxiliary, size);
+		return MACH_SEND_INVALID_DATA;
+	}
+	*auxiliary = (darling_mach_msg_aux_header_t){ .size = size };
+	kmsg->ikm_auxiliary = auxiliary;
+	kmsg->ikm_auxiliary_size = size;
+	return MACH_MSG_SUCCESS;
+}
+
+static mach_msg_return_t
+dtape_kmsg_copyout_auxiliary(
+	ipc_kmsg_t kmsg,
+	mach_vm_address_t address,
+	mach_msg_size_t capacity,
+	vm_map_t map)
+{
+	darling_mach_msg_aux_header_t empty = {0};
+	const void *value = &empty;
+	mach_msg_size_t size = sizeof(empty);
+	if (kmsg != IKM_NULL && kmsg->ikm_auxiliary_size != 0) {
+		value = kmsg->ikm_auxiliary;
+		size = kmsg->ikm_auxiliary_size;
+	}
+	if (size > capacity) {
+		return MACH_RCV_TOO_LARGE;
+	}
+	return dtape_copyoutmsg_on_map(map, value, address, size) ? MACH_RCV_INVALID_DATA : MACH_MSG_SUCCESS;
+}
+#endif
 
 
 /*
@@ -2527,15 +2591,18 @@ retry:
  *		MACH_RCV_INVALID_DATA	Couldn't copy to user message.
  */
 
-mach_msg_return_t
-ipc_kmsg_put_on_thread(
+static mach_msg_return_t
+ipc_kmsg_put_internal(
 	ipc_kmsg_t              kmsg,
 	mach_msg_option_t       option,
 	mach_vm_address_t       rcv_addr,
 	mach_msg_size_t         rcv_size,
 	mach_msg_size_t         trailer_size,
 	mach_msg_size_t         *sizep,
-	thread_t                thread)
+	thread_t                thread,
+	mach_vm_address_t       auxiliary,
+	mach_msg_size_t         auxiliary_capacity,
+	mach_msg_size_t         *linear_auxiliary_size)
 {
 	mach_msg_size_t size = kmsg->ikm_header->msgh_size + trailer_size;
 	mach_msg_return_t mr;
@@ -2593,16 +2660,47 @@ ipc_kmsg_put_on_thread(
 	}
 	__unreachable_ok_pop
 
+	mach_msg_size_t total = size;
+#ifdef __DARLING__
+	if (linear_auxiliary_size != NULL) {
+		mach_msg_size_t auxiliary_size = kmsg->ikm_auxiliary_size;
+		if (size > rcv_size || auxiliary_size > rcv_size - size) {
+			ipc_kmsg_free(kmsg);
+			*sizep = 0;
+			return MACH_RCV_INVALID_DATA;
+		}
+		total += auxiliary_size;
+		auxiliary_capacity = auxiliary_size;
+	}
+#endif
+
 	/* Re-Compute target address if using stack-style delivery */
 	if (option & MACH_RCV_STACK) {
-		rcv_addr += rcv_size - size;
+		rcv_addr += rcv_size - total;
 	}
+#ifdef __DARLING__
+	if (linear_auxiliary_size != NULL && auxiliary_capacity != 0) {
+		auxiliary = rcv_addr + size;
+	}
+#endif
 
 	if (dtape_copyoutmsg_on_map(thread->map, (const char *) kmsg->ikm_header, rcv_addr, size)) {
 		mr = MACH_RCV_INVALID_DATA;
 		size = 0;
 	} else {
 		mr = MACH_MSG_SUCCESS;
+#ifdef __DARLING__
+		if (auxiliary != 0) {
+			mr = dtape_kmsg_copyout_auxiliary(kmsg, auxiliary, auxiliary_capacity, thread->map);
+		}
+		if (linear_auxiliary_size != NULL) {
+			if (mr == MACH_MSG_SUCCESS) {
+				*linear_auxiliary_size = auxiliary_capacity;
+			} else {
+				size = 0;
+			}
+		}
+#endif
 	}
 
 	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_LINK) | DBG_FUNC_NONE,
@@ -2619,6 +2717,24 @@ ipc_kmsg_put_on_thread(
 	}
 	return mr;
 }
+
+mach_msg_return_t
+ipc_kmsg_put_on_thread(ipc_kmsg_t kmsg, mach_msg_option_t option, mach_vm_address_t rcv_addr,
+	mach_msg_size_t rcv_size, mach_msg_size_t trailer_size, mach_msg_size_t *sizep, thread_t thread)
+{
+	return ipc_kmsg_put_internal(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep, thread, 0, 0, NULL);
+}
+
+#ifdef __DARLING__
+mach_msg_return_t
+dtape_kmsg_put_with_auxiliary(ipc_kmsg_t kmsg, mach_msg_option_t option, mach_vm_address_t rcv_addr,
+	mach_msg_size_t rcv_size, mach_msg_size_t trailer_size, mach_msg_size_t *sizep,
+	mach_vm_address_t auxiliary, mach_msg_size_t auxiliary_capacity, thread_t thread, mach_msg_size_t *linear_auxiliary_size)
+{
+	return ipc_kmsg_put_internal(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep,
+		thread, auxiliary, auxiliary_capacity, linear_auxiliary_size);
+}
+#endif
 
 /*
  * ordinary entrypoint. XNU's own callers run on the
