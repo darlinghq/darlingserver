@@ -69,6 +69,7 @@
 
 #ifdef __DARLING__
 #include <darlingserver/duct-tape/mach_sq.h>
+#include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/mach-sq.h>
 #endif /* __DARLING__ */
 #include <ipc/ipc_mqueue.h>
@@ -1118,12 +1119,13 @@ filt_machporttouch(
 	return result;
 }
 
+/* The executing worker owns the receive state. The requester provides the destination. */
 #ifdef __DARLING__
 int
 #else
 static int
 #endif // __DARLING__
-filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
+filt_machportprocess_on_thread(struct knote *kn, struct kevent_qos_s *kev, thread_t requester)
 {
 	ipc_mqueue_t mqueue = kn->kn_mqueue;
 	ipc_object_t object = imq_to_object(mqueue);
@@ -1197,15 +1199,30 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	self->ith_continuation = NULL;
 	option |= MACH_RCV_TIMEOUT; // never wait
 	self->ith_state = MACH_RCV_IN_PROGRESS;
+#ifdef __DARLING__
+	/*
+	 * The channel's knote has no owning XNU kqueue and cannot
+	 * inherit synchronous IPC priority from copied-out port rights.
+	 */
+	self->ith_knote = ITH_KNOTE_NULL;
+	dtape_thread_t *worker = dtape_thread_for_xnu_thread(self);
+	if (worker != NULL) {
+		worker->receive_auxiliary = (typeof(worker->receive_auxiliary)){
+			.enabled = (option & MACH_RCV_MSG) != 0,
+			.linear = true,
+		};
+	}
+#else
 	self->ith_knote = kn;
+#endif
 
-	wresult = ipc_mqueue_receive_on_thread(
+	wresult = ipc_mqueue_receive_for_receiver(
 		mqueue,
 		option,
 		size,         /* max_size */
 		0,         /* immediate timeout */
 		THREAD_INTERRUPTIBLE,
-		self);
+		self, requester);
 	/* mqueue unlocked */
 
 	/*
@@ -1214,6 +1231,11 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	 */
 	if (wresult == THREAD_RESTART || self->ith_state == MACH_RCV_TIMED_OUT) {
 		assert(self->turnstile != TURNSTILE_NULL);
+#ifdef __DARLING__
+		if (worker != NULL) {
+			worker->receive_auxiliary.enabled = false;
+		}
+#endif
 		io_release(object);
 		return 0;
 	}
@@ -1238,7 +1260,9 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	 * Attempt to receive the message directly, returning
 	 * the results in the fflags field.
 	 */
-	kev->fflags = mach_msg_receive_results(&size);
+	mach_msg_size_t auxiliary_size = 0;
+	kev->fflags = mach_msg_receive_results_for_receiver(&size, &auxiliary_size, self, requester);
+	kev->ext[3] = auxiliary_size;
 
 	/* kmsg and object reference consumed */
 
@@ -1247,7 +1271,7 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	 * a too-large message, return it in the data field (as we
 	 * do for messages we didn't try to receive).
 	 */
-	if (kev->fflags == MACH_RCV_TOO_LARGE) {
+	if (kev->fflags == MACH_RCV_TOO_LARGE && (option & MACH_RCV_LARGE)) {
 		kev->ext[1] = self->ith_msize;
 		if (option & MACH_RCV_LARGE_IDENTITY) {
 			kev->data = self->ith_receiver_name;
@@ -1264,7 +1288,8 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	 * store the address used in the knote and adjust the residual and
 	 * other parameters for future use.
 	 */
-	if (kectx) {
+	if (kectx && kev->fflags != MACH_RCV_TOO_LARGE) {
+		size += auxiliary_size;
 		assert(kectx->kec_data_resid >= size);
 		kectx->kec_data_resid -= size;
 		if ((kectx->kec_process_flags & KEVENT_FLAG_STACK_DATA) == 0) {
@@ -1289,6 +1314,21 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	}
 
 	return FILTER_ACTIVE;
+}
+
+/*
+ * ordinary entrypoint. XNU's own kevent/select
+ * processing calls this on the receiving thread, so the ambient thread IS the
+ * requester; forward it and keep the historical signature.
+ */
+#ifdef __DARLING__
+int
+#else
+static int
+#endif // __DARLING__
+filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
+{
+	return filt_machportprocess_on_thread(kn, kev, current_thread());
 }
 
 /*

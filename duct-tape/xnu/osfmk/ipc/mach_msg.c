@@ -70,6 +70,7 @@
  *	Exported message traps.  See mach/message.h.
  */
 
+#include <darlingserver/duct-tape/memory.h>
 #include <mach/mach_types.h>
 #include <mach/kern_return.h>
 #include <mach/port.h>
@@ -219,7 +220,8 @@ mach_msg_return_t msg_receive_error(
 	mach_msg_size_t         rcv_size,
 	mach_port_seqno_t       seqno,
 	ipc_space_t             space,
-	mach_msg_size_t         *out_size);
+	mach_msg_size_t         *out_size,
+	thread_t                self);
 
 static mach_msg_return_t
 mach_msg_rcv_link_special_reply_port(
@@ -228,6 +230,9 @@ mach_msg_rcv_link_special_reply_port(
 
 void
 mach_msg_receive_results_complete(ipc_object_t object);
+
+void
+mach_msg_receive_results_complete_on_thread(ipc_object_t object, thread_t self);
 
 const security_token_t KERNEL_SECURITY_TOKEN = KERNEL_SECURITY_TOKEN_VALUE;
 const audit_token_t KERNEL_AUDIT_TOKEN = KERNEL_AUDIT_TOKEN_VALUE;
@@ -380,13 +385,16 @@ typedef struct{
  *		MACH_RCV_HEADER_ERROR
  */
 
+/* The receiving state belongs to the executing thread. Copyout uses the recipient. */
 mach_msg_return_t
-mach_msg_receive_results(
-	mach_msg_size_t *sizep)
+mach_msg_receive_results_for_receiver(
+	mach_msg_size_t *sizep,
+	mach_msg_size_t *linear_auxiliary_size,
+	thread_t          self,
+	thread_t          receiver)
 {
-	thread_t          self = current_thread();
-	ipc_space_t       space = current_space();
-	vm_map_t          map = current_map();
+	ipc_space_t       space = receiver->task->itk_space;
+	vm_map_t          map = receiver->map;
 
 	ipc_object_t      object = self->ith_object;
 	mach_msg_return_t mr = self->ith_state;
@@ -402,9 +410,15 @@ mach_msg_receive_results(
 
 #ifdef __DARLING__
 	dtape_thread_t *dthread = dtape_thread_for_xnu_thread(self);
+	typeof(dthread->receive_auxiliary) auxiliary = {0};
+	if (linear_auxiliary_size != NULL) {
+		*linear_auxiliary_size = 0;
+	}
 	boolean_t restart_allowed = dthread != NULL && dthread->receive_restart_allowed && IO_VALID(object);
 	if (dthread != NULL) {
 		dthread->receive_restart_allowed = FALSE;
+		auxiliary = dthread->receive_auxiliary;
+		dthread->receive_auxiliary.enabled = false;
 	}
 	if (restart_allowed) {
 		/* kept with the message if it has to be held for a restarted receive */
@@ -416,7 +430,7 @@ mach_msg_receive_results(
 	 * unlink the special_reply_port before releasing reference to object.
 	 * get the thread's turnstile, if the thread donated it's turnstile to the port
 	 */
-	mach_msg_receive_results_complete(object);
+	mach_msg_receive_results_complete_on_thread(object, self);
 	io_release(object);
 
 	if (mr != MACH_MSG_SUCCESS) {
@@ -434,6 +448,11 @@ mach_msg_receive_results(
 			 * header.
 			 */
 			if (option & MACH_RCV_LARGE) {
+#ifdef __DARLING__
+				if (linear_auxiliary_size != NULL) {
+					*linear_auxiliary_size = auxiliary.required;
+				} else
+#endif
 				if ((option & MACH_RCV_STACK) == 0 &&
 				    rcv_size >= offsetof(mach_msg_user_header_t, msgh_reserved)) {
 					/*
@@ -443,26 +462,40 @@ mach_msg_receive_results(
 					 * the queue).
 					 */
 					if (option & MACH_RCV_LARGE_IDENTITY) {
-						if (copyout((char *) &self->ith_receiver_name,
+						if (dtape_copyout_on_map(map, (char *) &self->ith_receiver_name,
 						    rcv_addr + offsetof(mach_msg_user_header_t, msgh_local_port),
 						    sizeof(mach_port_name_t))) {
 							mr = MACH_RCV_INVALID_DATA;
 						}
 					}
-					if (copyout((char *) &self->ith_msize,
+					if (dtape_copyout_on_map(map, (char *) &self->ith_msize,
 					    rcv_addr + offsetof(mach_msg_user_header_t, msgh_size),
 					    sizeof(mach_msg_size_t))) {
 						mr = MACH_RCV_INVALID_DATA;
 					}
 				}
+#ifdef __DARLING__
+				if (auxiliary.address &&
+				    dtape_copyout_on_map(map, (const char *)&auxiliary.required, auxiliary.address,
+				        sizeof(auxiliary.required))) {
+					mr = MACH_RCV_INVALID_DATA;
+				}
+#endif
 			} else {
 				/* discard importance in message */
 				ipc_importance_clean(kmsg);
 
-				if (msg_receive_error(kmsg, option, rcv_addr, rcv_size, seqno, space, &size)
+				if (msg_receive_error(kmsg, option, rcv_addr, rcv_size, seqno, space, &size, receiver)
 				    == MACH_RCV_INVALID_DATA) {
 					mr = MACH_RCV_INVALID_DATA;
 				}
+#ifdef __DARLING__
+				darling_mach_msg_aux_header_t rejected = { .size = sizeof(rejected) };
+				if (auxiliary.address &&
+				    dtape_copyoutmsg_on_map(map, (const char *)&rejected, auxiliary.address, sizeof(rejected))) {
+					mr = MACH_RCV_INVALID_DATA;
+				}
+#endif
 			}
 		}
 
@@ -502,17 +535,17 @@ mach_msg_receive_results(
 #if IMPORTANCE_INHERITANCE
 
 	/* adopt/transform any importance attributes carried in the message */
-	ipc_importance_receive(kmsg, option);
+	ipc_importance_receive_for_task(kmsg, option, receiver->task);
 
 #endif  /* IMPORTANCE_INHERITANCE */
 
 	/* auto redeem the voucher in the message */
-	ipc_voucher_receive_postprocessing(kmsg, option);
+	ipc_voucher_receive_postprocessing_for_task(kmsg, option, receiver->task);
 
 	/* Save destination port context for the trailer before copyout */
 	context = kmsg->ikm_header->msgh_remote_port->ip_context;
 
-	mr = ipc_kmsg_copyout(kmsg, space, map, MACH_MSG_BODY_NULL, option);
+	mr = ipc_kmsg_copyout_on_thread(kmsg, space, map, MACH_MSG_BODY_NULL, option, self, receiver->task);
 
 #ifdef __DARLING__
 	if (dthread != NULL && dthread->reserved_region_count != 0) {
@@ -521,7 +554,7 @@ mach_msg_receive_results(
 	}
 #endif /* __DARLING__ */
 
-	trailer_size = ipc_kmsg_trailer_size(option, self);
+	trailer_size = ipc_kmsg_trailer_size(option, receiver);
 
 	if (mr != MACH_MSG_SUCCESS) {
 		/* already received importance, so have to undo that here */
@@ -529,12 +562,17 @@ mach_msg_receive_results(
 
 		/* if we had a body error copyout what we have, otherwise a simple header/trailer */
 		if ((mr & ~MACH_MSG_MASK) == MACH_RCV_BODY_ERROR) {
-			ipc_kmsg_add_trailer(kmsg, space, option, self, seqno, FALSE, context);
-			if (ipc_kmsg_put(kmsg, option, rcv_addr, rcv_size, trailer_size, &size) == MACH_RCV_INVALID_DATA) {
+			ipc_kmsg_add_trailer(kmsg, space, option, receiver, seqno, FALSE, context);
+#ifdef __DARLING__
+			if (dtape_kmsg_put_with_auxiliary(kmsg, option, rcv_addr, rcv_size,
+			    trailer_size, &size, auxiliary.address, auxiliary.capacity, receiver, linear_auxiliary_size) == MACH_RCV_INVALID_DATA) {
+#else
+			if (ipc_kmsg_put_on_thread(kmsg, option, rcv_addr, rcv_size, trailer_size, &size, receiver) == MACH_RCV_INVALID_DATA) {
+#endif
 				mr = MACH_RCV_INVALID_DATA;
 			}
 		} else {
-			if (msg_receive_error(kmsg, option, rcv_addr, rcv_size, seqno, space, &size)
+			if (msg_receive_error(kmsg, option, rcv_addr, rcv_size, seqno, space, &size, receiver)
 			    == MACH_RCV_INVALID_DATA) {
 				mr = MACH_RCV_INVALID_DATA;
 			}
@@ -543,14 +581,32 @@ mach_msg_receive_results(
 		/* capture ksmg QoS values to the thread continuation state */
 		self->ith_ppriority = kmsg->ikm_ppriority;
 		self->ith_qos_override = kmsg->ikm_qos_override;
-		ipc_kmsg_add_trailer(kmsg, space, option, self, seqno, FALSE, context);
-		mr = ipc_kmsg_put(kmsg, option, rcv_addr, rcv_size, trailer_size, &size);
+		ipc_kmsg_add_trailer(kmsg, space, option, receiver, seqno, FALSE, context);
+#ifdef __DARLING__
+		mr = dtape_kmsg_put_with_auxiliary(kmsg, option, rcv_addr, rcv_size,
+		    trailer_size, &size, auxiliary.address, auxiliary.capacity, receiver, linear_auxiliary_size);
+#else
+		mr = ipc_kmsg_put_on_thread(kmsg, option, rcv_addr, rcv_size, trailer_size, &size, receiver);
+#endif
 	}
 
 	if (sizep) {
 		*sizep = size;
 	}
 	return mr;
+}
+
+/*
+ * ordinary entrypoint. XNU's blocking receive
+ * paths (mach_msg_receive / the overwrite trap) call this with the ambient thread as
+ * the receiver; forward it and keep the historical signature.
+ */
+mach_msg_return_t
+mach_msg_receive_results(
+	mach_msg_size_t *sizep)
+{
+	thread_t self = current_thread();
+	return mach_msg_receive_results_for_receiver(sizep, NULL, self, self);
 }
 
 /*
@@ -680,6 +736,14 @@ mach_msg_overwrite_trap(
 			KDBG(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_INFO) | DBG_FUNC_END, mr);
 			return mr;
 		}
+#ifdef __DARLING__
+		mr = dtape_kmsg_copyin_auxiliary(kmsg, args->send_auxiliary, args->send_auxiliary_size);
+		if (mr != MACH_MSG_SUCCESS) {
+			ipc_kmsg_free(kmsg);
+			KDBG(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_INFO) | DBG_FUNC_END, mr);
+			goto end;
+		}
+#endif
 
 		KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_LINK) | DBG_FUNC_NONE,
 		    (uintptr_t)msg_addr,
@@ -725,7 +789,8 @@ mach_msg_overwrite_trap(
 		if (mr != MACH_MSG_SUCCESS) {
 			mr |= ipc_kmsg_copyout_pseudo(kmsg, space, map, MACH_MSG_BODY_NULL);
 #ifdef __DARLING__
-			mach_msg_return_t put_mr = ipc_kmsg_put(kmsg, option, msg_addr, send_size, 0, NULL);
+			mach_msg_return_t put_mr = dtape_kmsg_put_with_auxiliary(kmsg, option, msg_addr,
+			    send_size, 0, NULL, args->send_auxiliary, args->send_auxiliary_size, current_thread(), NULL);
 			if (restart && mr == MACH_SEND_INTERRUPTED && put_mr == MACH_MSG_SUCCESS) {
 				/*
 				 * A kernel object could not perform the request because of a signal (see ipc_kobject_server()).
@@ -743,6 +808,13 @@ mach_msg_overwrite_trap(
 	}
 
 	if (option & MACH_RCV_MSG) {
+#ifdef __DARLING__
+		if (args->rcv_auxiliary_size != 0 && (!args->rcv_vector || !args->rcv_auxiliary ||
+		    args->rcv_auxiliary_size < sizeof(darling_mach_msg_aux_header_t))) {
+			mr = MACH_RCV_INVALID_ARGUMENTS;
+			goto end;
+		}
+#endif
 		thread_t self = current_thread();
 		ipc_space_t space = current_space();
 		ipc_object_t object;
@@ -781,6 +853,11 @@ mach_msg_overwrite_trap(
 
 #ifdef __DARLING__
 		dtape_thread_t *rcv_dthread = dtape_thread_for_xnu_thread(self);
+		rcv_dthread->receive_auxiliary = (typeof(rcv_dthread->receive_auxiliary)){
+			.enabled = args->rcv_vector,
+			.address = args->rcv_auxiliary_size ? args->rcv_auxiliary : 0,
+			.capacity = args->rcv_auxiliary_size,
+		};
 		/* only a receive-only call can be made again without repeating anything (see mach_msg_receive_results()) */
 		rcv_dthread->receive_restart_allowed = !(option & MACH_SEND_MSG);
 		if (rcv_dthread->pending_receive_kmsg != IKM_NULL && rcv_dthread->pending_receive_object == object) {
@@ -872,9 +949,8 @@ mach_msg_rcv_link_special_reply_port(
  *		None.
  */
 void
-mach_msg_receive_results_complete(ipc_object_t object)
+mach_msg_receive_results_complete_on_thread(ipc_object_t object, thread_t self)
 {
-	thread_t self = current_thread();
 	ipc_port_t port = IPC_PORT_NULL;
 	boolean_t get_turnstile = (self->turnstile == TURNSTILE_NULL);
 
@@ -905,6 +981,17 @@ mach_msg_receive_results_complete(ipc_object_t object)
 	}
 	assert(self->turnstile != TURNSTILE_NULL);
 	/* thread now has a turnstile */
+}
+
+/*
+ * ordinary entrypoint. The blocking receive callers in
+ * ipc_mig.c call this with the ambient thread as the receiver; forward it and keep the
+ * historical signature.
+ */
+void
+mach_msg_receive_results_complete(ipc_object_t object)
+{
+	mach_msg_receive_results_complete_on_thread(object, current_thread());
 }
 
 /*
@@ -952,12 +1039,12 @@ msg_receive_error(
 	mach_msg_size_t         rcv_size,
 	mach_port_seqno_t       seqno,
 	ipc_space_t             space,
-	mach_msg_size_t         *sizep)
+	mach_msg_size_t         *sizep,
+	thread_t                self)
 {
 	mach_vm_address_t       context;
 	mach_msg_trailer_size_t trailer_size;
 	mach_msg_max_trailer_t  *trailer;
-	thread_t                self = current_thread();
 
 	context = kmsg->ikm_header->msgh_remote_port->ip_context;
 
@@ -987,7 +1074,7 @@ msg_receive_error(
 	 * (note that ipc_kmsg_put may also adjust the actual
 	 * size copied out to user-space).
 	 */
-	if (ipc_kmsg_put(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep) == MACH_RCV_INVALID_DATA) {
+	if (ipc_kmsg_put_on_thread(kmsg, option, rcv_addr, rcv_size, trailer_size, sizep, self) == MACH_RCV_INVALID_DATA) {
 		return MACH_RCV_INVALID_DATA;
 	} else {
 		return MACH_MSG_SUCCESS;

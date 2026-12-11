@@ -96,6 +96,9 @@ namespace DarlingServer {
 		size_t _asanOldStackSize = 0;
 #endif
 		dtape_thread_t* _dtapeThread;
+		// Worker-local recipient of remote memory operations during channel copyout.
+		std::shared_ptr<Thread> _channelMemoryTarget;
+		dtape_thread_t* retainDuctTapeThread();
 		// atomic so that exec can reset it while holding only the process lock
 		std::atomic<uintptr_t> _cancelMarkedAddress = 0;
 		// the hardware breakpoints armed through the debug state (thread_set_state)
@@ -228,6 +231,8 @@ namespace DarlingServer {
 		Thread& operator=(Thread&&) = delete;
 
 		std::shared_ptr<Process> process() const;
+		bool fillMachPortChannel(dtape_kqchan_mach_port_t* channel,
+		    dserver_kqchan_reply_mach_port_read_t* reply, uint64_t buffer, uint64_t bufferSize, bool stackData);
 
 		std::shared_ptr<Call> pendingCall() const;
 		void setPendingCall(std::shared_ptr<Call> newPendingCall);

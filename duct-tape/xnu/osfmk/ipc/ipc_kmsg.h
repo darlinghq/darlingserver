@@ -127,6 +127,10 @@ struct ipc_kmsg {
 	ipc_object_copyin_flags_t  ikm_flags;
 	mach_msg_qos_t             ikm_qos_override; /* qos override on this kmsg */
 	mach_msg_filter_id         ikm_filter_policy_id; /* Sandbox-specific policy id used for message filtering */
+#ifdef __DARLING__
+	void                       *ikm_auxiliary;
+	mach_msg_size_t            ikm_auxiliary_size;
+#endif
 };
 #define ikm_prealloc ikm_u.ikmu_prealloc
 #define ikm_data ikm_u.ikmu_data
@@ -152,7 +156,13 @@ struct ipc_kmsg {
  *	IKM_SAVED_KMSG_SIZE includes overhead; IKM_SAVED_MSG_SIZE doesn't.
  */
 extern zone_t ipc_kmsg_zone;
+#ifdef __DARLING__
+/* Preallocated messages use the data pointer's storage for the owning port.
+ * Keep the original inline capacity when reserving auxiliary metadata. */
+#define IKM_SAVED_KMSG_SIZE     (256 + sizeof(struct ipc_kmsg) - __builtin_offsetof(struct ipc_kmsg, ikm_auxiliary))
+#else
 #define IKM_SAVED_KMSG_SIZE     256
+#endif
 #define IKM_SAVED_MSG_SIZE      ikm_less_overhead(IKM_SAVED_KMSG_SIZE)
 
 #define ikm_prealloc_inuse_port(kmsg)                                   \
@@ -274,6 +284,20 @@ extern mach_msg_return_t ipc_kmsg_get(
 	ipc_kmsg_t              *kmsgp);
 
 #ifdef __DARLING__
+typedef struct darling_mach_msg_aux_header {
+	mach_msg_size_t size;
+	uint32_t reserved;
+} darling_mach_msg_aux_header_t;
+
+#define DARLING_MACH_MSG_AUX_LIMIT 1024
+
+extern mach_msg_return_t dtape_kmsg_copyin_auxiliary(ipc_kmsg_t kmsg,
+	mach_vm_address_t address, mach_msg_size_t size);
+extern mach_msg_return_t dtape_kmsg_put_with_auxiliary(ipc_kmsg_t kmsg,
+	mach_msg_option_t option, mach_vm_address_t address, mach_msg_size_t capacity,
+	mach_msg_size_t trailer_size, mach_msg_size_t *size, mach_vm_address_t auxiliary,
+	mach_msg_size_t auxiliary_capacity, thread_t thread, mach_msg_size_t *linear_auxiliary_size);
+
 /* Make the kmsg of a simple message queued in a task's shared region */
 extern ipc_kmsg_t dtape_kmsg_from_shared(
 	ipc_port_t              port,
@@ -305,6 +329,21 @@ extern mach_msg_return_t ipc_kmsg_put(
 	mach_msg_size_t         rcv_size,
 	mach_msg_size_t         trailer_size,
 	mach_msg_size_t         *size);
+
+/*
+ * copy a received message out on behalf of the named
+ * thread. The kqchan read path receives on a kernelAsync microthread, so the legacy
+ * header decision (task != kernel_task) and the destination map must come from the
+ * requester, never from the ambient thread.
+ */
+extern mach_msg_return_t ipc_kmsg_put_on_thread(
+	ipc_kmsg_t              kmsg,
+	mach_msg_option_t       option,
+	mach_vm_address_t       rcv_addr,
+	mach_msg_size_t         rcv_size,
+	mach_msg_size_t         trailer_size,
+	mach_msg_size_t         *size,
+	thread_t                thread);
 
 /* Copy a kernel message buffer to a kernel message */
 extern void ipc_kmsg_put_to_kernel(
@@ -350,13 +389,30 @@ extern mach_msg_return_t ipc_kmsg_copyout(
 	mach_msg_body_t         *slist,
 	mach_msg_option_t       option);
 
+/*
+ * copy a received message out on behalf of the named
+ * thread. The kqchan read path runs on a kernelAsync microthread, so the descriptor
+ * layout (task == kernel_task) and the guarded-descriptor knote must come from the
+ * requester, not the ambient thread.
+ */
+extern mach_msg_return_t ipc_kmsg_copyout_on_thread(
+	ipc_kmsg_t              kmsg,
+	ipc_space_t             space,
+	vm_map_t                map,
+	mach_msg_body_t         *slist,
+	mach_msg_option_t       option,
+	thread_t                thread,
+	task_t                  receiver);
+
 /* Copyout port rights and out-of-line memory from the body of a message */
 extern mach_msg_return_t ipc_kmsg_copyout_body(
 	ipc_kmsg_t              kmsg,
 	ipc_space_t             space,
 	vm_map_t                map,
 	mach_msg_option_t       option,
-	mach_msg_body_t         *slist);
+	mach_msg_body_t         *slist,
+	thread_t                thread,
+	task_t                  receiver);
 
 /* Copyout port rights and out-of-line memory to a user message,
  *  not reversing the ports in the header */

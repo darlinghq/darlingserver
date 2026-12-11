@@ -1048,6 +1048,21 @@ calls = [
 		('recipe', 'unsigned char*', 'uint64_t'),
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+	('mach_msg_overwrite_aux', [
+		('msg', 'void*', 'uint64_t'),
+		('option', 'int32_t'),
+		('send_size', 'uint32_t'),
+		('rcv_size', 'uint32_t'),
+		('rcv_name', 'uint32_t'),
+		('timeout', 'uint32_t'),
+		('priority', 'uint32_t'),
+		('rcv_msg', 'void*', 'uint64_t'),
+		('send_auxiliary', 'void*', 'uint64_t'),
+		('send_auxiliary_size', 'uint32_t'),
+		('rcv_auxiliary', 'void*', 'uint64_t'),
+		('rcv_auxiliary_size', 'uint32_t'),
+		('rcv_vector', 'bool'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
