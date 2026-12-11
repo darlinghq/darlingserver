@@ -1079,6 +1079,10 @@ typedef kern_return_t mach_msg_return_t;
 #define MACH_SEND_NO_GRANT_DEST         0x10000016
 /* The destination port doesn't accept ports in body */
 #define MACH_SEND_MSG_FILTERED          0x10000017
+#ifdef __DARLING__
+#define MACH_SEND_AUX_TOO_SMALL         0x10000018
+#define MACH_SEND_AUX_TOO_LARGE         0x10000019
+#endif
 /* Message send was rejected by message filter */
 
 #define MACH_RCV_IN_PROGRESS            0x10004001
@@ -1114,6 +1118,9 @@ typedef kern_return_t mach_msg_return_t;
 #define MACH_RCV_IN_PROGRESS_TIMED      0x10004011
 /* Waiting for receive with timeout. (Internal use only.) */
 #define MACH_RCV_INVALID_REPLY          0x10004012
+#ifdef __DARLING__
+#define MACH_RCV_INVALID_ARGUMENTS      0x10004013
+#endif
 /* invalid reply port used in a STRICT_REPLY message */
 
 #ifdef XNU_KERNEL_PRIVATE
