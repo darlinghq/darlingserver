@@ -21,6 +21,7 @@ struct zone {
 
 // stub
 struct kalloc_heap KHEAP_DEFAULT[1];
+struct kalloc_heap KHEAP_TEMP[1];
 // stub
 struct kalloc_heap KHEAP_DATA_BUFFERS[1];
 
