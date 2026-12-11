@@ -84,15 +84,15 @@ namespace DarlingServer {
 		std::shared_ptr<Call> _pendingCall;
 		Address _address;
 		mutable std::shared_mutex _rwlock;
-		// Held by the parent thread until its synchronous spawn consumes or cancels the ticket.
-		struct SpawnBootstrap {
+		// Held by the spawning thread until its child or exec checkout takes the prepared actions.
+		struct PendingSpawnPorts {
 			uint64_t ticket;
-			dtape_spawn_bootstrap_port_t* port;
+			dtape_spawn_port_actions_t* actions;
 			pid_t originPID;
 			FD origin;
 		};
-		std::optional<SpawnBootstrap> _spawnBootstrap;
-		dtape_spawn_bootstrap_port_t* _takeSpawnBootstrapPortLocked();
+		std::optional<PendingSpawnPorts> _spawnPorts;
+		dtape_spawn_port_actions_t* _takeSpawnPortsLocked();
 		StackPool::Stack _stack;
 		bool _suspended = false;
 		ucontext_t _resumeContext;

@@ -408,11 +408,11 @@ void DarlingServer::Call::Checkin::processCall() {
 	_sendReply(code);
 };
 
-using SpawnBootstrapRight = std::unique_ptr<dtape_spawn_bootstrap_port_t, decltype(&dtape_spawn_bootstrap_release)>;
+using SpawnPorts = std::unique_ptr<dtape_spawn_port_actions_t, decltype(&dtape_spawn_port_actions_destroy)>;
 
 static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& process, int& pipe,
 		bool managed, std::optional<DarlingServer::Process::SpawnExecOptions> options,
-		uint64_t& generation, SpawnBootstrapRight* right = nullptr) {
+		uint64_t& generation, SpawnPorts* actions = nullptr) {
 	using namespace DarlingServer;
 
 	int flags = fcntl(pipe, F_GETFL);
@@ -427,8 +427,8 @@ static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& proc
 		return -EBUSY;
 	}
 	generation = *checkout;
-	if (right) {
-		right->release(); // The process owns the right until commit or cancellation.
+	if (actions) {
+		actions->release(); // The checkout owns the prepared actions until commit or cancellation.
 	}
 
 	// Record checkout before replying, so the new image can check in before the
@@ -473,7 +473,7 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 	uint64_t generation = 0;
 	auto checkout = [&]() -> int {
 		if (_body.dataless_policy < -1 || _body.dataless_policy > 1 ||
-				(_body.dataless_policy == -1 && !_body.bootstrap_ticket)) {
+				(_body.dataless_policy == -1 && !_body.ports_ticket)) {
 			return -EINVAL;
 		}
 		auto thread = _thread.lock();
@@ -486,23 +486,23 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 		if (_body.dataless_policy != -1) {
 			options.datalessPolicy = _body.dataless_policy == 1;
 		}
-		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
-		if (_body.bootstrap_ticket) {
+		SpawnPorts actions(nullptr, dtape_spawn_port_actions_destroy);
+		if (_body.ports_ticket) {
 			std::unique_lock lock(thread->_rwlock);
 			if (thread->_dead) {
 				return -ESRCH;
 			}
-			if (!thread->_spawnBootstrap || thread->_spawnBootstrap->ticket != _body.bootstrap_ticket) {
+			if (!thread->_spawnPorts || thread->_spawnPorts->ticket != _body.ports_ticket) {
 				return -ENOENT;
 			}
-			right.reset(thread->_takeSpawnBootstrapPortLocked());
-			options.bootstrapPort = right.get();
+			actions.reset(thread->_takeSpawnPortsLocked());
+			options.portActions = actions.get();
 		}
 
-		int code = watchExecCheckout(process, _body.exec_listener_pipe, true, options, generation, &right);
+		int code = watchExecCheckout(process, _body.exec_listener_pipe, true, options, generation, &actions);
 		if (code == 0) {
 			std::unique_lock lock(thread->_rwlock);
-			right.reset(thread->_takeSpawnBootstrapPortLocked());
+			actions.reset(thread->_takeSpawnPortsLocked());
 		}
 		return code;
 	};
@@ -553,16 +553,18 @@ static std::optional<pid_t> liveProcParent(int procDirectory) {
 	return parent;
 }
 
-void DarlingServer::Call::SpawnBootstrapPrepare::processCall() {
+void DarlingServer::Call::SpawnPortsPrepare::processCall() {
 	uint64_t ticket = 0;
 	auto prepare = [&]() -> int {
-		// The arm64 Darwin port-action block holds at most 682 actions in one page.
-		std::array<uint32_t, 682> ports;
-		if (_body.count == 0 || _body.count > ports.size()) {
+		// A 16 KiB Darwin port-action block holds at most 682 action records.
+		std::array<uint32_t, 682> names;
+		if (_body.bootstrap_count > names.size() || _body.registered_count > names.size() - _body.bootstrap_count ||
+				(_body.bootstrap_count == 0 && _body.registered_count == 0)) {
 			return -EINVAL;
 		}
-		const size_t size = _body.count * sizeof(ports[0]);
-		if (_body.ports == 0 || _body.ports > UINTPTR_MAX - (size - 1)) {
+		const uint32_t count = _body.bootstrap_count + _body.registered_count;
+		const size_t size = count * sizeof(names[0]);
+		if (_body.names == 0 || _body.names > UINTPTR_MAX - (size - 1)) {
 			return -EFAULT;
 		}
 
@@ -578,8 +580,8 @@ void DarlingServer::Call::SpawnBootstrapPrepare::processCall() {
 		}
 
 		// Unlike Process::readMemory, require a complete snapshot before interpreting any names.
-		iovec local{ports.data(), size};
-		iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.ports)), size};
+		iovec local{names.data(), size};
+		iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.names)), size};
 		ssize_t bytes = process_vm_readv(process->id(), &local, 1, &remote, 1, 0);
 		if (bytes < 0) {
 			return -errno;
@@ -588,16 +590,17 @@ void DarlingServer::Call::SpawnBootstrapPrepare::processCall() {
 			return -EFAULT;
 		}
 		const bool bigEndian = process->architecture() == Process::Architecture::PPC;
-		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
-		for (uint32_t index = 0; index < _body.count; ++index) {
-			right.reset();
-			dtape_spawn_bootstrap_port_t* port;
-			uint32_t name = bigEndian ? be32toh(ports[index]) : le32toh(ports[index]);
-			if (!dtape_spawn_bootstrap_copy(name, &port)) {
-				return -EINVAL;
-			}
-			right.reset(port);
+		for (uint32_t i = 0; i < count; ++i) {
+			names[i] = bigEndian ? be32toh(names[i]) : le32toh(names[i]);
 		}
+
+		dtape_spawn_port_actions_t* actions;
+		int code = dtape_spawn_port_actions_prepare(names.data(), _body.bootstrap_count,
+			_body.registered_count, &actions);
+		if (code != 0) {
+			return code;
+		}
+		SpawnPorts prepared(actions, dtape_spawn_port_actions_destroy);
 
 		uint64_t candidate;
 		do {
@@ -613,11 +616,11 @@ void DarlingServer::Call::SpawnBootstrapPrepare::processCall() {
 		if (thread->_dead) {
 			return -ESRCH;
 		}
-		if (thread->_spawnBootstrap) {
+		if (thread->_spawnPorts) {
 			return -EBUSY;
 		}
-		thread->_spawnBootstrap.emplace(Thread::SpawnBootstrap{
-			candidate, right.release(), process->id(), std::move(origin),
+		thread->_spawnPorts.emplace(Thread::PendingSpawnPorts{
+			candidate, prepared.release(), process->id(), std::move(origin),
 		});
 		ticket = candidate;
 		return 0;
@@ -626,7 +629,7 @@ void DarlingServer::Call::SpawnBootstrapPrepare::processCall() {
 	_sendReply(result, ticket);
 };
 
-void DarlingServer::Call::SpawnBootstrapApply::processCall() {
+void DarlingServer::Call::SpawnPortsApply::processCall() {
 	auto apply = [&]() -> int {
 		if (_body.parent_tid <= 0 || _body.ticket == 0) {
 			return -EINVAL;
@@ -645,12 +648,12 @@ void DarlingServer::Call::SpawnBootstrapApply::processCall() {
 		if (!reportedParent) {
 			return -ESRCH;
 		}
-		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
+		SpawnPorts actions(nullptr, dtape_spawn_port_actions_destroy);
 		std::unique_lock childLock(child->_rwlock);
 		if (child->_dead) {
 			return -ESRCH;
 		}
-		if (!child->_spawnBootstrapEligible) {
+		if (!child->_spawnPortsEligible) {
 			return -EPERM;
 		}
 		{
@@ -658,7 +661,7 @@ void DarlingServer::Call::SpawnBootstrapApply::processCall() {
 			if (origin->_dead) {
 				return -ESRCH;
 			}
-			auto& prepared = origin->_spawnBootstrap;
+			auto& prepared = origin->_spawnPorts;
 			if (!prepared || prepared->ticket != _body.ticket) {
 				return -ENOENT;
 			}
@@ -668,20 +671,19 @@ void DarlingServer::Call::SpawnBootstrapApply::processCall() {
 			if (!liveProcParent(prepared->origin.fd())) {
 				return -ESRCH;
 			}
-			right.reset(origin->_takeSpawnBootstrapPortLocked());
+			actions.reset(origin->_takeSpawnPortsLocked());
 		}
 
-		int result = dtape_spawn_bootstrap_set(child->_dtapeTask, right.get());
+		int result = dtape_spawn_port_actions_apply(child->_dtapeTask, actions.get());
 		if (result == 0) {
-			child->_spawnBootstrapEligible = false;
-			right.release();
+			child->_spawnPortsEligible = false;
 		}
 		return result;
 	};
 	_sendReply(apply());
 };
 
-void DarlingServer::Call::SpawnBootstrapCancel::processCall() {
+void DarlingServer::Call::SpawnPortsCancel::processCall() {
 	auto cancel = [&]() -> int {
 		if (_body.ticket == 0) {
 			return -EINVAL;
@@ -690,16 +692,16 @@ void DarlingServer::Call::SpawnBootstrapCancel::processCall() {
 		if (!thread) {
 			return -ESRCH;
 		}
-		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
+		SpawnPorts actions(nullptr, dtape_spawn_port_actions_destroy);
 		{
 			std::unique_lock lock(thread->_rwlock);
-			if (!thread->_spawnBootstrap) {
+			if (!thread->_spawnPorts) {
 				return 0; // the child already consumed it, or teardown discarded it
 			}
-			if (thread->_spawnBootstrap->ticket != _body.ticket) {
+			if (thread->_spawnPorts->ticket != _body.ticket) {
 				return -ENOENT;
 			}
-			right.reset(thread->_takeSpawnBootstrapPortLocked());
+			actions.reset(thread->_takeSpawnPortsLocked());
 		}
 		return 0;
 	};
@@ -717,12 +719,12 @@ void DarlingServer::Call::Checkout::processCall() {
 				code = watchExecCheckout(process, _body.exec_listener_pipe, _body.executing_macho,
 					std::nullopt, generation);
 				if (code == 0) {
-					dtape_spawn_bootstrap_port_t* pending;
+					dtape_spawn_port_actions_t* pending;
 					{
 						std::unique_lock lock(thread->_rwlock);
-						pending = thread->_takeSpawnBootstrapPortLocked();
+						pending = thread->_takeSpawnPortsLocked();
 					}
-					dtape_spawn_bootstrap_release(pending);
+					dtape_spawn_port_actions_destroy(pending);
 				}
 			} else {
 				thread->notifyDead();
