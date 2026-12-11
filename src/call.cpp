@@ -2163,7 +2163,8 @@ void DarlingServer::Call::CsGetState::processCall() {
 
 // XNU's executable boothash binds the selected CodeDirectory to a boot session.
 static int executableHashes(const dserver_cs_state_t& state, dserver_executable_hashes_t& hashes) {
-	if (state.status != dserver_cs_status_valid) {
+	// Permissive signature reporting can mark an image valid before it has a CodeDirectory.
+	if (state.status != dserver_cs_status_valid || state.hash_type == 0) {
 		return -ENOENT;
 	}
 
