@@ -1034,6 +1034,20 @@ calls = [
 	], [
 		('channel', '@fd'),
 	]),
+	# Mach voucher traps
+	('host_create_mach_voucher', [
+		('host', 'uint32_t'),
+		('recipes', 'unsigned char*', 'uint64_t'),
+		('recipes_size', 'int32_t'),
+		('voucher', 'uint32_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('mach_voucher_extract_attr_recipe', [
+		('voucher_name', 'uint32_t'),
+		('key', 'uint32_t'),
+		('recipe', 'unsigned char*', 'uint64_t'),
+		('recipe_size', 'uint32_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

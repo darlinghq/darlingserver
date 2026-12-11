@@ -24,6 +24,9 @@
 #include <sys/proc_internal.h>
 
 #include <kern/clock.h>
+#include <kern/ledger.h>
+#include <bank/bank_internal.h>
+#include <sys/persona.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -82,10 +85,33 @@ extern void vm_map_copy_discard(vm_map_copy_t copy);
 task_t kernel_task = NULL;
 
 static uint64_t dtape_next_uniqueid = 1;
+static int dtape_next_pidversion;
+static ledger_template_t dtape_task_ledger_template;
+struct _task_ledger_indices task_ledgers;
+
+void init_task_ledgers(void) {
+	memset(&task_ledgers, -1, sizeof(task_ledgers));
+	dtape_task_ledger_template = ledger_template_create("Task ledger");
+	if (!dtape_task_ledger_template) {
+		panic("Could not create task ledger template");
+	}
+
+	task_ledgers.cpu_time_billed_to_me = ledger_entry_add(dtape_task_ledger_template, "cpu_time_billed_to_me", "sched", "ns");
+	task_ledgers.cpu_time_billed_to_others = ledger_entry_add(dtape_task_ledger_template, "cpu_time_billed_to_others", "sched", "ns");
+	task_ledgers.energy_billed_to_me = ledger_entry_add(dtape_task_ledger_template, "energy_billed_to_me", "power", "nj");
+	task_ledgers.energy_billed_to_others = ledger_entry_add(dtape_task_ledger_template, "energy_billed_to_others", "power", "nj");
+	if (task_ledgers.cpu_time_billed_to_me < 0 || task_ledgers.cpu_time_billed_to_others < 0 ||
+		task_ledgers.energy_billed_to_me < 0 || task_ledgers.energy_billed_to_others < 0) {
+		panic("Could not create BANK task ledger entries");
+	}
+
+	ledger_template_complete(dtape_task_ledger_template);
+}
 
 void dtape_task_init(void) {
 	dtape_mutex_init(&dtape_proc_list_lock);
 	LIST_INIT(&dtape_proc_list);
+	init_task_ledgers();
 
 	// this will assign to kernel_task
 	dserver_rpc_architecture_t arch = dserver_rpc_architecture_invalid;
@@ -168,6 +194,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->bsd_proc->p_pid = nsid;
 	task->bsd_proc->p_pgrpid = nsid;
 	task->bsd_proc->p_uniqueid = __atomic_fetch_add(&dtape_next_uniqueid, 1, __ATOMIC_RELAXED);
+	task->bsd_proc->p_idversion = __atomic_add_fetch(&dtape_next_pidversion, 1, __ATOMIC_RELAXED);
 	task->bsd_proc->p_csflags = 0;
 
 	if (parent_task && parent_task->bsd_proc && parent_task->bsd_proc->p_pid == nsid) {
@@ -198,6 +225,12 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	}
 
 	task->xnu_task.bsd_info = task->bsd_proc;
+	task->xnu_task.ledger = ledger_instantiate(dtape_task_ledger_template, LEDGER_CREATE_ACTIVE_ENTRIES);
+	if (task->xnu_task.ledger == LEDGER_NULL) {
+		free(dproc);
+		free(task);
+		return NULL;
+	}
 
 	// this next section uses code adapted from XNU's task_create_internal() in osfmk/kern/task.c
 
@@ -239,6 +272,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	}
 
 	task->xnu_task.audit_token.val[5] = task->saved_pid;
+	task->xnu_task.audit_token.val[7] = task->bsd_proc->p_idversion;
 
 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
 		task_set_64Bit_addr(&task->xnu_task);
@@ -291,6 +325,47 @@ void dtape_task_set_executable_path(dtape_task_t* task, const char* path) {
 	proc->p_name[namelen] = '\0';
 };
 
+void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]) {
+	task_lock(&task->xnu_task);
+	memcpy(task->bsd_proc->p_uuid, uuid, sizeof(task->bsd_proc->p_uuid));
+	task_unlock(&task->xnu_task);
+}
+
+void proc_getexecutableuuid(proc_t proc, unsigned char* uuid, unsigned long size) {
+	if (size < sizeof(proc->p_uuid)) {
+		return;
+	}
+
+	task_t task = &dtape_task_for_proc(proc)->xnu_task;
+	task_lock(task);
+	memcpy(uuid, proc->p_uuid, sizeof(proc->p_uuid));
+	task_unlock(task);
+}
+
+int proc_pidversion(proc_t proc) {
+	return proc->p_idversion;
+}
+
+uint64_t proc_uniqueid(proc_t proc) {
+	return proc->p_uniqueid;
+}
+
+uint32_t proc_persona_id(proc_t proc) {
+	return persona_id_from_proc(proc);
+}
+
+uint32_t proc_getuid(proc_t proc) {
+	int uid;
+	dtape_task_uidgid(dtape_task_for_proc(proc), -1, -1, &uid, NULL);
+	return uid;
+}
+
+uint32_t proc_getgid(proc_t proc) {
+	int gid;
+	dtape_task_uidgid(dtape_task_for_proc(proc), -1, -1, NULL, &gid);
+	return gid;
+}
+
 void dtape_task_destroy(dtape_task_t* task) {
 	dtape_log_debug("%d: task being destroyed", task->saved_pid);
 
@@ -312,6 +387,8 @@ void dtape_task_destroy(dtape_task_t* task) {
 	dtape_sq_task_destroy(task);
 
 	ipc_task_terminate(&task->xnu_task);
+	bank_task_destroy(&task->xnu_task);
+	ledger_dereference(task->xnu_task.ledger);
 
 	dtape_vm_map_destroy(task->xnu_task.map);
 
