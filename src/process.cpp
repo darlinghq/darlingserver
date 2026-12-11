@@ -109,6 +109,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 
 		// inherit groups from parent process
 		_groups = parentProcess->_groups;
+		_materializeDatalessFiles = parentProcess->_materializeDatalessFiles;
 
 		// a forked process runs the same code as its parent, in the same sandbox,
 		// but has not denied attachment itself
@@ -262,6 +263,16 @@ bool DarlingServer::Process::stoppedAtStart() const {
 void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
 	std::unique_lock lock(_rwlock);
 	_stoppedAtStart = stoppedAtStart;
+};
+
+bool DarlingServer::Process::datalessMaterialization() const {
+	std::shared_lock lock(_rwlock);
+	return _materializeDatalessFiles;
+};
+
+void DarlingServer::Process::setDatalessMaterialization(bool allowed) {
+	std::unique_lock lock(_rwlock);
+	_materializeDatalessFiles = allowed;
 };
 
 bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {

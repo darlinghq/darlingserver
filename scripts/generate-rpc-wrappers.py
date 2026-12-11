@@ -1048,6 +1048,13 @@ calls = [
 		('recipe', 'unsigned char*', 'uint64_t'),
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('dataless_materialization', [
+		('set', 'bool'),
+		('allow', 'bool'),
+	], [
+		('allowed', 'bool'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

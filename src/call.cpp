@@ -631,6 +631,22 @@ void DarlingServer::Call::StoppedAtStart::processCall() {
 	_sendReply(code, stopped);
 };
 
+void DarlingServer::Call::DatalessMaterialization::processCall() {
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.set) {
+				process->setDatalessMaterialization(_body.allow);
+				_sendReply(0, _body.allow);
+			} else {
+				_sendReply(0, process->datalessMaterialization());
+			}
+			return;
+		}
+	}
+
+	_sendReply(-ESRCH, false);
+};
+
 void DarlingServer::Call::TakeSigexcStop::processCall() {
 	int code = 0;
 	int32_t signal = 0;

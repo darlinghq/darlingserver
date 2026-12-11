@@ -168,6 +168,8 @@ namespace DarlingServer {
 		bool _forkParentGone = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
+		// Process-scoped I/O policy, inherited at fork and kept across exec.
+		bool _materializeDatalessFiles = true;
 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
 		// or by a failure report (see noteExecCheckout)
 		unsigned int _execsInFlight = 0;
@@ -262,6 +264,8 @@ namespace DarlingServer {
 		void setStartSuspended(bool startSuspended);
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
+		bool datalessMaterialization() const;
+		void setDatalessMaterialization(bool allowed);
 
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
