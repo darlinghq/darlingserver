@@ -28,6 +28,7 @@
 #include <sstream>
 #include <cstring>
 #include <cstdlib>
+#include <exception>
 #include <unistd.h>
 
 #include <sys/mman.h>
@@ -1095,9 +1096,14 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 	std::mutex mutex;
 	std::condition_variable condvar;
 	bool done = false;
+	std::exception_ptr failure;
 
 	kernelAsync([&]() {
-		fn();
+		try {
+			fn();
+		} catch (...) {
+			failure = std::current_exception();
+		}
 
 		{
 			std::unique_lock lock2(mutex);
@@ -1113,6 +1119,9 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 		condvar.wait(lock, [&]() {
 			return done;
 		});
+	}
+	if (failure) {
+		std::rethrow_exception(failure);
 	}
 };
 
