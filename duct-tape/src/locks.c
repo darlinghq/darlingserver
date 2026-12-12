@@ -351,28 +351,52 @@ void lck_ticket_assert_owned(lck_ticket_t* tlock) {
 // the interlock is only ever held for a few instructions and never across a sleep, so spinning on it is fine.
 // all sleeping is done with assert_wait()/thread_block(), which only suspends the microthread.
 
-#define DTAPE_RW_READER_EVENT(lock) ((event_t)&(lock)->lck_rw_tag)
-#define DTAPE_RW_WRITER_EVENT(lock) ((event_t)&(lock)->lck_rw_pad8)
+// the lck_rw_t of each architecture has a 32-bit state word and room for two more words, whose
+// addresses serve as the events readers and writers sleep on.
+#if __x86_64__ || __i386__
+	#define DTAPE_RW_DATA(lock) (&(lock)->data)
+	#define DTAPE_RW_READER_EVENT(lock) ((event_t)&(lock)->lck_rw_tag)
+	#define DTAPE_RW_WRITER_EVENT(lock) ((event_t)&(lock)->lck_rw_pad8)
+#elif __aarch64__
+	#define DTAPE_RW_DATA(lock) (&(lock)->word.data)
+	#define DTAPE_RW_READER_EVENT(lock) ((event_t)&(lock)->word.lck_rw_pad4)
+	#define DTAPE_RW_WRITER_EVENT(lock) ((event_t)&(lock)->lck_rw_owner)
+#else
+	#error lck_rw_t layout not known for this architecture
+#endif
+
+static inline void dtape_cpu_relax(void) {
+#if __x86_64__ || __i386__
+	__builtin_ia32_pause();
+#elif __aarch64__
+	__asm__ volatile("yield");
+#endif
+};
 
 static uint32_t dtape_rw_interlock_acquire(lck_rw_t* lock) {
 	while (true) {
-		uint32_t data = __atomic_load_n(&lock->data, __ATOMIC_RELAXED);
-		if (!(data & LCK_RW_INTERLOCK) && __atomic_compare_exchange_n(&lock->data, &data, data | LCK_RW_INTERLOCK, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+		uint32_t data = __atomic_load_n(DTAPE_RW_DATA(lock), __ATOMIC_RELAXED);
+		if (!(data & LCK_RW_INTERLOCK) && __atomic_compare_exchange_n(DTAPE_RW_DATA(lock), &data, data | LCK_RW_INTERLOCK, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
 			return data | LCK_RW_INTERLOCK;
 		}
-		__builtin_ia32_pause();
+		dtape_cpu_relax();
 	}
 };
 
 static void dtape_rw_interlock_release(lck_rw_t* lock, uint32_t data) {
-	__atomic_store_n(&lock->data, data & ~LCK_RW_INTERLOCK, __ATOMIC_RELEASE);
+	__atomic_store_n(DTAPE_RW_DATA(lock), data & ~LCK_RW_INTERLOCK, __ATOMIC_RELEASE);
 };
 
 void lck_rw_init(lck_rw_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
-	__atomic_store_n(&lock->data, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(DTAPE_RW_DATA(lock), 0, __ATOMIC_RELAXED);
+#if __x86_64__ || __i386__
 	lock->lck_rw_pad4 = 0;
 	lock->lck_rw_pad8 = 0;
 	lock->lck_rw_pad12 = 0;
+#else
+	lock->word.lck_rw_pad4 = 0;
+	lock->lck_rw_owner = NULL;
+#endif
 };
 
 lck_rw_t* lck_rw_alloc_init(lck_grp_t* grp, lck_attr_t* attr) {
@@ -385,7 +409,7 @@ lck_rw_t* lck_rw_alloc_init(lck_grp_t* grp, lck_attr_t* attr) {
 };
 
 void lck_rw_destroy(lck_rw_t* lock, lck_grp_t* grp) {
-	if (__atomic_load_n(&lock->data, __ATOMIC_RELAXED) & (LCK_RW_SHARED_MASK | LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE)) {
+	if (__atomic_load_n(DTAPE_RW_DATA(lock), __ATOMIC_RELAXED) & (LCK_RW_SHARED_MASK | LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE)) {
 		panic("Attempt to destroy read-write lock while being held");
 	}
 };
@@ -542,7 +566,7 @@ wait_result_t lck_rw_sleep(lck_rw_t* lock, lck_sleep_action_t lck_sleep_action, 
 };
 
 void lck_rw_assert(lck_rw_t* lock, unsigned int type) {
-	uint32_t data = __atomic_load_n(&lock->data, __ATOMIC_RELAXED);
+	uint32_t data = __atomic_load_n(DTAPE_RW_DATA(lock), __ATOMIC_RELAXED);
 	bool shared = (data & LCK_RW_SHARED_MASK) != 0;
 	bool exclusive = !shared && (data & (LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE)) != 0;
 
