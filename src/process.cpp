@@ -122,6 +122,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 		// different architecture than its parent's task has.
 		if (forkChild) {
 			_architecture = parentProcess->_architecture;
+			_executableUuid = parentProcess->_executableUuid;
 		}
 	} else {
 		_resetCodeSigningState();
@@ -135,6 +136,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	if (parentProcess && forkChild) {
 		// a fork child's dyld does not run again to report its image information (an exec reports it anew)
 		dtape_task_inherit_dyld_info(_dtapeTask, parentProcess->_dtapeTask);
+		dtape_task_set_executable_uuid(_dtapeTask, _executableUuid.data());
 	}
 	_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
 

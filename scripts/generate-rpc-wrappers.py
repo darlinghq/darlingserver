@@ -1064,6 +1064,14 @@ calls = [
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
+	('get_process_unique_identifiers', [
+		('pid', 'int32_t'),
+		('uuid', 'void*', 'uint64_t'),
+	], [
+		('unique_id', 'uint64_t'),
+		('parent_unique_id', 'uint64_t'),
+		('pid_version', 'int32_t'),
+	]),
 	# Reads the caller's registered image hashes into a dserver_executable_hashes_t.
 	# Returns -ENOENT if the image has no registered CodeDirectory hash.
 	('cs_get_executable_hashes', [
