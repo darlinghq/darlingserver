@@ -443,6 +443,13 @@ struct mach_msg_overwrite_trap_args {
 	PAD_ARG_(mach_msg_priority_t, priority);
 	PAD_ARG_8
 	    PAD_ARG_(user_addr_t, rcv_msg); /* Unused on mach_msg_trap */
+#ifdef __DARLING__
+	user_addr_t send_auxiliary;
+	user_addr_t rcv_auxiliary;
+	mach_msg_size_t send_auxiliary_size;
+	mach_msg_size_t rcv_auxiliary_size;
+	boolean_t rcv_vector;
+#endif
 };
 extern mach_msg_return_t mach_msg_trap(
 	struct mach_msg_overwrite_trap_args *args);

@@ -116,6 +116,7 @@ namespace DarlingServer {
 		pid_t _nspid;
 		EternalID _eid;
 		std::shared_ptr<FD> _pidfd;
+		FD _procDirectory;
 		mutable std::shared_mutex _rwlock;
 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 		std::string _cachedVchrootPath;
@@ -246,6 +247,9 @@ namespace DarlingServer {
 		NSID nsid() const;
 
 		EternalID eternalID() const;
+
+		// A borrowed descriptor for the original process, valid for this Process's lifetime.
+		int procDirectory() const;
 
 		std::vector<std::shared_ptr<Thread>> threads() const;
 

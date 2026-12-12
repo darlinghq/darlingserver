@@ -323,6 +323,8 @@ add_library(darlingserver_duct_tape STATIC
 	xnu/osfmk/kern/ux_handler.c
 	xnu/osfmk/kern/exception.c
 	xnu/osfmk/kern/task_ident.c
+	xnu/osfmk/kern/ledger.c
+	xnu/osfmk/bank/bank.c
 	xnu/osfmk/kern/work_interval.c
 	src/work_interval.c
 
