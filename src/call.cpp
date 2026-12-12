@@ -955,6 +955,15 @@ void DarlingServer::Call::FileportMakefd::processCall() {
 	_sendReply(code, fd);
 };
 
+void DarlingServer::Call::WorkIntervalCtl::processCall() {
+	_sendReply(0, dtape_work_interval_ctl(_body.operation, _body.interval, _body.argument, _body.length));
+};
+
+void DarlingServer::Call::WorkIntervalInstance::processCall() {
+	_sendReply(0, dtape_work_interval_instance(_body.phase, _body.interval, _body.start, _body.deadline,
+		_body.finish, _body.complexity));
+};
+
 // one object of a shared message queue region: a sealed memfd the server keeps mapped read-write
 static int makeSharedQueueObject(const char* name, size_t size, unsigned int seals, void** mapping) {
 	int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -2332,6 +2341,20 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 
 	_sendReply(code, status, flags, codeLimit, pageSizeLog2, libraryValidationOk);
 };
+
+void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
+	uint64_t signedEnd = 0;
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, signedEnd);
+		return;
+	}
+
+	int code = CodeSigning::verifySimulatorLoader(_body.image, _body.image_offset, _body.signature_offset,
+		_body.signature_size, signedEnd);
+	_sendReply(code, signedEnd);
+}
 
 //
 // IOSurface service (see "IOSurface service" in rpc-supplement.h)

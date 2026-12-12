@@ -139,6 +139,12 @@ enum dserver_kqchan_msgnum {
 	 * memory it registered (with dserver_kqchan_msgnum_mach_port_arm) before the reply.
 	 */
 	dserver_kqchan_msgnum_mach_port_detach,
+
+	/**
+	 * Like mach_port_read, with the same request and reply layouts. A message
+	 * received into the supplied default area is placed at its upper end.
+	 */
+	dserver_kqchan_msgnum_mach_port_read_stack,
 };
 
 typedef enum dserver_kqchan_msgnum dserver_kqchan_msgnum_t;
@@ -826,6 +832,12 @@ typedef struct dserver_iosurface_gpu_buffer {
 	// the host path of the DRM render node the buffer was allocated on; NUL-terminated
 	char render_node[DSERVER_IOSURFACE_RENDER_NODE_MAX];
 } dserver_iosurface_gpu_buffer_t;
+
+typedef enum dserver_work_interval_phase {
+	dserver_work_interval_start = 1,
+	dserver_work_interval_update = 2,
+	dserver_work_interval_finish = 3,
+} dserver_work_interval_phase_t;
 
 DSERVER_RPC_WIRE_END
 
