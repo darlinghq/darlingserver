@@ -341,12 +341,261 @@ void lck_ticket_assert_owned(lck_ticket_t* tlock) {
 // read-write lock
 //
 
-lck_rw_type_t lck_rw_done(lck_rw_t* lock) {
-	dtape_stub_unsafe();
+// read-write lock
+//
+
+// the lock state lives in the `data` word of lck_rw_t, using the same layout as XNU's i386 lck_rw_t
+// (reader count, interlock bit, writer-wanted bit and the "someone is waiting" bits).
+// a zero-filled lck_rw_t is an unlocked lock, so statically declared locks need no initialization.
+//
+// the interlock is only ever held for a few instructions and never across a sleep, so spinning on it is fine.
+// all sleeping is done with assert_wait()/thread_block(), which only suspends the microthread.
+
+// the lck_rw_t of each architecture has a 32-bit state word and room for two more words, whose
+// addresses serve as the events readers and writers sleep on.
+#if __x86_64__ || __i386__
+	#define DTAPE_RW_DATA(lock) (&(lock)->data)
+	#define DTAPE_RW_READER_EVENT(lock) ((event_t)&(lock)->lck_rw_tag)
+	#define DTAPE_RW_WRITER_EVENT(lock) ((event_t)&(lock)->lck_rw_pad8)
+#elif __aarch64__
+	#define DTAPE_RW_DATA(lock) (&(lock)->word.data)
+	#define DTAPE_RW_READER_EVENT(lock) ((event_t)&(lock)->word.lck_rw_pad4)
+	#define DTAPE_RW_WRITER_EVENT(lock) ((event_t)&(lock)->lck_rw_owner)
+#else
+	#error lck_rw_t layout not known for this architecture
+#endif
+
+static inline void dtape_cpu_relax(void) {
+#if __x86_64__ || __i386__
+	__builtin_ia32_pause();
+#elif __aarch64__
+	__asm__ volatile("yield");
+#endif
+};
+
+static uint32_t dtape_rw_interlock_acquire(lck_rw_t* lock) {
+	while (true) {
+		uint32_t data = __atomic_load_n(DTAPE_RW_DATA(lock), __ATOMIC_RELAXED);
+		if (!(data & LCK_RW_INTERLOCK) && __atomic_compare_exchange_n(DTAPE_RW_DATA(lock), &data, data | LCK_RW_INTERLOCK, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			return data | LCK_RW_INTERLOCK;
+		}
+		dtape_cpu_relax();
+	}
+};
+
+static void dtape_rw_interlock_release(lck_rw_t* lock, uint32_t data) {
+	__atomic_store_n(DTAPE_RW_DATA(lock), data & ~LCK_RW_INTERLOCK, __ATOMIC_RELEASE);
+};
+
+void lck_rw_init(lck_rw_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
+	__atomic_store_n(DTAPE_RW_DATA(lock), 0, __ATOMIC_RELAXED);
+#if __x86_64__ || __i386__
+	lock->lck_rw_pad4 = 0;
+	lock->lck_rw_pad8 = 0;
+	lock->lck_rw_pad12 = 0;
+#else
+	lock->word.lck_rw_pad4 = 0;
+	lock->lck_rw_owner = NULL;
+#endif
+};
+
+lck_rw_t* lck_rw_alloc_init(lck_grp_t* grp, lck_attr_t* attr) {
+	lck_rw_t* lock = kalloc(sizeof(lck_rw_t));
+	if (!lock) {
+		return NULL;
+	}
+	lck_rw_init(lock, grp, attr);
+	return lock;
+};
+
+void lck_rw_destroy(lck_rw_t* lock, lck_grp_t* grp) {
+	if (__atomic_load_n(DTAPE_RW_DATA(lock), __ATOMIC_RELAXED) & (LCK_RW_SHARED_MASK | LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE)) {
+		panic("Attempt to destroy read-write lock while being held");
+	}
+};
+
+void lck_rw_free(lck_rw_t* lock, lck_grp_t* grp) {
+	lck_rw_destroy(lock, grp);
+	kfree(lock, sizeof(lck_rw_t));
+};
+
+void lck_rw_lock_shared(lck_rw_t* lock) {
+	while (true) {
+		uint32_t data = dtape_rw_interlock_acquire(lock);
+
+		if (!(data & (LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE))) {
+			dtape_rw_interlock_release(lock, data + LCK_RW_SHARED_READER);
+			return;
+		}
+
+		// a writer holds or is waiting for the lock; wait for it to finish
+		assert_wait(DTAPE_RW_READER_EVENT(lock), THREAD_UNINT);
+		dtape_rw_interlock_release(lock, data | LCK_RW_R_WAITING);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
 };
 
 void lck_rw_lock_exclusive(lck_rw_t* lock) {
-	dtape_stub_unsafe();
+	uint32_t data;
+
+	// first become the (only) pending writer
+	while (true) {
+		data = dtape_rw_interlock_acquire(lock);
+
+		if (!(data & (LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE))) {
+			data |= LCK_RW_WANT_EXCL;
+			break;
+		}
+
+		assert_wait(DTAPE_RW_WRITER_EVENT(lock), THREAD_UNINT);
+		dtape_rw_interlock_release(lock, data | LCK_RW_W_WAITING);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+
+	// then wait for the readers that got in earlier to drain
+	while (data & LCK_RW_SHARED_MASK) {
+		assert_wait(DTAPE_RW_WRITER_EVENT(lock), THREAD_UNINT);
+		dtape_rw_interlock_release(lock, data | LCK_RW_W_WAITING);
+		thread_block(THREAD_CONTINUE_NULL);
+		data = dtape_rw_interlock_acquire(lock);
+	}
+
+	dtape_rw_interlock_release(lock, data);
+};
+
+lck_rw_type_t lck_rw_done(lck_rw_t* lock) {
+	uint32_t data = dtape_rw_interlock_acquire(lock);
+	lck_rw_type_t type;
+	bool wake_readers = false;
+	bool wake_writers = false;
+
+	if (data & LCK_RW_SHARED_MASK) {
+		type = LCK_RW_TYPE_SHARED;
+		data -= LCK_RW_SHARED_READER;
+
+		// the last reader out lets a pending writer proceed
+		if (!(data & LCK_RW_SHARED_MASK) && (data & LCK_RW_W_WAITING)) {
+			data &= ~LCK_RW_W_WAITING;
+			wake_writers = true;
+		}
+	} else {
+		type = LCK_RW_TYPE_EXCLUSIVE;
+		data &= ~(LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE);
+
+		if (data & LCK_RW_W_WAITING) {
+			data &= ~LCK_RW_W_WAITING;
+			wake_writers = true;
+		}
+		if (data & LCK_RW_R_WAITING) {
+			data &= ~LCK_RW_R_WAITING;
+			wake_readers = true;
+		}
+	}
+
+	dtape_rw_interlock_release(lock, data);
+
+	if (wake_writers) {
+		thread_wakeup(DTAPE_RW_WRITER_EVENT(lock));
+	}
+	if (wake_readers) {
+		thread_wakeup(DTAPE_RW_READER_EVENT(lock));
+	}
+
+	return type;
+};
+
+void lck_rw_unlock_shared(lck_rw_t* lock) {
+	if (lck_rw_done(lock) != LCK_RW_TYPE_SHARED) {
+		panic("Read-write lock unlocked as shared, but was not held shared");
+	}
+};
+
+void lck_rw_unlock_exclusive(lck_rw_t* lock) {
+	if (lck_rw_done(lock) != LCK_RW_TYPE_EXCLUSIVE) {
+		panic("Read-write lock unlocked as exclusive, but was not held exclusive");
+	}
+};
+
+void lck_rw_lock(lck_rw_t* lock, lck_rw_type_t type) {
+	if (type == LCK_RW_TYPE_SHARED) {
+		lck_rw_lock_shared(lock);
+	} else if (type == LCK_RW_TYPE_EXCLUSIVE) {
+		lck_rw_lock_exclusive(lock);
+	} else {
+		panic("Invalid read-write lock type %u", type);
+	}
+};
+
+void lck_rw_unlock(lck_rw_t* lock, lck_rw_type_t type) {
+	if (type == LCK_RW_TYPE_SHARED) {
+		lck_rw_unlock_shared(lock);
+	} else if (type == LCK_RW_TYPE_EXCLUSIVE) {
+		lck_rw_unlock_exclusive(lock);
+	} else {
+		panic("Invalid read-write lock type %u", type);
+	}
+};
+
+wait_result_t lck_rw_sleep(lck_rw_t* lock, lck_sleep_action_t lck_sleep_action, event_t event, wait_interrupt_t interruptible) {
+	wait_result_t res;
+	lck_rw_type_t held_type;
+
+	if ((lck_sleep_action & ~LCK_SLEEP_MASK) != 0) {
+		panic("Invalid lock sleep action %x\n", lck_sleep_action);
+	}
+
+	res = assert_wait(event, interruptible);
+	if (res == THREAD_WAITING) {
+		held_type = lck_rw_done(lock);
+		res = thread_block(THREAD_CONTINUE_NULL);
+
+		if (!(lck_sleep_action & LCK_SLEEP_UNLOCK)) {
+			if (lck_sleep_action & LCK_SLEEP_SHARED) {
+				lck_rw_lock_shared(lock);
+			} else if (lck_sleep_action & LCK_SLEEP_EXCLUSIVE) {
+				lck_rw_lock_exclusive(lock);
+			} else {
+				lck_rw_lock(lock, held_type);
+			}
+		}
+	} else if (lck_sleep_action & LCK_SLEEP_UNLOCK) {
+		lck_rw_done(lock);
+	}
+
+	return res;
+};
+
+void lck_rw_assert(lck_rw_t* lock, unsigned int type) {
+	uint32_t data = __atomic_load_n(DTAPE_RW_DATA(lock), __ATOMIC_RELAXED);
+	bool shared = (data & LCK_RW_SHARED_MASK) != 0;
+	bool exclusive = !shared && (data & (LCK_RW_WANT_EXCL | LCK_RW_WANT_UPGRADE)) != 0;
+
+	switch (type) {
+		case LCK_RW_ASSERT_SHARED:
+			if (shared) {
+				return;
+			}
+			break;
+		case LCK_RW_ASSERT_EXCLUSIVE:
+			if (exclusive) {
+				return;
+			}
+			break;
+		case LCK_RW_ASSERT_HELD:
+			if (shared || exclusive) {
+				return;
+			}
+			break;
+		case LCK_RW_ASSERT_NOTHELD:
+			if (!shared && !exclusive) {
+				return;
+			}
+			break;
+		default:
+			break;
+	}
+
+	panic("Read-write lock assertion %u failed", type);
 };
 
 void lck_rw_clear_promotion(thread_t thread, uintptr_t trace_obj) {

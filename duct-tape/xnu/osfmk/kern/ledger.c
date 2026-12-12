@@ -174,6 +174,18 @@ nsecs_to_abstime(uint64_t nsecs)
 	return abstime;
 }
 
+static void
+ledger_copy_name(char *destination, const char *name)
+{
+#ifdef __DARLING__
+	size_t length = strnlen(name, LEDGER_NAME_MAX - 1);
+	memcpy(destination, name, length);
+	destination[length] = '\0';
+#else
+	strlcpy(destination, name, LEDGER_NAME_MAX);
+#endif
+}
+
 ledger_template_t
 ledger_template_create(const char *name)
 {
@@ -303,9 +315,9 @@ ledger_entry_add(ledger_template_t template, const char *key,
 	}
 
 	et = &template->lt_entries[template->lt_cnt];
-	strlcpy(et->et_key, key, LEDGER_NAME_MAX);
-	strlcpy(et->et_group, group, LEDGER_NAME_MAX);
-	strlcpy(et->et_units, units, LEDGER_NAME_MAX);
+	ledger_copy_name(et->et_key, key);
+	ledger_copy_name(et->et_group, group);
+	ledger_copy_name(et->et_units, units);
 	et->et_flags = LF_ENTRY_ACTIVE;
 	et->et_callback = NULL;
 
@@ -403,11 +415,15 @@ ledger_instantiate(ledger_template_t template, int entry_type)
 	cnt = template->lt_cnt;
 	template_unlock(template);
 
+#ifdef __DARLING__
+	ledger = template->lt_zone ? zalloc(template->lt_zone) : LEDGER_NULL;
+#else
 	if (template->lt_zone) {
 		ledger = (ledger_t)zalloc(template->lt_zone);
 	} else {
 		ledger = pmap_ledger_alloc();
 	}
+#endif
 
 	if (ledger == NULL) {
 		ledger_template_dereference(template);
@@ -415,7 +431,7 @@ ledger_instantiate(ledger_template_t template, int entry_type)
 	}
 
 	ledger->l_template = template;
-	ledger->l_id = ledger_cnt++;
+	ledger->l_id = OSIncrementAtomic(&ledger_cnt);
 	os_ref_init(&ledger->l_refs, &ledger_refgrp);
 	ledger->l_size = (int32_t)cnt;
 
@@ -486,11 +502,17 @@ ledger_dereference(ledger_t ledger)
 	}
 
 	if (os_ref_release(&ledger->l_refs) == 0) {
+#ifdef __DARLING__
+		ledger_template_t template = ledger->l_template;
+		zfree(template->lt_zone, ledger);
+		ledger_template_dereference(template);
+#else
 		if (ledger->l_template->lt_zone) {
 			zfree(ledger->l_template->lt_zone, ledger);
 		} else {
 			pmap_ledger_free(ledger);
 		}
+#endif
 	}
 }
 
@@ -704,6 +726,7 @@ ledger_entry_check_new_balance(thread_t thread, ledger_t ledger,
 		}
 	}
 
+#ifndef __DARLING__
 	if (limit_exceeded(le)) {
 		/*
 		 * We've exceeded the limit for this entry.  There
@@ -767,6 +790,8 @@ ledger_entry_check_new_balance(thread_t thread, ledger_t ledger,
 			}
 		}
 	}
+
+#endif /* !__DARLING__: Linux schedules guest threads. */
 
 	if ((le->le_flags & LF_PANIC_ON_NEGATIVE) &&
 	    (le->le_credit < le->le_debit)) {
@@ -1679,9 +1704,9 @@ ledger_template_info(void **buf, int *len)
 
 	for (i = 0; i < *len; i++) {
 		memset(lti, 0, sizeof(*lti));
-		strlcpy(lti->lti_name, et->et_key, LEDGER_NAME_MAX);
-		strlcpy(lti->lti_group, et->et_group, LEDGER_NAME_MAX);
-		strlcpy(lti->lti_units, et->et_units, LEDGER_NAME_MAX);
+		ledger_copy_name(lti->lti_name, et->et_key);
+		ledger_copy_name(lti->lti_group, et->et_group);
+		ledger_copy_name(lti->lti_units, et->et_units);
 		et++;
 		lti++;
 	}
@@ -1770,7 +1795,7 @@ ledger_info(task_t task, struct ledger_info *info)
 
 	memset(info, 0, sizeof(*info));
 
-	strlcpy(info->li_name, l->l_template->lt_name, LEDGER_NAME_MAX);
+	ledger_copy_name(info->li_name, l->l_template->lt_name);
 	info->li_id = l->l_id;
 	info->li_entries = l->l_size;
 	return 0;

@@ -21,14 +21,98 @@
 #include <mach/mach_port.h>
 #include <ipc/ipc_hash.h>
 
+#include <sys/proc_internal.h>
+
+#include <kern/clock.h>
+#include <kern/ledger.h>
+#include <bank/bank_internal.h>
+#include <sys/persona.h>
+
 #include <stdlib.h>
+#include <string.h>
+
+struct dtape_proc {
+	struct proc proc;
+	dtape_task_t* task;
+	LIST_ENTRY(dtape_proc) link;
+};
+
+static LIST_HEAD(dtape_proc_head, dtape_proc) dtape_proc_list = LIST_HEAD_INITIALIZER(dtape_proc_list);
+static dtape_mutex_t dtape_proc_list_lock;
+
+static struct dtape_proc* dtape_proc_for_proc(struct proc* proc) {
+	return (struct dtape_proc*)((char*)proc - offsetof(struct dtape_proc, proc));
+};
+
+dtape_task_t* dtape_task_for_proc(struct proc* proc) {
+	if (!proc) {
+		return NULL;
+	}
+	return dtape_proc_for_proc(proc)->task;
+};
+
+struct proc* dtape_proc_find(pid_t pid) {
+	struct proc* found = NULL;
+	struct dtape_proc* dproc;
+
+	dtape_mutex_lock(&dtape_proc_list_lock);
+	LIST_FOREACH(dproc, &dtape_proc_list, link) {
+		if (dproc->proc.p_pid == pid) {
+			found = &dproc->proc;
+			break;
+		}
+	}
+	dtape_mutex_unlock(&dtape_proc_list_lock);
+
+	return found;
+};
+
+void dtape_proc_iterate(bool (*cb)(struct proc* proc, void* ctx), void* ctx) {
+	struct dtape_proc* dproc;
+
+	dtape_mutex_lock(&dtape_proc_list_lock);
+	LIST_FOREACH(dproc, &dtape_proc_list, link) {
+		if (!cb(&dproc->proc, ctx)) {
+			break;
+		}
+	}
+	dtape_mutex_unlock(&dtape_proc_list_lock);
+};
 
 // memory.c (XNU vm_map.c in a real kernel)
 extern void vm_map_copy_discard(vm_map_copy_t copy);
 
 task_t kernel_task = NULL;
 
+static uint64_t dtape_next_uniqueid = 1;
+static int dtape_next_pidversion;
+static ledger_template_t dtape_task_ledger_template;
+struct _task_ledger_indices task_ledgers;
+
+void init_task_ledgers(void) {
+	memset(&task_ledgers, -1, sizeof(task_ledgers));
+	dtape_task_ledger_template = ledger_template_create("Task ledger");
+	if (!dtape_task_ledger_template) {
+		panic("Could not create task ledger template");
+	}
+
+	task_ledgers.cpu_time_billed_to_me = ledger_entry_add(dtape_task_ledger_template, "cpu_time_billed_to_me", "sched", "ns");
+	task_ledgers.cpu_time_billed_to_others = ledger_entry_add(dtape_task_ledger_template, "cpu_time_billed_to_others", "sched", "ns");
+	task_ledgers.energy_billed_to_me = ledger_entry_add(dtape_task_ledger_template, "energy_billed_to_me", "power", "nj");
+	task_ledgers.energy_billed_to_others = ledger_entry_add(dtape_task_ledger_template, "energy_billed_to_others", "power", "nj");
+	if (task_ledgers.cpu_time_billed_to_me < 0 || task_ledgers.cpu_time_billed_to_others < 0 ||
+		task_ledgers.energy_billed_to_me < 0 || task_ledgers.energy_billed_to_others < 0) {
+		panic("Could not create BANK task ledger entries");
+	}
+
+	ledger_template_complete(dtape_task_ledger_template);
+}
+
 void dtape_task_init(void) {
+	dtape_mutex_init(&dtape_proc_list_lock);
+	LIST_INIT(&dtape_proc_list);
+	init_task_ledgers();
+
 	// this will assign to kernel_task
 	dserver_rpc_architecture_t arch = dserver_rpc_architecture_invalid;
 
@@ -99,6 +183,55 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	dtape_condvar_init(&task->dyld_info_condvar);
 	memset(&task->xnu_task, 0, sizeof(task->xnu_task));
 
+	struct dtape_proc* dproc = malloc(sizeof(struct dtape_proc));
+	if (!dproc) {
+		free(task);
+		return NULL;
+	}
+	memset(dproc, 0, sizeof(*dproc));
+	dproc->task = task;
+	task->bsd_proc = &dproc->proc;
+	task->bsd_proc->p_pid = nsid;
+	task->bsd_proc->p_pgrpid = nsid;
+	task->bsd_proc->p_uniqueid = __atomic_fetch_add(&dtape_next_uniqueid, 1, __ATOMIC_RELAXED);
+	task->bsd_proc->p_idversion = __atomic_add_fetch(&dtape_next_pidversion, 1, __ATOMIC_RELAXED);
+	task->bsd_proc->p_csflags = 0;
+
+	if (parent_task && parent_task->bsd_proc && parent_task->bsd_proc->p_pid == nsid) {
+		// exec replaces the task of the same process; like XNU, the BSD identity survives exec
+		struct proc* old = parent_task->bsd_proc;
+		task->bsd_proc->p_ppid = old->p_ppid;
+		task->bsd_proc->p_pgrpid = old->p_pgrpid;
+		task->bsd_proc->p_uniqueid = old->p_uniqueid;
+		task->bsd_proc->p_puniqueid = old->p_puniqueid;
+	} else if (parent_task && parent_task->bsd_proc) {
+		task->bsd_proc->p_ppid = parent_task->bsd_proc->p_pid;
+		task->bsd_proc->p_puniqueid = parent_task->bsd_proc->p_uniqueid;
+		task->bsd_proc->p_pgrpid = parent_task->bsd_proc->p_pgrpid;
+	}
+
+	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
+		task->bsd_proc->p_flag |= P_LP64;
+	}
+
+	if (parent_task && parent_task->bsd_proc && parent_task->bsd_proc->p_pid == nsid) {
+		task->bsd_proc->p_start = parent_task->bsd_proc->p_start;
+	} else {
+		clock_sec_t start_sec;
+		clock_usec_t start_usec;
+		clock_get_system_microtime(&start_sec, &start_usec);
+		task->bsd_proc->p_start.tv_sec = start_sec;
+		task->bsd_proc->p_start.tv_usec = start_usec;
+	}
+
+	task->xnu_task.bsd_info = task->bsd_proc;
+	task->xnu_task.ledger = ledger_instantiate(dtape_task_ledger_template, LEDGER_CREATE_ACTIVE_ENTRIES);
+	if (task->xnu_task.ledger == LEDGER_NULL) {
+		free(dproc);
+		free(task);
+		return NULL;
+	}
+
 	// this next section uses code adapted from XNU's task_create_internal() in osfmk/kern/task.c
 
 	os_ref_init(&task->xnu_task.ref_count, NULL);
@@ -139,6 +272,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	}
 
 	task->xnu_task.audit_token.val[5] = task->saved_pid;
+	task->xnu_task.audit_token.val[7] = task->bsd_proc->p_idversion;
 
 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
 		task_set_64Bit_addr(&task->xnu_task);
@@ -161,8 +295,76 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		kernel_task = &task->xnu_task;
 	}
 
+	dtape_mutex_lock(&dtape_proc_list_lock);
+	LIST_INSERT_HEAD(&dtape_proc_list, dproc, link);
+	dtape_mutex_unlock(&dtape_proc_list_lock);
+
 	return task;
 };
+
+void dtape_task_set_executable_path(dtape_task_t* task, const char* path) {
+	struct proc* proc = task->bsd_proc;
+	const char* base = path ? path : "";
+	const char* slash = strrchr(base, '/');
+	size_t baselen;
+	size_t commlen;
+	size_t namelen;
+
+	if (slash) {
+		base = slash + 1;
+	}
+
+	baselen = strlen(base);
+
+	commlen = baselen < MAXCOMLEN ? baselen : MAXCOMLEN;
+	memcpy(proc->p_comm, base, commlen);
+	proc->p_comm[commlen] = '\0';
+
+	namelen = baselen < (2 * MAXCOMLEN) ? baselen : (2 * MAXCOMLEN);
+	memcpy(proc->p_name, base, namelen);
+	proc->p_name[namelen] = '\0';
+};
+
+void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]) {
+	task_lock(&task->xnu_task);
+	memcpy(task->bsd_proc->p_uuid, uuid, sizeof(task->bsd_proc->p_uuid));
+	task_unlock(&task->xnu_task);
+}
+
+void proc_getexecutableuuid(proc_t proc, unsigned char* uuid, unsigned long size) {
+	if (size < sizeof(proc->p_uuid)) {
+		return;
+	}
+
+	task_t task = &dtape_task_for_proc(proc)->xnu_task;
+	task_lock(task);
+	memcpy(uuid, proc->p_uuid, sizeof(proc->p_uuid));
+	task_unlock(task);
+}
+
+int proc_pidversion(proc_t proc) {
+	return proc->p_idversion;
+}
+
+uint64_t proc_uniqueid(proc_t proc) {
+	return proc->p_uniqueid;
+}
+
+uint32_t proc_persona_id(proc_t proc) {
+	return persona_id_from_proc(proc);
+}
+
+uint32_t proc_getuid(proc_t proc) {
+	int uid;
+	dtape_task_uidgid(dtape_task_for_proc(proc), -1, -1, &uid, NULL);
+	return uid;
+}
+
+uint32_t proc_getgid(proc_t proc) {
+	int gid;
+	dtape_task_uidgid(dtape_task_for_proc(proc), -1, -1, NULL, &gid);
+	return gid;
+}
 
 void dtape_task_destroy(dtape_task_t* task) {
 	dtape_log_debug("%d: task being destroyed", task->saved_pid);
@@ -185,6 +387,8 @@ void dtape_task_destroy(dtape_task_t* task) {
 	dtape_sq_task_destroy(task);
 
 	ipc_task_terminate(&task->xnu_task);
+	bank_task_destroy(&task->xnu_task);
+	ledger_dereference(task->xnu_task.ledger);
 
 	dtape_vm_map_destroy(task->xnu_task.map);
 
@@ -194,6 +398,12 @@ void dtape_task_destroy(dtape_task_t* task) {
 
 	dtape_hooks->task_context_dispose(task->context, task);
 
+	struct dtape_proc* dproc = dtape_proc_for_proc(task->bsd_proc);
+	dtape_mutex_lock(&dtape_proc_list_lock);
+	LIST_REMOVE(dproc, link);
+	dtape_mutex_unlock(&dtape_proc_list_lock);
+
+	free(dproc);
 	free(task);
 };
 
@@ -1171,6 +1381,13 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
 		goto out;
 	}
 
+	// never the kernel task's control, read or inspect port (pid 0): its map is the server's own memory. As on macOS,
+	// where task_for_pid(0) fails even for root; root gets its name port there, which serves info calls only, and so
+	// does this one (convert_task_name_to_port, below)
+	if (pid == 0 && flavor != TASK_FLAVOR_NAME) {
+		goto out;
+	}
+
 	looked_up_task = dtape_hooks->task_lookup(pid, true, true);
 	if (!looked_up_task) {
 		goto out;
@@ -1315,21 +1532,22 @@ void task_wait_locked(task_t task, boolean_t until_not_runnable) {
 // for task_ident.c
 //
 
-void* proc_find_ident(struct proc_ident const *i) {
-	return dtape_hooks->task_lookup_eternal(i->eid, true);
+proc_t proc_find_ident(struct proc_ident const *i) {
+	dtape_task_t* task = dtape_hooks->task_lookup_eternal(i->eid, true);
+	return task ? task->bsd_proc : NULL;
 };
 
-int proc_rele(void* p) {
-	dtape_task_release(p);
+int proc_rele(proc_t p) {
+	dtape_task_release(dtape_task_for_proc(p));
 	return 0;
 };
 
-task_t proc_task(void* p) {
-	return &((dtape_task_t*)p)->xnu_task;
+task_t proc_task(proc_t p) {
+	return &dtape_task_for_proc(p)->xnu_task;
 };
 
-struct proc_ident proc_ident(void* p) {
-	return ((dtape_task_t*)p)->p_ident;
+struct proc_ident proc_ident(proc_t p) {
+	return dtape_task_for_proc(p)->p_ident;
 };
 
 //

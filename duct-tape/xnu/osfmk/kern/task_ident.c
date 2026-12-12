@@ -139,10 +139,9 @@ task_create_identity_token(
 
 	task_lock(task);
 #ifdef __DARLING__
-	dtape_task_t* dtape_task = dtape_task_for_xnu_task(task);
-	if (dtape_task) {
+	if (task->bsd_info) {
 		token->port = IP_NULL;
-		token->ident = proc_ident(dtape_task);
+		token->ident = proc_ident(task->bsd_info);
 #else
 	if (task->bsd_info) {
 		token->port = IP_NULL;

@@ -330,6 +330,18 @@ int DarlingServer::Message::extractDescriptorAtIndex(size_t index) {
 	return -1;
 };
 
+int DarlingServer::Message::extractDescriptorAtSlot(size_t slot) {
+	auto header = _descriptorHeader();
+	if (!header || slot >= _descriptorSpace())
+		return -1;
+	auto bytes = CMSG_DATA(header) + sizeof(int) * slot;
+	int fd;
+	memcpy(&fd, bytes, sizeof(fd));
+	int empty = -1;
+	memcpy(bytes, &empty, sizeof(empty));
+	return fd;
+}
+
 void DarlingServer::Message::replaceDescriptors(const std::vector<int>& newDescriptors) {
 	_ensureDescriptorHeader(newDescriptors.size());
 	memcpy(CMSG_DATA(_descriptorHeader()), newDescriptors.data(), sizeof(int) * newDescriptors.size());

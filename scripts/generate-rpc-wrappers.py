@@ -997,6 +997,73 @@ calls = [
 		('signal', 'int32_t'),
 	]),
 
+	# kernel-control sockets
+	('kernel_control_open', [], [
+		('fd', '@fd'),
+	]),
+
+	('kernel_control_query', [
+		('socket', '@fd'),
+	], [
+		('unit', 'uint32_t'),
+	]),
+
+	('kernel_control_attach_utun', [
+		('socket', '@fd'),
+		('tunnel', '@fd'),
+	], [
+		('unit', 'uint32_t'),
+	]),
+
+	('kernel_control_set_channel', [
+		('socket', '@fd'),
+		('enabled', 'bool'),
+	], []),
+
+	('kernel_control_channel_id', [
+		('socket', '@fd'),
+	], [
+		('id_first', 'uint64_t'),
+		('id_second', 'uint64_t'),
+	]),
+
+	('skywalk_open_channel', [
+		('id_first', 'uint64_t'),
+		('id_second', 'uint64_t'),
+		('port', 'uint32_t'),
+	], [
+		('channel', '@fd'),
+	]),
+	# Mach voucher traps
+	('host_create_mach_voucher', [
+		('host', 'uint32_t'),
+		('recipes', 'unsigned char*', 'uint64_t'),
+		('recipes_size', 'int32_t'),
+		('voucher', 'uint32_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('mach_voucher_extract_attr_recipe', [
+		('voucher_name', 'uint32_t'),
+		('key', 'uint32_t'),
+		('recipe', 'unsigned char*', 'uint64_t'),
+		('recipe_size', 'uint32_t*', 'uint64_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+	('mach_msg_overwrite_aux', [
+		('msg', 'void*', 'uint64_t'),
+		('option', 'int32_t'),
+		('send_size', 'uint32_t'),
+		('rcv_size', 'uint32_t'),
+		('rcv_name', 'uint32_t'),
+		('timeout', 'uint32_t'),
+		('priority', 'uint32_t'),
+		('rcv_msg', 'void*', 'uint64_t'),
+		('send_auxiliary', 'void*', 'uint64_t'),
+		('send_auxiliary_size', 'uint32_t'),
+		('rcv_auxiliary', 'void*', 'uint64_t'),
+		('rcv_auxiliary_size', 'uint32_t'),
+		('rcv_vector', 'bool'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
 	# F_ADDFILESIGS_FOR_DYLD_SIM validates an Apple software signature independently of the
 	# caller's ordinary code-signing policy and returns the signed end within the slice.
 	('cs_verify_simulator_loader', [
@@ -1387,7 +1454,7 @@ for call in calls:
 		if not is_fd(param):
 			continue
 
-		internal_header.write("\t\t\t_body." + param_name + " = requestMessage.extractDescriptorAtIndex(_body." + param_name + "); \\\n")
+		internal_header.write("\t\t\t_body." + param_name + " = requestMessage.extractDescriptorAtSlot(_body." + param_name + "); \\\n")
 	internal_header.write("\t\t}; \\\n")
 
 	internal_header.write("\t\t~" + camel_name + "() { \\\n")
@@ -1728,14 +1795,12 @@ for call in calls:
 
 	if len(call_parameters) > 0:
 		library_source.write("\t\t.body = {\n")
-		fd_index = 0
 		for param in call_parameters:
 			param_name = param[0]
 			val = param_name
 
 			if is_fd(param):
-				val = "(" + param_name + " < 0) ? -1 : " + str(fd_index)
-				fd_index += 1
+				val = "-1"
 
 			# On recent versions of clang, the compiler will throw out an error if there is
 			# a mismatch with certain integer types.
@@ -1779,6 +1844,7 @@ for call in calls:
 				continue
 
 			library_source.write("\tif (" + param_name + " >= 0) {\n")
+			library_source.write("\t\tcall.body." + param_name + " = valid_fd_count;\n")
 			library_source.write("\t\tfds[valid_fd_count++] = " + param_name + ";\n")
 			library_source.write("\t}\n")
 

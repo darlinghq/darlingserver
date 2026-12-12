@@ -514,6 +514,17 @@ bool DarlingServer::Thread::waitingForReply() const {
 
 static const auto microthreadLog = DarlingServer::Log("microthread");
 
+// a call of this thread's threw: nothing above the call would catch it, and std::terminate would end the server (and
+// with it every process). The call's process is ended instead, and said in the log. The reply can't be made up: each
+// call's has its own shape, and one may already have been sent.
+static void callThrew(DarlingServer::Thread* self, const char* what) {
+	auto process = self->process();
+	threadLog.error() << *self << ": a call threw (" << what << "); its process is ended, not the server" << threadLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
 // this runs in the context of the microthread (i.e. with the microthread's stack active)
 void DarlingServer::Thread::microthreadWorker() {
 	// The microthread can move to another host while processing a call. Its
@@ -526,7 +537,13 @@ void DarlingServer::Thread::microthreadWorker() {
 
 	self->_currentContinuation = nullptr;
 	self->makePendingCallActive();
-	self->_activeCall->processCall();
+	try {
+		self->_activeCall->processCall();
+	} catch (const std::exception& e) {
+		callThrew(self, e.what());
+	} catch (...) {
+		callThrew(self, "(not a std::exception)");
+	}
 
 	if (self->_handlingInterruptedCall) {
 		self->_didSyscallReturnDuringInterrupt = true;
@@ -1033,8 +1050,15 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 
 		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
 
-		// perform the work
-		func();
+		// perform the work. A throw here had no catch on the way up, and std::terminate ended the server: the work is
+		// dropped instead, and said in the log
+		try {
+			func();
+		} catch (const std::exception& e) {
+			threadLog.error() << "kernel work threw (" << e.what() << "); dropped" << threadLog.endLog;
+		} catch (...) {
+			threadLog.error() << "kernel work threw (not a std::exception); dropped" << threadLog.endLog;
+		}
 	} while (permanent);
 
 	self = nullptr;
@@ -1214,6 +1238,10 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 
 	{
 		std::unique_lock lock(_rwlock);
+		// a signal processed outside an interrupt: there is no interrupt to take it (top() of an empty stack)
+		if (_interrupts.empty()) {
+			throw std::system_error(EINVAL, std::generic_category());
+		}
 		_interrupts.top().signal = 0;
 		_processingSignal = true;
 	}

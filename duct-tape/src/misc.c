@@ -225,6 +225,28 @@ void machine_thread_group_unblocked(void *tg_unblocked, void *tg_unblocking, uin
 	// no-op in Darling
 }
 
+// The bank voucher code (bank/bank.c) keeps a thread group per task and account under
+// CONFIG_THREAD_GROUPS too. Without thread groups, a task has none, and retaining or releasing
+// none does nothing.
+struct thread_group;
+
+struct thread_group* task_coalition_get_thread_group(task_t task) {
+	return NULL;
+}
+
+struct thread_group* thread_group_retain(struct thread_group* tg) {
+	return tg;
+}
+
+void thread_group_release(struct thread_group* tg) {
+	// no-op in Darling
+}
+
+// No task has the app role (task policy is not implemented).
+boolean_t task_is_app(task_t task) {
+	return FALSE;
+}
+
 // fls for ARM64
 int
 fls(unsigned int mask)

@@ -127,6 +127,10 @@ struct ipc_kmsg {
 	ipc_object_copyin_flags_t  ikm_flags;
 	mach_msg_qos_t             ikm_qos_override; /* qos override on this kmsg */
 	mach_msg_filter_id         ikm_filter_policy_id; /* Sandbox-specific policy id used for message filtering */
+#ifdef __DARLING__
+	void                       *ikm_auxiliary;
+	mach_msg_size_t            ikm_auxiliary_size;
+#endif
 };
 #define ikm_prealloc ikm_u.ikmu_prealloc
 #define ikm_data ikm_u.ikmu_data
@@ -152,7 +156,13 @@ struct ipc_kmsg {
  *	IKM_SAVED_KMSG_SIZE includes overhead; IKM_SAVED_MSG_SIZE doesn't.
  */
 extern zone_t ipc_kmsg_zone;
+#ifdef __DARLING__
+/* Preallocated messages use the data pointer's storage for the owning port.
+ * Keep the original inline capacity when reserving auxiliary metadata. */
+#define IKM_SAVED_KMSG_SIZE     (256 + sizeof(struct ipc_kmsg) - __builtin_offsetof(struct ipc_kmsg, ikm_auxiliary))
+#else
 #define IKM_SAVED_KMSG_SIZE     256
+#endif
 #define IKM_SAVED_MSG_SIZE      ikm_less_overhead(IKM_SAVED_KMSG_SIZE)
 
 #define ikm_prealloc_inuse_port(kmsg)                                   \
@@ -274,6 +284,22 @@ extern mach_msg_return_t ipc_kmsg_get(
 	ipc_kmsg_t              *kmsgp);
 
 #ifdef __DARLING__
+typedef struct darling_mach_msg_aux_header {
+	mach_msg_size_t size;
+	uint32_t reserved;
+} darling_mach_msg_aux_header_t;
+
+#define DARLING_MACH_MSG_AUX_LIMIT 1024
+
+extern mach_msg_return_t dtape_kmsg_copyin_auxiliary(ipc_kmsg_t kmsg,
+	mach_vm_address_t address, mach_msg_size_t size);
+extern mach_msg_return_t dtape_kmsg_copyout_auxiliary(ipc_kmsg_t kmsg,
+	mach_vm_address_t address, mach_msg_size_t capacity);
+extern mach_msg_return_t dtape_kmsg_put_with_auxiliary(ipc_kmsg_t kmsg,
+	mach_msg_option_t option, mach_vm_address_t address, mach_msg_size_t capacity,
+	mach_msg_size_t trailer_size, mach_msg_size_t *size, mach_vm_address_t auxiliary,
+	mach_msg_size_t auxiliary_capacity);
+
 /* Make the kmsg of a simple message queued in a task's shared region */
 extern ipc_kmsg_t dtape_kmsg_from_shared(
 	ipc_port_t              port,
