@@ -219,6 +219,17 @@ target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/
 dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc ${root}/src/utility.cpp)
 target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc" PROCESS_OWNS_LIFETIME_FD=1)
 
+add_custom_command(
+	OUTPUT ${gen}/process_memory.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_memory.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
+dserver_host_test(process_memory_transfer SOURCES ${host}/process_memory_transfer_test.cpp ${gen}/process_memory.inc)
+target_compile_definitions(dserver_process_memory_transfer_test PRIVATE PROCESS_MEMORY_INC="${gen}/process_memory.inc")
+
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")
 

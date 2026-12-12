@@ -309,8 +309,11 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (func(id(), &local, 1, &remote, 1, 0) < 0) {
-		int code = errno;
+	const ssize_t transferred = func(id(), &local, 1, &remote, 1, 0);
+	// Callers require a complete buffer, including when a guest mapping changes
+	// between a region lookup and the transfer.
+	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
+		int code = transferred < 0 ? errno : EFAULT;
 		processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
