@@ -951,6 +951,10 @@ void DarlingServer::Call::FileportMakefd::processCall() {
 	_sendReply(code, fd);
 };
 
+void DarlingServer::Call::WorkIntervalCtl::processCall() {
+	_sendReply(0, dtape_work_interval_ctl(_body.operation, _body.interval, _body.argument, _body.length));
+};
+
 // one object of a shared message queue region: a sealed memfd the server keeps mapped read-write
 static int makeSharedQueueObject(const char* name, size_t size, unsigned int seals, void** mapping) {
 	int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);

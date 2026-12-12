@@ -791,6 +791,20 @@ work_interval_thread_terminate(thread_t thread)
 	return KERN_SUCCESS;
 }
 
+#ifdef __DARLING__
+void
+dtape_work_interval_thread_dispose(thread_t thread)
+{
+	/* Duct tape destroys a thread from a server microthread after its last
+	 * reference is gone. It cannot run any more work interval operations. */
+	struct work_interval *work_interval = thread->th_work_interval;
+	if (work_interval != NULL) {
+		thread->th_work_interval = NULL;
+		work_interval_release(work_interval, 0);
+	}
+}
+#endif
+
 kern_return_t
 kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args)
 {

@@ -89,6 +89,9 @@ void work_interval_auto_join_demote(thread_t thread);
 #endif /* CONFIG_SCHED_AUTO_JOIN */
 
 extern kern_return_t work_interval_thread_terminate(thread_t thread);
+#ifdef __DARLING__
+extern void dtape_work_interval_thread_dispose(thread_t thread);
+#endif
 #endif /* MACH_KERNEL_PRIVATE */
 
 __END_DECLS

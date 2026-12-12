@@ -1063,6 +1063,16 @@ calls = [
 		('rcv_auxiliary_size', 'uint32_t'),
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	# The reply payload is a Darwin errno, separate from RPC transport errors.
+	('work_interval_ctl', [
+		('operation', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('argument', 'void*', 'uint64_t'),
+		('length', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
