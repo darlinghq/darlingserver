@@ -27,6 +27,7 @@
 #include <vector>
 #include <mutex>
 #include <string>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -168,9 +169,15 @@ namespace DarlingServer {
 		bool _forkParentGone = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
+		// Process-scoped I/O policy, inherited at fork and kept across exec.
+		bool _materializeDatalessFiles = true;
 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
 		// or by a failure report (see noteExecCheckout)
 		unsigned int _execsInFlight = 0;
+		unsigned int _nativeExecsInFlight = 0;
+		uint64_t _execGeneration = 0;
+		std::optional<bool> _execDatalessMaterialization;
+		void _completeExecCheckoutLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -262,6 +269,8 @@ namespace DarlingServer {
 		void setStartSuspended(bool startSuspended);
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
+		bool datalessMaterialization() const;
+		void setDatalessMaterialization(bool allowed);
 
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
@@ -273,9 +282,10 @@ namespace DarlingServer {
 		 */
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
 		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
-		void noteExecCheckout();
-		// an execve announced by noteExecCheckout() failed (its exec pipe got the failure byte)
-		void noteExecFailed();
+		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<bool> datalessPolicy);
+		// An exec announced by noteExecCheckout() failed (its exec pipe got the failure byte).
+		void noteExecFailed(uint64_t generation, bool managed);
+		void cancelDatalessExec(uint64_t generation);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);

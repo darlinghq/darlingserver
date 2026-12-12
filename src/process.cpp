@@ -109,6 +109,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 
 		// inherit groups from parent process
 		_groups = parentProcess->_groups;
+		_materializeDatalessFiles = parentProcess->_materializeDatalessFiles;
 
 		// a forked process runs the same code as its parent, in the same sandbox,
 		// but has not denied attachment itself
@@ -264,6 +265,16 @@ bool DarlingServer::Process::stoppedAtStart() const {
 void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
 	std::unique_lock lock(_rwlock);
 	_stoppedAtStart = stoppedAtStart;
+};
+
+bool DarlingServer::Process::datalessMaterialization() const {
+	std::shared_lock lock(_rwlock);
+	return _materializeDatalessFiles;
+};
+
+void DarlingServer::Process::setDatalessMaterialization(bool allowed) {
+	std::unique_lock lock(_rwlock);
+	_materializeDatalessFiles = allowed;
 };
 
 bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
@@ -470,7 +481,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 	}
 
 	if (didExec) {
-		_execsInFlight = 0;
+		_completeExecCheckoutLocked();
 	}
 
 	lock.unlock();
@@ -509,20 +520,56 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 	}
 };
 
-void DarlingServer::Process::noteExecCheckout() {
-	std::unique_lock lock(_rwlock);
-
-	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
-
-	++_execsInFlight;
+void DarlingServer::Process::_completeExecCheckoutLocked() {
+	if (_execDatalessMaterialization) {
+		_materializeDatalessFiles = *_execDatalessMaterialization;
+		_execDatalessMaterialization.reset();
+	}
+	_execsInFlight = 0;
+	_nativeExecsInFlight = 0;
+	++_execGeneration;
 };
 
-void DarlingServer::Process::noteExecFailed() {
+std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, std::optional<bool> datalessPolicy) {
 	std::unique_lock lock(_rwlock);
 
-	// the new image may have checked in already (then it was a later exec that succeeded, and the count is 0)
-	if (_execsInFlight > 0) {
-		--_execsInFlight;
+	// Linux closes all exec listener pipes when any competing exec succeeds.
+	// Give an exec carrying process state an unambiguous checkout.
+	if (_execDatalessMaterialization || (datalessPolicy && (_execsInFlight || _nativeExecsInFlight))) {
+		return std::nullopt;
+	}
+	if (datalessPolicy) {
+		++_execGeneration;
+		_execDatalessMaterialization = datalessPolicy;
+	}
+	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
+
+	++(managed ? _execsInFlight : _nativeExecsInFlight);
+	return _execGeneration;
+};
+
+void DarlingServer::Process::noteExecFailed(uint64_t generation, bool managed) {
+	std::unique_lock lock(_rwlock);
+
+	if (generation != _execGeneration) {
+		return;
+	}
+	auto& inFlight = managed ? _execsInFlight : _nativeExecsInFlight;
+	if (inFlight > 0) {
+		--inFlight;
+	}
+	if (_execDatalessMaterialization) {
+		_execDatalessMaterialization.reset();
+		++_execGeneration;
+	}
+};
+
+void DarlingServer::Process::cancelDatalessExec(uint64_t generation) {
+	std::unique_lock lock(_rwlock);
+	if (generation == _execGeneration && _execDatalessMaterialization) {
+		_execDatalessMaterialization.reset();
+		_execsInFlight = 0;
+		++_execGeneration;
 	}
 };
 

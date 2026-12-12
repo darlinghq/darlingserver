@@ -80,6 +80,10 @@ dtape_fileport_result_t dtape_fileport_makeport(dtape_task_t* task, int fd, uint
  */
 dtape_fileport_result_t dtape_fileport_makefd(dtape_task_t* task, uint32_t port_name, int* out_fd);
 
+int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argument, uint64_t length);
+int dtape_work_interval_instance(uint32_t phase, uint64_t interval, uint64_t start, uint64_t deadline,
+                                uint64_t finish, uint64_t complexity);
+
 void dtape_kqchan_mach_port_destroy(dtape_kqchan_mach_port_t* kqchan);
 void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
 
@@ -165,7 +169,7 @@ void dtape_timer_fired(void);
 
 void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags);
 void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan);
-bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size);
+bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size, bool stack_data);
 bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
 
 void dtape_semaphore_up(dtape_semaphore_t* semaphore);
