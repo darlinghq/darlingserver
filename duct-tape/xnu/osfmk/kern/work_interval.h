@@ -49,6 +49,10 @@ struct kern_work_interval_args {
 	uint32_t notify_flags;
 	uint32_t create_flags;
 	uint16_t urgency;
+#ifdef __DARLING__
+	uint32_t phase;
+	uint64_t complexity;
+#endif
 };
 
 struct kern_work_interval_create_args {

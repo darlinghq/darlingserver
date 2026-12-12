@@ -1073,6 +1073,19 @@ calls = [
 	], [
 		('darwin_errno', 'int32_t'),
 	]),
+
+	# Instance reports carry the phase and workload complexity separately
+	# from the fixed ABI of the legacy work_interval_ctl notification.
+	('work_interval_instance', [
+		('phase', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('start', 'uint64_t'),
+		('deadline', 'uint64_t'),
+		('finish', 'uint64_t'),
+		('complexity', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
