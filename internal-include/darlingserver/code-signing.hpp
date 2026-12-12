@@ -57,6 +57,10 @@ namespace DarlingServer {
 			// log2 of the hash page size of the CodeDirectory that is used (0 when there is none)
 			uint8_t pageSizeLog2 = 0;
 
+			// Location of the embedded signature, relative to the beginning of the Mach-O slice.
+			uint64_t signatureOffset = 0;
+			uint64_t signatureSize = 0;
+
 			// for a certificate signature whose integrity was checked: the SHA-256 digest of the
 			// signing certificate's public key (otherwise all zero)
 			std::array<uint8_t, 32> signerKey{};
@@ -92,6 +96,8 @@ namespace DarlingServer {
 			Report,
 			// `enforce`: any problem makes the image invalid
 			Enforce,
+			// The simulator loader must pass integrity and Apple Software Signing checks.
+			SimulatorLoader,
 		};
 
 		/**
@@ -115,6 +121,10 @@ namespace DarlingServer {
 		 */
 		Image readImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted);
 
+		// Validate the signature passed to F_ADDFILESIGS_FOR_DYLD_SIM and return its signed end.
+		// Returns zero or a negative Linux errno.
+		int verifySimulatorLoader(int fd, uint64_t imageOffset, uint64_t signatureOffset, uint64_t signatureSize, uint64_t& signedEnd);
+
 		/**
 		 * The flags reported for an image with @p status and the macOS @p flags, under the policy
 		 * that asks for @p checks. Under `enforce` they are macOS's. Without enforcement, an image
@@ -126,12 +136,14 @@ namespace DarlingServer {
 		/**
 		 * Checks the CMS signature of a parsed image: a detached signature by one signer over the
 		 * primary CodeDirectory, whose signed attributes (when another CodeDirectory is the one
-		 * used) also carry that CodeDirectory's digest. The certificate chain is not evaluated.
+		 * used) also carry that CodeDirectory's digest. Simulator loader checks evaluate the
+		 * certificate chain using the Apple Software Signing policy.
 		 *
 		 * @param signerKey Receives the SHA-256 digest of the signing certificate's public key.
 		 * @returns 0, or -1 with @p error set.
 		 */
-		int verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error);
+		int verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
+			bool requireAppleSoftwareSignature = false);
 
 		/**
 		 * The `CS_*` flags that `csops(CS_OPS_STATUS)` reports for a process started from a valid image.

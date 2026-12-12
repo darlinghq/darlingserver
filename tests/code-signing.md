@@ -8,6 +8,18 @@ the repository root:
 tests/run-host.sh code_signing
 ```
 
+To also check the signed image from the universal iOS 26.5 (23F77)
+Simulator runtime, pass its original `RuntimeRoot/usr/lib/dyld_sim`:
+
+```sh
+DARLING_IOS_26_5_DYLD_SIM="/path/to/RuntimeRoot/usr/lib/dyld_sim" tests/run-host.sh code_signing
+```
+
+The x86_64 slice must return the same signed end as
+`F_ADDFILESIGS_FOR_DYLD_SIM` on macOS 26.7.3 (25G342). The test also checks
+that a modified code page is rejected. The server verifies the CMS signature
+and Apple's certificate chain locally. Revocation service integration is pending.
+
 `code_signing` compiles the unchanged `src/code-signing.cpp` and `src/trust-store.cpp` with the
 code signature parser and `duct-tape/src/csr.c`. It checks:
 
