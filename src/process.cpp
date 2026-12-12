@@ -409,6 +409,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 
 		// the loader reports the new image's UUID once it has parsed the image
 		_executableUuid = {};
+		_executablePlatform = 0;
 
 		// destroy the main thread's old S2C semaphores
 		dtape_semaphore_destroy(mainThread->_s2cPerformSempahore);
@@ -488,6 +489,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			// a forked child runs the parent's image
 			setExecutablePath(parent->executablePath());
 			setExecutableUuid(parent->executableUuid());
+			setExecutablePlatform(parent->executablePlatform());
 
 			// when the forking process was gone, the process above is only the reaper that inherited this child;
 			// it did not fork it and does not wait for it, so it must not be woken for it (its next fork() would
@@ -1353,6 +1355,16 @@ void DarlingServer::Process::setExecutableUuid(const std::array<uint8_t, 16>& uu
 	if (_dtapeTask) {
 		dtape_task_set_executable_uuid(_dtapeTask, uuid.data());
 	}
+};
+
+uint32_t DarlingServer::Process::executablePlatform() const {
+	std::shared_lock lock(_rwlock);
+	return _executablePlatform;
+};
+
+void DarlingServer::Process::setExecutablePlatform(uint32_t platform) {
+	std::unique_lock lock(_rwlock);
+	_executablePlatform = platform;
 };
 
 uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {

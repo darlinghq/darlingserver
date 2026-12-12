@@ -178,6 +178,7 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
 		std::array<uint8_t, 16> _executableUuid = {};
+		uint32_t _executablePlatform = 0;
 		bool _dead = false;
 		std::shared_ptr<Process> _selfReference = nullptr;
 		std::vector<uint32_t> _groups;
@@ -379,6 +380,8 @@ namespace DarlingServer {
 		 */
 		std::array<uint8_t, 16> executableUuid() const;
 		void setExecutableUuid(const std::array<uint8_t, 16>& uuid);
+		uint32_t executablePlatform() const;
+		void setExecutablePlatform(uint32_t platform);
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);

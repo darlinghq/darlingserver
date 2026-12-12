@@ -1063,6 +1063,16 @@ calls = [
 		('rcv_auxiliary_size', 'uint32_t'),
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	# Main executable's Mach-O platform, as reported by proc_pidinfo.
+	('set_executable_platform', [
+		('platform', 'uint32_t'),
+	], []),
+
+	('get_executable_platform', [
+		('pid', 'int32_t'),
+		('platform', 'uint32_t*', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
