@@ -84,6 +84,15 @@ namespace DarlingServer {
 		std::shared_ptr<Call> _pendingCall;
 		Address _address;
 		mutable std::shared_mutex _rwlock;
+		// Held by the parent thread until its synchronous spawn consumes or cancels the ticket.
+		struct SpawnBootstrap {
+			uint64_t ticket;
+			dtape_spawn_bootstrap_port_t* port;
+			pid_t originPID;
+			FD origin;
+		};
+		std::optional<SpawnBootstrap> _spawnBootstrap;
+		dtape_spawn_bootstrap_port_t* _takeSpawnBootstrapPortLocked();
 		StackPool::Stack _stack;
 		bool _suspended = false;
 		ucontext_t _resumeContext;
@@ -351,6 +360,7 @@ namespace DarlingServer {
 		/**
 		 * Informs this Thread instance that the thread it was managing has died.
 		 */
+		void discardSpawnBootstrapPort();
 		void notifyDead();
 		bool isDead() const;
 

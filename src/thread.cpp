@@ -2120,8 +2120,24 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
 	__builtin_unreachable();
 };
 
+dtape_spawn_bootstrap_port_t* DarlingServer::Thread::_takeSpawnBootstrapPortLocked() {
+	auto* port = _spawnBootstrap ? _spawnBootstrap->port : nullptr;
+	_spawnBootstrap.reset();
+	return port;
+};
+
+void DarlingServer::Thread::discardSpawnBootstrapPort() {
+	dtape_spawn_bootstrap_port_t* pending;
+	{
+		std::unique_lock lock(_rwlock);
+		pending = _takeSpawnBootstrapPortLocked();
+	}
+	dtape_spawn_bootstrap_release(pending);
+};
+
 void DarlingServer::Thread::notifyDead() {
 	bool canRelease = false;
+	dtape_spawn_bootstrap_port_t* spawnBootstrap;
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -2131,6 +2147,7 @@ void DarlingServer::Thread::notifyDead() {
 
 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
 		_dead = true;
+		spawnBootstrap = _takeSpawnBootstrapPortLocked();
 
 		// the thread's TSD may be unmapped from now on
 		_cancelMarkedAddress = 0;
@@ -2147,8 +2164,9 @@ void DarlingServer::Thread::notifyDead() {
 	_selfReference = shared_from_this();
 
 	// S2C calls other threads wait for on this one are never answered now
-	kernelAsync([self = shared_from_this()]() {
+	kernelAsync([self = shared_from_this(), spawnBootstrap]() {
 		self->_s2cWakeForDeath();
+		dtape_spawn_bootstrap_release(spawnBootstrap);
 	});
 
 	dtape_thread_dying(_dtapeThread);

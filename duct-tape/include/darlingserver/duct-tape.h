@@ -56,6 +56,12 @@ typedef void (*dtape_kqchan_mach_port_notification_callback_f)(void* context);
  * An @p nsid value of `0` indicates the task being created is the kernel task.
  */
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
+// These run in a microthread. Copy resolves a send right in the current task and preserves literal null/dead names.
+// Set consumes a real right on success. A null right clears the child's bootstrap port.
+typedef struct ipc_port dtape_spawn_bootstrap_port_t;
+bool dtape_spawn_bootstrap_copy(uint32_t name, dtape_spawn_bootstrap_port_t** port);
+int dtape_spawn_bootstrap_set(dtape_task_t* child, dtape_spawn_bootstrap_port_t* port);
+void dtape_spawn_bootstrap_release(dtape_spawn_bootstrap_port_t* port);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 // arms a new thread with the task-wide debug state (task_set_state), if the task has one
 void dtape_thread_inherit_debug_state(dtape_thread_t* thread);

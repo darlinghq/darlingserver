@@ -1128,6 +1128,22 @@ calls = [
 	('dataless_exec_cancel', [
 		('generation', 'uint64_t'),
 	], []),
+
+	('spawn_bootstrap_prepare', [
+		('ports', 'const uint32_t*', 'uint64_t'),
+		('count', 'uint32_t'),
+	], [
+		('ticket', 'uint64_t'),
+	]),
+
+	('spawn_bootstrap_apply', [
+		('parent_tid', 'int32_t'),
+		('ticket', 'uint64_t'),
+	], []),
+
+	('spawn_bootstrap_cancel', [
+		('ticket', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

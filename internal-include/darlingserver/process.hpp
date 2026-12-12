@@ -167,6 +167,8 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _parentProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
+		// Only the checked-in fork image can receive a spawn bootstrap action.
+		bool _spawnBootstrapEligible = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
 		// Process-scoped I/O policy, inherited at fork and kept across exec.
