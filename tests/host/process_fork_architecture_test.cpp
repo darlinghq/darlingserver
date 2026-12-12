@@ -87,6 +87,7 @@ namespace DarlingServer {
 		bool _forkParentGone = false;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		std::vector<uint32_t> _groups;
+		bool _materializeDatalessFiles = true;
 		dserver_cs_state_t _csState {};
 		std::shared_ptr<const CodeSigning::Image> _csImage;
 		bool _csMayRegister = false;
@@ -217,13 +218,16 @@ int main(int, char**) {
 	{
 		Process orphan(getpid(), 2, Arch::x86_64, -1, true);
 		CHECK(hasArchitecture(orphan, Arch::x86_64), "a fork child without a known parent keeps the reported architecture");
+		CHECK(orphan._materializeDatalessFiles, "a process without a known parent allows dataless materialization");
 	}
 
 	registry.m[getppid()] = std::make_shared<Process>(getppid(), 1, Arch::ARM64, -1, false);
+	registry.m[getppid()]->_materializeDatalessFiles = false;
 
 	Process child(getpid(), 2, Arch::x86_64, -1, true);
 	CHECK(child._parentProcess.lock() == registry.m[getppid()], "the parent is found through PPid");
 	CHECK(hasArchitecture(child, Arch::ARM64), "a fork child's task takes its parent's architecture, not the reported one");
+	CHECK(!child._materializeDatalessFiles, "a fork child inherits the parent's dataless materialization policy");
 
 	Process execd(getpid(), 2, Arch::x86_64, -1, false);
 	CHECK(hasArchitecture(execd, Arch::x86_64), "a process that is no fork child keeps the reported architecture");
