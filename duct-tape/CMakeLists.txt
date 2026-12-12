@@ -295,6 +295,11 @@ add_library(darlingserver_duct_tape STATIC
 	src/mach_sq.c
 	../sq/mach-sq.c
 
+	# XNU's sysctl core: the tree, the handlers and the registration that IOKit
+	# and the BSD code register their nodes with
+	src/sysctl.c
+	xnu/bsd/kern/kern_newsysctl.c
+
 	xnu/libkern/os/refcnt.c
 	xnu/libkern/gen/OSAtomicOperations.c
 	xnu/libkern/c++/priority_queue.cpp
