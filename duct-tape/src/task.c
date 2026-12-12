@@ -583,6 +583,33 @@ int pid_from_task(task_t xtask) {
 	return task->saved_pid;
 };
 
+uint64_t get_task_uniqueid(task_t task) {
+	const struct proc* proc = task->bsd_info;
+	return proc ? proc->p_uniqueid : UINT64_MAX;
+}
+
+int get_task_version(task_t task) {
+	const struct proc* proc = task->bsd_info;
+	return proc ? proc->p_idversion : INT_MAX;
+}
+
+boolean_t task_is_app(task_t task) {
+	unsigned int type = task->requested_policy.trp_apptype;
+	return type == TASK_APPTYPE_APP_DEFAULT || type == TASK_APPTYPE_APP_TAL;
+}
+
+bool task_set_ca_client_wi(task_t task, boolean_t set) {
+	task_lock(task);
+	bool available = !(task->t_flags & TF_CA_CLIENT_WI);
+	if (set) {
+		task->t_flags |= TF_CA_CLIENT_WI;
+	} else {
+		task->t_flags &= ~TF_CA_CLIENT_WI;
+	}
+	task_unlock(task);
+	return !set || available;
+}
+
 int proc_get_effective_task_policy(task_t task, int flavor) {
 	dtape_stub();
 	if (flavor == TASK_POLICY_ROLE) {
