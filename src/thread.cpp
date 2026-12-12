@@ -2126,6 +2126,15 @@ dtape_spawn_bootstrap_port_t* DarlingServer::Thread::_takeSpawnBootstrapPortLock
 	return port;
 };
 
+void DarlingServer::Thread::discardSpawnBootstrapPort() {
+	dtape_spawn_bootstrap_port_t* pending;
+	{
+		std::unique_lock lock(_rwlock);
+		pending = _takeSpawnBootstrapPortLocked();
+	}
+	dtape_spawn_bootstrap_release(pending);
+};
+
 void DarlingServer::Thread::notifyDead() {
 	bool canRelease = false;
 	dtape_spawn_bootstrap_port_t* spawnBootstrap;

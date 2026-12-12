@@ -1064,6 +1064,19 @@ calls = [
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
+	('get_process_unique_identifiers', [
+		('pid', 'int32_t'),
+		('uuid', 'void*', 'uint64_t'),
+	], [
+		('unique_id', 'uint64_t'),
+		('parent_unique_id', 'uint64_t'),
+		('pid_version', 'int32_t'),
+	]),
+	# Reads the caller's registered image hashes into a dserver_executable_hashes_t.
+	# Returns -ENOENT if the image has no registered CodeDirectory hash.
+	('cs_get_executable_hashes', [
+		('hashes', 'void*', 'uint64_t'),
+	], []),
 	# The reply payload is a Darwin errno, separate from RPC transport errors.
 	('work_interval_ctl', [
 		('operation', 'uint32_t'),
@@ -1097,6 +1110,24 @@ calls = [
 	], [
 		('signed_end', 'uint64_t'),
 	]),
+
+	('dataless_materialization', [
+		('set', 'bool'),
+		('allow', 'bool'),
+	], [
+		('allowed', 'bool'),
+	]),
+
+	('dataless_exec_checkout', [
+		('exec_listener_pipe', '@fd'),
+		('allow', 'bool'),
+	], [
+		('generation', 'uint64_t'),
+	]),
+
+	('dataless_exec_cancel', [
+		('generation', 'uint64_t'),
+	], []),
 
 	('spawn_bootstrap_prepare', [
 		('ports', 'const uint32_t*', 'uint64_t'),

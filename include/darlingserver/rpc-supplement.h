@@ -139,6 +139,12 @@ enum dserver_kqchan_msgnum {
 	 * memory it registered (with dserver_kqchan_msgnum_mach_port_arm) before the reply.
 	 */
 	dserver_kqchan_msgnum_mach_port_detach,
+
+	/**
+	 * Like mach_port_read, with the same request and reply layouts. A message
+	 * received into the supplied default area is placed at its upper end.
+	 */
+	dserver_kqchan_msgnum_mach_port_read_stack,
 };
 
 typedef enum dserver_kqchan_msgnum dserver_kqchan_msgnum_t;
@@ -666,6 +672,12 @@ typedef struct dserver_platform_identity {
 #define DSERVER_CS_CDHASH_LEN 20
 #define DSERVER_CS_TEAM_ID_MAX 64
 #define DSERVER_CS_IDENTIFIER_MAX 512
+
+// The caller's executable hashes for the initial Darwin apple vector.
+typedef struct dserver_executable_hashes {
+	uint8_t cdhash[DSERVER_CS_CDHASH_LEN];
+	uint8_t boothash[DSERVER_CS_CDHASH_LEN];
+} dserver_executable_hashes_t;
 
 enum dserver_cs_status {
 	// no image has been registered for the process (yet)
