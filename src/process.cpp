@@ -410,15 +410,35 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		// the loader reports the new image's UUID once it has parsed the image
 		_executableUuid = {};
 
-		// destroy the main thread's old S2C semaphores
-		dtape_semaphore_destroy(mainThread->_s2cPerformSempahore);
-		mainThread->_s2cPerformSempahore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cReplySempahore);
-		mainThread->_s2cReplySempahore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cInterruptEnterSemaphore);
-		mainThread->_s2cInterruptEnterSemaphore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cInterruptExitSemaphore);
-		mainThread->_s2cInterruptExitSemaphore = nullptr;
+		// Detach the main thread's old S2C semaphores. Its death wake takes the pointers under this lock
+		// (`Thread::_s2cWakeForDeath()`), so they go under the same one; a wake or a call that still has the thread
+		// pinned (`Thread::_s2cPin()`) may signal them until it unpins, so destroy them only when nothing has the
+		// thread pinned -- otherwise the last unpin does it (`Thread::_s2cUnpin()`).
+		{
+			std::vector<dtape_semaphore_t*> detached;
+			bool pinned = false;
+			{
+				std::unique_lock threadLock(mainThread->_rwlock);
+				detached = { mainThread->_s2cPerformSempahore, mainThread->_s2cReplySempahore,
+					mainThread->_s2cInterruptEnterSemaphore, mainThread->_s2cInterruptExitSemaphore };
+				mainThread->_s2cPerformSempahore = nullptr;
+				mainThread->_s2cReplySempahore = nullptr;
+				mainThread->_s2cInterruptEnterSemaphore = nullptr;
+				mainThread->_s2cInterruptExitSemaphore = nullptr;
+				pinned = mainThread->_s2cPins > 0;
+				if (pinned) {
+					mainThread->_s2cDetachedSemaphores.insert(mainThread->_s2cDetachedSemaphores.end(),
+						detached.begin(), detached.end());
+				}
+			}
+			if (!pinned) {
+				for (auto semaphore: detached) {
+					if (semaphore) {
+						dtape_semaphore_destroy(semaphore);
+					}
+				}
+			}
+		}
 
 		// destroy the fork-wait semaphore
 		dtape_semaphore_destroy(_dtapeForkWaitSemaphore);
@@ -436,11 +456,14 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		// create a new fork-wait semaphore for the new task
 		_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
 
-		// create new S2C semaphores for the main thread
-		mainThread->_s2cPerformSempahore = dtape_semaphore_create(_dtapeTask, 1);
-		mainThread->_s2cReplySempahore = dtape_semaphore_create(_dtapeTask, 0);
-		mainThread->_s2cInterruptEnterSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-		mainThread->_s2cInterruptExitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
+		// create new S2C semaphores for the main thread, under the same lock its death wake reads them under
+		{
+			std::unique_lock threadLock(mainThread->_rwlock);
+			mainThread->_s2cPerformSempahore = dtape_semaphore_create(_dtapeTask, 1);
+			mainThread->_s2cReplySempahore = dtape_semaphore_create(_dtapeTask, 0);
+			mainThread->_s2cInterruptEnterSemaphore = dtape_semaphore_create(_dtapeTask, 0);
+			mainThread->_s2cInterruptExitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
+		}
 
 		// calls in flight or abandoned belonged to the old image; the new image starts with no S2C history
 		{
