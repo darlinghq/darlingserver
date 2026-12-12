@@ -23,6 +23,8 @@
 #include <sys/uio.h>
 #include <cstddef>
 #include <atomic>
+#include <array>
+#include <optional>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/duct-tape.h>
@@ -44,6 +46,8 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 
 static DarlingServer::Log callLog("calls");
 
@@ -2161,6 +2165,52 @@ void DarlingServer::Call::CsGetState::processCall() {
 		}
 	} else {
 		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+// XNU's executable boothash binds the selected CodeDirectory to a boot session.
+static int executableHashes(const dserver_cs_state_t& state, dserver_executable_hashes_t& hashes) {
+	// Permissive signature reporting can mark an image valid before it has a CodeDirectory.
+	if (state.status != dserver_cs_status_valid || state.hash_type == 0) {
+		return -ENOENT;
+	}
+
+	// A darlingserver instance serves one boot of the prefix. Keep a random key
+	// for its lifetime so that the same executable sees a stable value across execs.
+	using BootKey = std::array<unsigned char, 32>;
+	static const auto bootKey = []() -> std::optional<BootKey> {
+		BootKey key;
+		if (RAND_bytes(key.data(), key.size()) != 1) {
+			return std::nullopt;
+		}
+		return key;
+	}();
+
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int digestSize = 0;
+	if (!bootKey || !HMAC(EVP_sha256(), bootKey->data(), bootKey->size(), state.cdhash, sizeof(state.cdhash),
+	          digest, &digestSize) || digestSize < sizeof(hashes.boothash)) {
+		return -EIO;
+	}
+
+	memcpy(hashes.cdhash, state.cdhash, sizeof(hashes.cdhash));
+	memcpy(hashes.boothash, digest, sizeof(hashes.boothash));
+	return 0;
+};
+
+void DarlingServer::Call::CsGetExecutableHashes::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			dserver_executable_hashes_t hashes;
+			code = executableHashes(process->codeSigningState(), hashes);
+			if (code == 0 && !process->writeMemory(_body.hashes, &hashes, sizeof(hashes), &code)) {
+				code = -code;
+			}
+		}
 	}
 
 	_sendReply(code);

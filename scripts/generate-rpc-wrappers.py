@@ -1064,6 +1064,11 @@ calls = [
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
+	# Reads the caller's registered image hashes into a dserver_executable_hashes_t.
+	# Returns -ENOENT if the image has no registered CodeDirectory hash.
+	('cs_get_executable_hashes', [
+		('hashes', 'void*', 'uint64_t'),
+	], []),
 	# The reply payload is a Darwin errno, separate from RPC transport errors.
 	('work_interval_ctl', [
 		('operation', 'uint32_t'),
