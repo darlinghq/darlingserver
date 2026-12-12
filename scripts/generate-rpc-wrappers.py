@@ -1064,6 +1064,40 @@ calls = [
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
+	# The reply payload is a Darwin errno, separate from RPC transport errors.
+	('work_interval_ctl', [
+		('operation', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('argument', 'void*', 'uint64_t'),
+		('length', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
+
+	# Instance reports carry the phase and workload complexity separately
+	# from the fixed ABI of the legacy work_interval_ctl notification.
+	('work_interval_instance', [
+		('phase', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('start', 'uint64_t'),
+		('deadline', 'uint64_t'),
+		('finish', 'uint64_t'),
+		('complexity', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
+
+	# F_ADDFILESIGS_FOR_DYLD_SIM validates an Apple software signature independently of the
+	# caller's ordinary code-signing policy and returns the signed end within the slice.
+	('cs_verify_simulator_loader', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+		('signature_offset', 'uint64_t'),
+		('signature_size', 'uint64_t'),
+	], [
+		('signed_end', 'uint64_t'),
+	]),
+
 	('dataless_materialization', [
 		('set', 'bool'),
 		('allow', 'bool'),

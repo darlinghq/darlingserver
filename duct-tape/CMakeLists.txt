@@ -325,6 +325,8 @@ add_library(darlingserver_duct_tape STATIC
 	xnu/osfmk/kern/task_ident.c
 	xnu/osfmk/kern/ledger.c
 	xnu/osfmk/bank/bank.c
+	xnu/osfmk/kern/work_interval.c
+	src/work_interval.c
 
 	xnu/osfmk/ipc/ipc_entry.c
 	xnu/osfmk/ipc/ipc_hash.c
