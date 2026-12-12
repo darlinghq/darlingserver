@@ -133,6 +133,8 @@ void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task)
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
 void dtape_task_set_executable_path(dtape_task_t* task, const char* path);
 void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]);
+void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
+	uint64_t* parent_unique_id, int32_t* pid_version);
 bool dtape_task_try_resume(dtape_task_t* task);
 /**
  * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.

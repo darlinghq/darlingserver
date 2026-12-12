@@ -1742,6 +1742,41 @@ void DarlingServer::Call::GetExecutableUuid::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::GetProcessUniqueIdentifiers::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target) {
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+
+	auto& process = **target;
+	std::shared_lock lock(process._rwlock);
+	if (!process._dtapeTask) {
+		lock.unlock();
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+	uint64_t uniqueId, parentUniqueId;
+	int32_t pidVersion;
+	dtape_task_get_proc_identifiers(process._dtapeTask, &uniqueId, &parentUniqueId, &pidVersion);
+	auto uuid = process._executableUuid;
+	lock.unlock();
+
+	int error;
+	if (!caller->writeMemory((uintptr_t)_body.uuid, uuid.data(), uuid.size(), &error)) {
+		_sendReply(-error, 0, 0, 0);
+		return;
+	}
+	_sendReply(0, uniqueId, parentUniqueId, pidVersion);
+}
+
 void DarlingServer::Call::GetExecutablePath::processCall() {
 	int code = 0;
 	uint64_t fullLength;

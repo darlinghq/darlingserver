@@ -1063,6 +1063,15 @@ calls = [
 		('rcv_auxiliary_size', 'uint32_t'),
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	('get_process_unique_identifiers', [
+		('pid', 'int32_t'),
+		('uuid', 'void*', 'uint64_t'),
+	], [
+		('unique_id', 'uint64_t'),
+		('parent_unique_id', 'uint64_t'),
+		('pid_version', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

@@ -350,6 +350,14 @@ uint64_t proc_uniqueid(proc_t proc) {
 	return proc->p_uniqueid;
 }
 
+void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
+	uint64_t* parent_unique_id, int32_t* pid_version) {
+	proc_t proc = task->bsd_proc;
+	*unique_id = proc_uniqueid(proc);
+	*parent_unique_id = proc->p_puniqueid;
+	*pid_version = proc_pidversion(proc);
+}
+
 uint32_t proc_persona_id(proc_t proc) {
 	return persona_id_from_proc(proc);
 }
