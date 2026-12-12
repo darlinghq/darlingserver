@@ -61,7 +61,11 @@ typedef struct {
 #define LCK_SPIN_TAG_DESTROYED          0x00002007      /* lock marked as Destroyed */
 
 #else /* MACH_KERNEL_PRIVATE */
-#ifdef  KERNEL_PRIVATE
+#ifdef __DARLING__
+// darlingserver implements the kernel's locks itself; code outside osfmk (libkern, IOKit) embeds them
+// in its own structures, so it must see the same types (and sizes) as osfmk
+#include <darlingserver/duct-tape/locks.h>
+#elif defined(KERNEL_PRIVATE)
 typedef struct {
 	unsigned long    opaque[10];
 } lck_spin_t;
@@ -178,7 +182,14 @@ typedef struct _lck_mtx_ext_ {
 #define LCK_EVENT_TO_MUTEX(event) ((lck_mtx_t *)(uintptr_t)(((unsigned int *)(event)) - ((sizeof(lck_mtx_t)-1)/sizeof(unsigned int))))
 
 #else /* MACH_KERNEL_PRIVATE */
-#ifdef  XNU_KERNEL_PRIVATE
+#ifdef __DARLING__
+// lck_mtx_t comes from darlingserver/duct-tape/locks.h (see lck_spin_t above); the extended form only
+// needs to be at least as large as osfmk's
+typedef struct {
+	lck_mtx_t               lck_mtx;
+	unsigned long           opaque[10];
+} lck_mtx_ext_t;
+#elif defined(XNU_KERNEL_PRIVATE)
 typedef struct {
 	unsigned long           opaque[2];
 } lck_mtx_t;

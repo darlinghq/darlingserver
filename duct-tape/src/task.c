@@ -245,6 +245,9 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 
 	queue_init(&task->xnu_task.semaphore_list);
 
+	// IOKit keeps the user clients a task owns here
+	queue_init(&task->xnu_task.io_user_clients);
+
 	ipc_task_init(&task->xnu_task, parent_task ? &parent_task->xnu_task : NULL);
 
 	if (parent_task) {

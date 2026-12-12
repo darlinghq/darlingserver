@@ -1,7 +1,11 @@
 project(darlingserver-duct-tape)
 
+add_subdirectory(crypto)
+
 include_directories(
 	defines
+	# darlingserver's own versions of kernel interfaces (random numbers, digests)
+	kpi-include
 	xnu/osfmk
 	xnu/bsd
 	xnu/libkern
@@ -118,6 +122,8 @@ add_compile_definitions(
 	KERNEL_USER=1
 	MACH_NOTIFY_SEND_POSSIBLE_EXPECTED
 	XNU_TARGET_OS_OSX=1
+	# the kernel includes IOKit (XNU's config/MASTER always enables it)
+	IOKIT
 
 	_CLOCK_T=1
 	NO_KDEBUG=1
@@ -272,6 +278,9 @@ add_custom_target(kernel_mig_generate
 		${CMAKE_CURRENT_BINARY_DIR}/xnu/osfmk/UserNotification/UNDReplyServer.c
 )
 
+# libkern C++ and IOKit, built with their own configuration
+add_subdirectory(iokit)
+
 add_library(darlingserver_duct_tape STATIC
 	src/init.c
 	src/misc.c
@@ -294,6 +303,11 @@ add_library(darlingserver_duct_tape STATIC
 	src/csr.c
 	src/mach_sq.c
 	../sq/mach-sq.c
+
+	# XNU's sysctl core: the tree, the handlers and the registration that IOKit
+	# and the BSD code register their nodes with
+	src/sysctl.c
+	xnu/bsd/kern/kern_newsysctl.c
 
 	xnu/libkern/os/refcnt.c
 	xnu/libkern/gen/OSAtomicOperations.c
@@ -349,7 +363,13 @@ add_library(darlingserver_duct_tape STATIC
 
 	$<IF:$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},aarch64>,src/rtclock_arm64.c,xnu/osfmk/i386/rtclock.c>
 
-	xnu/osfmk/prng/prng_random.c
+	src/random.c
+
+	src/iokit_support.c
+	xnu/osfmk/device/device_init.c
+	xnu/osfmk/device/iokit_rpc.c
+	xnu/libkern/uuid/uuid.c
+	xnu/pexpert/gen/device_tree.c
 
 	xnu/osfmk/vm/vm32_user.c
 
@@ -409,4 +429,10 @@ add_dependencies(darlingserver_duct_tape
 
 target_link_libraries(darlingserver_duct_tape PUBLIC
 	libsimple_darlingserver
+)
+
+# private, so that the host include directories of its dependencies do not reach XNU code
+target_link_libraries(darlingserver_duct_tape PRIVATE
+	darlingserver_crypto
+	darlingserver_iokit
 )

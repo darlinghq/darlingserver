@@ -137,6 +137,30 @@ bool dtape_task_try_resume(dtape_task_t* task);
 /**
  * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
  * Returns true at most once per stop and sets *bsd_signal_number to the signal.
+ * What darlingserver knows about the machine it runs on; it plays the role of the booter for IOKit.
+ */
+typedef struct dtape_platform_info {
+	/** The platform's model name (the device tree root's "model" and "compatible"). */
+	const char* model;
+
+	/** Whether `system_id` is known. */
+	bool has_system_id;
+
+	/** The SMBIOS system UUID, from which IOKit derives the platform UUID (IOPlatformUUID). */
+	uint8_t system_id[16];
+} dtape_platform_info_t;
+
+/**
+ * Builds the IORegistry for the given platform and starts IOKit matching.
+ *
+ * Must be called once, in a microthread, after dtape_init_in_thread().
+ */
+void dtape_iokit_start(const dtape_platform_info_t* info);
+
+/**
+ * Looks up a live process by its PID.
+ *
+ * Returns NULL if no such process is currently tracked.
  */
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
 
