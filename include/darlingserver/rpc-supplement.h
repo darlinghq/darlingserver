@@ -139,6 +139,12 @@ enum dserver_kqchan_msgnum {
 	 * memory it registered (with dserver_kqchan_msgnum_mach_port_arm) before the reply.
 	 */
 	dserver_kqchan_msgnum_mach_port_detach,
+
+	/**
+	 * Like mach_port_read, with the same request and reply layouts. A message
+	 * received into the supplied default area is placed at its upper end.
+	 */
+	dserver_kqchan_msgnum_mach_port_read_stack,
 };
 
 typedef enum dserver_kqchan_msgnum dserver_kqchan_msgnum_t;
