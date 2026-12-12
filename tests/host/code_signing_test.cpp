@@ -707,6 +707,82 @@ static void testPageSize() {
 	CHECK(verifyFixture("unsigned").pageSizeLog2 == 0, "unsigned: no hash page size");
 }
 
+static void testSharedCacheSignature() {
+	constexpr size_t signedSize = 4096;
+	constexpr size_t cdOffset = 20;
+	constexpr char identifier[] = "test.cache";
+	constexpr size_t identOffset = offsetof(CS_CodeDirectory, scatterOffset);
+	constexpr size_t hashOffset = identOffset + sizeof(identifier);
+	constexpr size_t hashSize = 32;
+	constexpr size_t signatureSize = cdOffset + hashOffset + hashSize;
+	std::vector<uint8_t> cache(signedSize + signatureSize);
+	memcpy(cache.data(), "dyld_v1  x86_64", 16);
+	auto writeLE = [&](size_t offset, uint64_t value, size_t width) {
+		for (size_t byte = 0; byte < width; ++byte) {
+			cache[offset + byte] = static_cast<uint8_t>(value >> (byte * 8));
+		}
+	};
+	writeLE(16, 56, 4); // mappingOffset
+	writeLE(20, 1, 4);  // mappingCount
+	writeLE(40, signedSize, 8);
+	writeLE(48, signatureSize, 8);
+
+	uint8_t* sig = cache.data() + signedSize;
+	uint8_t* cd = sig + cdOffset;
+	writeBE32(sig, CSMAGIC_EMBEDDED_SIGNATURE);
+	writeBE32(sig + 4, signatureSize);
+	writeBE32(sig + 8, 1);
+	writeBE32(sig + 12, CSSLOT_CODEDIRECTORY);
+	writeBE32(sig + 16, cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, magic), CSMAGIC_CODEDIRECTORY);
+	writeBE32(cd + offsetof(CS_CodeDirectory, length), signatureSize - cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, version), 0x20001);
+	writeBE32(cd + offsetof(CS_CodeDirectory, flags), CS_ADHOC);
+	writeBE32(cd + offsetof(CS_CodeDirectory, hashOffset), hashOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, identOffset), identOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, nCodeSlots), 1);
+	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize);
+	cd[offsetof(CS_CodeDirectory, hashType)] = CS_HASHTYPE_SHA256;
+	cd[offsetof(CS_CodeDirectory, hashSize)] = hashSize;
+	cd[offsetof(CS_CodeDirectory, pageSize)] = 12;
+	memcpy(cd + identOffset, identifier, sizeof(identifier));
+
+	unsigned digestSize = 0;
+	if (EVP_Digest(cache.data(), signedSize, cd + hashOffset, &digestSize, EVP_sha256(), nullptr) != 1
+		|| digestSize != hashSize) {
+		CHECK(false, "make a shared cache fixture hash");
+		return;
+	}
+
+	auto verifyCache = [&](const char* name) {
+		auto path = writeWork(name, cache);
+		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+		auto result = verifySharedCache(fd, 0);
+		close(fd);
+		return result;
+	};
+	auto valid = verifyCache("shared-cache");
+	CHECK(valid && valid->state.status == dserver_cs_status_valid, "valid shared cache signature");
+	CHECK(valid && valid->state.code_limit == signedSize && valid->pageSizeLog2 == 12, "shared cache signature covers all pages up to the signature");
+	CHECK(valid && (valid->state.flags & CS_PLATFORM_BINARY) == 0, "an ad-hoc shared cache is not a trusted platform file");
+	CHECK(verifyPath(writeWork("shared-cache-exec", cache)).state.status == dserver_cs_status_invalid,
+		"shared cache is not a signed Mach-O executable");
+
+	cache[signedSize - 1] ^= 1;
+	auto badPage = verifyCache("shared-cache-bad-page");
+	CHECK(badPage && badPage->state.status == dserver_cs_status_invalid, "reject a changed shared cache page");
+	cache[signedSize - 1] ^= 1;
+
+	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize - 1);
+	auto shortCoverage = verifyCache("shared-cache-short-coverage");
+	CHECK(shortCoverage && shortCoverage->state.status == dserver_cs_status_invalid, "reject a cache with a partially signed range");
+
+	writeLE(40, cache.size() - 8, 8);
+	writeLE(48, 8, 8);
+	auto shortSignature = verifyCache("shared-cache-short-signature");
+	CHECK(shortSignature && shortSignature->state.status == dserver_cs_status_invalid, "reject a truncated cache SuperBlob header");
+}
+
 static void testDarlingFlagLifetime() {
 	const uint32_t all = DSERVER_CS_DENY_ATTACH | DSERVER_CS_TRUST_STORE | DSERVER_CS_SANDBOXED;
 	CHECK(darlingFlagsKeptAcrossExec(all) == (DSERVER_CS_DENY_ATTACH | DSERVER_CS_SANDBOXED), "exec: deny-attach and the sandbox are kept, the old image's trust store bit is not");
@@ -773,6 +849,7 @@ int main(int argc, char** argv) {
 	testLibraryValidation();
 	testFlagRules();
 	testPageSize();
+	testSharedCacheSignature();
 	testDarlingFlagLifetime();
 	testSimulatorLoaderSignature();
 
