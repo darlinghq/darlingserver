@@ -1,5 +1,4 @@
 // Copyright (C) 2026 Lubos Dolezel
-#define PRIVATE 1
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <stdint.h>
@@ -7,7 +6,7 @@
 #include <sys/event.h>
 #include <unistd.h>
 
-struct kevent_qos_s {
+struct test_kevent_qos {
     uint64_t ident;
     int16_t filter;
     uint16_t flags;
@@ -19,8 +18,8 @@ struct kevent_qos_s {
     uint64_t ext[4];
 };
 
-typedef int (*qos_syscall)(int, const struct kevent_qos_s *, int,
-    struct kevent_qos_s *, int, void *, size_t *, unsigned int);
+typedef int (*qos_syscall)(int, const struct test_kevent_qos *, int,
+    struct test_kevent_qos *, int, void *, size_t *, unsigned int);
 
 struct port_message {
     mach_msg_header_t header;
@@ -51,7 +50,7 @@ int main(void)
         struct port_message message;
         unsigned char bytes[256];
     } received = {0};
-    struct kevent_qos_s change = {
+    struct test_kevent_qos change = {
         .ident = queue_port,
         .filter = EVFILT_MACHPORT,
         .flags = EV_ADD | EV_ONESHOT,
@@ -80,7 +79,7 @@ int main(void)
     fflush(stdout);
     if (result != MACH_MSG_SUCCESS)
         return 6;
-    struct kevent_qos_s event = {0};
+    struct test_kevent_qos event = {0};
     int count = kevent_qos(kq, NULL, 0, &event, 1, NULL, NULL, 0);
     printf("complex receive events=%d result=%#x descriptor=%#x\n", count,
         event.fflags, received.message.port.name);
