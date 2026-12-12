@@ -13,6 +13,8 @@
 #include <kern/policy_internal.h>
 #include <kern/ledger.h>
 #include <bank/bank_internal.h>
+#include <kern/sched_urgency.h>
+#include <kern/work_interval.h>
 #include <mach/thread_act.h>
 #if defined(__aarch64__)
 #include <mach/arm/thread_status.h>
@@ -187,6 +189,7 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	dtape_psynch_thread_destroy(thread);
 	dtape_thread_release_kept_descriptor(thread);
 	dtape_thread_abandon_pending_receive(thread);
+	dtape_work_interval_thread_dispose(&thread->xnu_thread);
 
 	// this next section uses code adapted from XNU's thread_deallocate_complete() in osfmk/kern/thread.c
 
@@ -1066,6 +1069,27 @@ thread_t current_thread(void) {
 	dtape_thread_t* thread = dtape_hooks->current_thread();
 	return thread ? &thread->xnu_thread : NULL;
 };
+
+thread_urgency_t thread_get_urgency(thread_t thread, uint64_t* period, uint64_t* deadline) {
+	thread_urgency_t urgency = THREAD_URGENCY_NONE;
+	if (thread && !(thread->state & TH_IDLE)) {
+		urgency = thread->sched_mode == TH_MODE_REALTIME ? THREAD_URGENCY_REAL_TIME : THREAD_URGENCY_NORMAL;
+	}
+	if (period) {
+		*period = urgency == THREAD_URGENCY_REAL_TIME ? thread->realtime.period : 0;
+	}
+	if (deadline) {
+		*deadline = urgency == THREAD_URGENCY_REAL_TIME ? thread->realtime.deadline : 0;
+	}
+	return urgency;
+}
+
+// Like XNU's Intel machine hook, there is no hardware performance
+// controller to notify here. Membership and ownership are tracked by XNU.
+void machine_work_interval_notify(thread_t thread, struct kern_work_interval_args* args) {
+	(void)thread;
+	(void)args;
+}
 
 void (thread_reference)(thread_t thread) {
 	os_ref_retain(&thread->ref_count);
