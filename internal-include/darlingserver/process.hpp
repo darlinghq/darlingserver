@@ -356,6 +356,7 @@ namespace DarlingServer {
 		 * The image the process registered, if a signed one was.
 		 */
 		std::shared_ptr<const CodeSigning::Image> codeSigningImage() const;
+	bool codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const;
 
 		/**
 		 * Records the image the process starts from.

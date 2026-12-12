@@ -2467,6 +2467,25 @@ void DarlingServer::Call::CsGetExecutableHashes::processCall() {
 	_sendReply(code);
 };
 
+static int copyCodeSigningEntitlements(const std::shared_ptr<DarlingServer::Process>& caller,
+		const std::shared_ptr<const DarlingServer::CodeSigning::Image>& image,
+		bool der, uintptr_t buffer, uint64_t size, uint64_t& length) {
+	if (!image) {
+		return 0;
+	}
+
+	const auto& blob = der ? image->derEntitlements : image->entitlements;
+	length = blob.size();
+	if (length > size) {
+		return -ERANGE;
+	}
+	int code = 0;
+	if (length > 0 && !caller->writeMemory(buffer, blob.data(), blob.size(), &code)) {
+		return -code;
+	}
+	return 0;
+};
+
 void DarlingServer::Call::CsCopyEntitlements::processCall() {
 	int code = 0;
 	uint64_t length = 0;
@@ -2476,22 +2495,37 @@ void DarlingServer::Call::CsCopyEntitlements::processCall() {
 			std::shared_ptr<Process> target;
 
 			if ((code = lookUpCodeSigningTarget(process, _body.pid, false, target)) == 0) {
-				if (auto image = target->codeSigningImage()) {
-					const auto& blob = _body.der ? image->derEntitlements : image->entitlements;
-					length = blob.size();
-
-					if (length > _body.buffer_size) {
-						code = -ERANGE;
-					} else if (length > 0 && !process->writeMemory(_body.buffer, blob.data(), blob.size(), &code)) {
-						code = -code;
-					}
-				}
+				code = copyCodeSigningEntitlements(process, target->codeSigningImage(), _body.der,
+					_body.buffer, _body.buffer_size, length);
 			}
 		} else {
 			code = -ESRCH;
 		}
 	} else {
 		code = -ESRCH;
+	}
+
+	_sendReply(code, length);
+};
+
+void DarlingServer::Call::CsCopyEntitlementsByAudit::processCall() {
+	int code = -ESRCH;
+	uint64_t length = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::shared_ptr<Process> target;
+			code = lookUpCodeSigningTarget(process, _body.pid, false, target);
+			if (code == 0) {
+				std::shared_ptr<const CodeSigning::Image> image;
+				if (target->codeSigningImageForAuditVersion(_body.pidversion, image)) {
+					code = copyCodeSigningEntitlements(process, image, _body.der,
+						_body.buffer, _body.buffer_size, length);
+				} else {
+					code = -ESRCH;
+				}
+			}
+		}
 	}
 
 	_sendReply(code, length);
