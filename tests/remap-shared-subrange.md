@@ -17,3 +17,5 @@ tests/remap-shared-subrange.sh <rev>    # memory.c at <rev>
   preserve the original shared object at a nonzero offset, share the anonymous
   second page, and preserve each page's protection.
 - A hole in the source must fail before a fixed destination is replaced.
+- Failure to place the second piece of an anywhere remap must unmap the full
+  reservation, preserve the source, and leave the destination result untouched.

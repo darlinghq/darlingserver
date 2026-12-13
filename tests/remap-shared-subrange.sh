@@ -140,6 +140,8 @@ static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor_create(uint6
 /* The "task" is this process: its memory is accessed directly. */
 /* Where the next "anywhere" mapping goes, if set: lets the test place it the way Linux places it in a guest. */
 static uintptr_t next_anywhere;
+static bool fail_second_piece;
+static uintptr_t remap_reservation;
 static bool hook_region_info(void* ctx, uintptr_t address, dtape_memory_region_info_t* info) {
     (void)ctx;
     FILE* maps = fopen("/proc/self/maps", "r");
@@ -165,6 +167,11 @@ static bool hook_region_info(void* ctx, uintptr_t address, dtape_memory_region_i
 }
 static uintptr_t hook_map_file(void* ctx, int fd, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
     (void)ctx;
+    if (fail_second_piece && address == remap_reservation + page_size()) {
+        dtape_memory_region_info_t first_piece;
+        CHECK(remap_reservation && hook_region_info(NULL, remap_reservation, &first_piece) && first_piece.shared);
+        return 0;
+    }
     if (!(flags & dtape_memory_flag_fixed) && next_anywhere) {
         address = next_anywhere;
         flags |= dtape_memory_flag_fixed;
@@ -197,6 +204,8 @@ static kern_return_t mach_vm_map_external(vm_map_t map, mach_vm_offset_t* addres
     if (allocated == MAP_FAILED)
         return KERN_NO_SPACE;
     *address = (uintptr_t)allocated;
+    if (fail_second_piece && (flags & VM_FLAGS_ANYWHERE))
+        remap_reservation = *address;
     return KERN_SUCCESS;
 }
 static vm_prot_t dtape_prot_from_region(int prot) { return prot; }
@@ -296,6 +305,17 @@ int main(void) {
     CHECK(hook_region_info(NULL, alias, &region) && region.protection == VM_PROT_READ);
     CHECK(hook_region_info(NULL, alias + ps, &region) && region.protection == (VM_PROT_READ | VM_PROT_WRITE));
     puts("PASS: growing a shared range preserves both objects, the nonzero file offset, and page protections");
+
+    size_t entries_before_failure = map.shared_entries.count;
+    fail_second_piece = true;
+    mach_vm_offset_t failed;
+    CHECK(remap(&map, &failed, 2 * ps, (uintptr_t)grown) == KERN_FAILURE);
+    fail_second_piece = false;
+    CHECK(failed == 0 && remap_reservation != 0 && map.shared_entries.count == entries_before_failure);
+    CHECK(!hook_region_info(NULL, remap_reservation, &region));
+    CHECK(!hook_region_info(NULL, remap_reservation + ps, &region));
+    CHECK(grown_bytes[0] == 'd' && grown_bytes[ps] == 'f');
+    puts("PASS: an anywhere remap removes the destination after partial placement fails");
 
     CHECK(munmap(grown + ps, ps) == 0);
     mach_vm_offset_t unchanged = alias;
