@@ -19,6 +19,7 @@
 
 #define _GNU_SOURCE 1
 #include <darlingserver/launch-requirement.h>
+#include <signal.h>
 #include <darlingserver/call.hpp>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
