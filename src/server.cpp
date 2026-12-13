@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/code-signing.hpp>
@@ -251,6 +252,10 @@ struct DTapeHooks {
 		return static_cast<DarlingServer::Thread*>(thread_context)->eternalID();
 	};
 
+	static int dtape_hook_thread_set_hw_breakpoints(void* thread_context, const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]) {
+		return static_cast<DarlingServer::Thread*>(thread_context)->setHardwareBreakpoints(breakpoints);
+	};
+
 	static void dtape_hook_current_thread_interrupt_disable(void) {
 		DarlingServer::Thread::interruptDisable();
 	};
@@ -450,7 +455,12 @@ struct DTapeHooks {
 	};
 
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
-		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		// a dead process has no regions; getNextRegion()'s ESRCH must not be thrown through the duct-tape's C code
+		try {
+			return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		} catch (...) {
+			return 0;
+		}
 	};
 
 	static bool dtape_hook_task_get_region_residency(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages) {
@@ -461,12 +471,12 @@ struct DTapeHooks {
 		}
 	};
 
-	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
+	static int dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable) {
 		try {
-			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection);
-			return true;
-		} catch (std::system_error e) {
-			return false;
+			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection, keep_executable);
+			return 0;
+		} catch (const std::system_error& e) {
+			return e.code().value() ? e.code().value() : EIO;
 		}
 	};
 
@@ -582,6 +592,7 @@ struct DTapeHooks {
 		.thread_send_signal = dtape_hook_thread_send_signal,
 		.thread_context_dispose = dtape_hook_thread_context_dispose,
 		.thread_eternal_id = dtape_hook_thread_eternal_id,
+		.thread_set_hw_breakpoints = dtape_hook_thread_set_hw_breakpoints,
 
 		.current_thread_interrupt_disable = dtape_hook_current_thread_interrupt_disable,
 		.current_thread_interrupt_enable = dtape_hook_current_thread_interrupt_enable,
@@ -718,7 +729,91 @@ DarlingServer::Server::~Server() {
 	unlink(_socketPath.c_str());
 };
 
+static uint64_t monotonicNs() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+};
+
+#ifndef DSERVER_SPIN_US_DEFAULT
+	#define DSERVER_SPIN_US_DEFAULT 20
+#endif
+
+// the gap that enters the moving average is capped at this many spin windows, so one long pause does not keep the
+// server from looking for long once calls come close together again
+static constexpr uint64_t spinGapCapWindows = 4;
+// how many looks in a row may find no call before the server stops looking
+static constexpr unsigned int spinMissLimit = 8;
+// how many calls in a row must come within the spin window before a server that stopped looking starts again
+static constexpr unsigned int spinCloseCallsToResume = 4;
+
+// a hint to the CPU that this is a spin-wait loop (gives a sibling hardware thread most of the core)
+static inline void spinHint() {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+};
+
+void DarlingServer::Server::_noteCallForSpin(uint64_t arrivalNs) {
+	const uint64_t gap = arrivalNs - _lastCallNs;
+	const uint64_t cap = _spinNs * spinGapCapWindows;
+	const uint64_t cappedGap = (gap < cap) ? gap : cap;
+
+	// moving average with a weight of 1/4 for the newest gap
+	_gapAverageNs = _gapAverageNs - _gapAverageNs / 4 + cappedGap / 4;
+
+	if (_spinArmed) {
+		// this call came while the server was looking for it
+		_spinMisses = 0;
+	}
+
+	if (gap < _spinNs) {
+		if (_closeCalls < spinCloseCallsToResume) {
+			++_closeCalls;
+		}
+	} else {
+		_closeCalls = 0;
+	}
+
+	if (_spinBackedOff && _closeCalls >= spinCloseCallsToResume) {
+		_spinBackedOff = false;
+		_spinMisses = 0;
+	}
+
+	_lastCallNs = monotonicNs();
+	_spinArmed = !_spinBackedOff && _gapAverageNs < _spinNs;
+};
+
+// a monitor's callback that throws (a kqchan socket's short message, an unknown number, a thread that has gone) would
+// leave the main loop and end the server: the monitor is dropped instead
+void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what) {
+	serverLog.error() << "a monitor's callback threw (" << what << "); the monitor is dropped" << serverLog.endLog;
+	try {
+		removeMonitor(monitor);
+	} catch (const std::exception& e) {
+		// the callback may have closed its descriptor already
+		serverLog.error() << "the monitor could not be removed (" << e.what() << ")" << serverLog.endLog;
+	}
+};
+
 void DarlingServer::Server::start() {
+	{
+		const char* spin = getenv("DSERVER_SPIN_US");
+		unsigned long us = DSERVER_SPIN_US_DEFAULT;
+		if (spin && *spin) {
+			char* end = nullptr;
+			unsigned long v = strtoul(spin, &end, 10);
+			if (end && *end == '\0' && v <= 1000) {
+				us = v;
+			}
+		}
+		_spinNs = us * 1000;
+		// no calls yet: start as after a long pause
+		_gapAverageNs = _spinNs * spinGapCapWindows;
+	}
+
 	Thread::interruptDisable();
 	dtape_init(&DTapeHooks::dtape_hooks);
 	Thread::interruptEnable();
@@ -731,16 +826,20 @@ void DarlingServer::Server::start() {
 
 	while (true) {
 		if (_canRead) {
+			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
 			_canRead = _inbox.receiveMany(_listenerSocket);
 
+			bool gotCall = false;
 			while (auto msg = _inbox.pop()) {
+				gotCall = true;
 				// TODO: this could be done concurrently
 				auto senderPid = msg->pid();
 				std::shared_ptr<DarlingServer::Call> call;
 				try {
 					call = DarlingServer::Call::callFromMessage(std::move(*msg));
 				} catch (const std::exception& e) {
-					serverLog.warning() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
+					static uint64_t dropped = 0;
+					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
 					continue;
 				}
 				if (call) {
@@ -752,6 +851,9 @@ void DarlingServer::Server::start() {
 						_workQueue.push(std::move(thread));
 					}
 				}
+			}
+			if (gotCall && _spinNs) {
+				_noteCallForSpin(arrivalNs);
 			}
 		}
 
@@ -780,7 +882,47 @@ void DarlingServer::Server::start() {
 
 		struct epoll_event events[16];
 
-		int ret = epoll_wait(_epollFD, events, 16, -1);
+		// right after a call that came close to the previous ones, look for the next one without sleeping (see _spinNs)
+		bool spinning = false;
+		if (_spinArmed) {
+			if (monotonicNs() - _lastCallNs < _spinNs) {
+				spinning = true;
+			} else {
+				// the window passed without a call
+				_spinArmed = false;
+				if (++_spinMisses >= spinMissLimit) {
+					_spinBackedOff = true;
+				}
+			}
+		}
+
+		// While the main loop believes the socket is full it waits for an EPOLLOUT edge, which is not promised after
+		// ENOBUFS or ENOMEM, and can be missed when another thread sends the queued replies and the loop is left with
+		// _canWrite false and the eventfd disarmed. A short timer bounds both; it only runs while _canWrite is false.
+		static constexpr int unwritableRetryMs = 10;
+		int sendRetryMs = _outbox.retryTimeoutMs();
+		if (sendRetryMs < 0 && !_canWrite) {
+			sendRetryMs = unwritableRetryMs;
+		}
+
+		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
+
+		if (!spinning && sendRetryMs >= 0) {
+			// retry on every wake-up, not only on a timeout: other events can come more often than the retry time
+			_canWrite = true;
+			if (ret == 0) {
+				continue;
+			}
+		}
+
+		if (ret == 0 && spinning) {
+			// about 0.4 us between looks on x86: fewer syscalls, and the core's other hardware thread (often the
+			// client that will call next) keeps most of its time
+			for (int i = 0; i < 32; i++) {
+				spinHint();
+			}
+			continue;
+		}
 
 		if (ret < 0) {
 			if (errno == EINTR) {
@@ -849,7 +991,13 @@ void DarlingServer::Server::start() {
 					continue;
 				}
 
-				aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				try {
+					aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				} catch (const std::exception& e) {
+					_dropMonitorThatThrew(aliveMonitor, e.what());
+				} catch (...) {
+					_dropMonitorThatThrew(aliveMonitor, "not a std::exception");
+				}
 			}
 		}
 
@@ -900,8 +1048,24 @@ std::string DarlingServer::Server::prefix() const {
 	return _prefix;
 };
 
+// a thread whose work throws (doWork() finding both a pending call and a pending continuation, for one) would end the
+// server, and with it every process: the thread's process is ended instead
+static void workThrew(const std::shared_ptr<DarlingServer::Thread>& thread, const char* what) {
+	auto process = thread->process();
+	serverLog.error() << *thread << ": its work threw (" << what << "); its process is ended" << serverLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
 void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
-	thread->doWork();
+	try {
+		thread->doWork();
+	} catch (const std::exception& e) {
+		workThrew(thread, e.what());
+	} catch (...) {
+		workThrew(thread, "not a std::exception");
+	}
 };
 
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
@@ -1028,6 +1192,22 @@ void DarlingServer::Monitor::disable() {
 	if (epoll_ctl(_server->_epollFD, EPOLL_CTL_MOD, _fd->fd(), &settings) < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to modify descriptor in epoll context");
 	}
+};
+
+void DarlingServer::Monitor::setEvents(Event events) {
+	std::unique_lock lock(_lock);
+	uint32_t mask = static_cast<uint32_t>(events) | (_events & (EPOLLET | EPOLLONESHOT));
+	if (mask == _events)
+		return;
+	if (_server) {
+		struct epoll_event settings{};
+		settings.data.ptr = this;
+		settings.events = mask;
+		if (epoll_ctl(_server->_epollFD, EPOLL_CTL_MOD, _fd->fd(), &settings) < 0)
+			throw std::system_error(errno, std::generic_category(), "Failed to modify descriptor in epoll context");
+	}
+	_events = mask;
+	_userEvents = events;
 };
 
 std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {

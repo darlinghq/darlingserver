@@ -22,16 +22,39 @@ struct dtape_opaque_ksyn_waitq_element {
 	char opaque[64];
 };
 
+// The Mach ARM64 thread and NEON state layouts are guest ABI, even on an
+// x86-64 server. The XNU ARM state headers depend on the build architecture.
+#if __aarch64__
+typedef arm_thread_state64_t dtape_arm64_thread_state_t;
+typedef arm_neon_state64_t dtape_arm64_float_state_t;
+#else
+typedef struct dtape_arm64_thread_state {
+	uint64_t x[29];
+	uint64_t fp, lr, sp, pc;
+	uint32_t cpsr, flags;
+} dtape_arm64_thread_state_t;
+
+typedef struct dtape_arm64_float_state {
+	_Alignas(16) uint64_t q[32][2];
+	uint32_t fpsr, fpcr;
+} dtape_arm64_float_state_t;
+#endif
+
 typedef struct dtape_thread_user_state {
 	LIST_ENTRY(dtape_thread_user_state) link;
 
-#if __x86_64__
-	x86_thread_state_t thread_state;
-	x86_float_state_t float_state;
-#elif __aarch64__
-	arm_unified_thread_state_t thread_state;
-	arm_neon_state64_t float_state;
+	union {
+#if __x86_64__ || __i386__
+		struct {
+			x86_thread_state_t thread_state;
+			x86_float_state_t float_state;
+		};
 #endif
+		struct {
+			dtape_arm64_thread_state_t arm_thread_state;
+			dtape_arm64_float_state_t arm_float_state;
+		};
+	};
 
 	// the exception state of the signal frame, if the guest supplied it
 	bool has_exception_state;
@@ -50,6 +73,7 @@ struct dtape_thread {
 	dtape_thread_user_state_head_t user_states;
 	dtape_thread_user_state_t default_state;
 	bool processing_signal;
+	bool bank_cpu_sample_valid;
 
 	// a mach_msg send to a kernel object that fails only because a server-to-client call it needed was interrupted
 	// is handed back to the sender to be restarted (see ipc_kobject_server()).
@@ -74,6 +98,14 @@ struct dtape_thread {
 	// set by mach_msg_overwrite_trap() for a receive-only call; consumed by mach_msg_receive_results(),
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
+	// Active Mach message vector receive. A vector with only the message
+	// buffer still validates that the queued message has no auxiliary data.
+	struct {
+		bool enabled;
+		uint64_t address;
+		uint32_t capacity;
+		uint32_t required;
+	} receive_auxiliary;
 	// a message this thread had already dequeued when mapping its out-of-line memory was interrupted by a signal.
 	// the restarted receive on the same port or port set (`pending_receive_object`, referenced) gets it
 	struct ipc_kmsg* pending_receive_kmsg;
@@ -121,8 +153,29 @@ struct dtape_thread {
 	const char* uu_wmesg;
 	int uu_flag;
 
+	// the x86 debug state kept per thread as XNU keeps it in the PCB (dr0..dr3, dr6, dr7; dr4/dr5 read as 0), for
+	// both 32-bit and 64-bit tasks; the breakpoints dr7 enables are armed as perf events (see
+	// dtape_thread_set_debug_state()). debug_state_set once one was set: only then does a debug trap update dr6, as
+	// XNU updates it only for a thread with a PCB debug state. Zeroed for a fresh thread.
+	bool debug_state_set;
+	uint64_t debug_state[8];
+
+#if __aarch64__
+	// ARM_DEBUG_STATE64 as XNU keeps it per thread (bvr/bcr, wvr/wcr, mdscr_el1), after XNU's masking of the
+	// registers; the registers it enables are armed as perf events (thread_set_hw_breakpoints hook). All zero for a
+	// thread that has none armed.
+	arm_debug_state64_t arm_debug_state;
+#endif
+
 	struct thread xnu_thread;
 };
+
+// Checks an x86 debug state (dr0..dr7) as XNU checks it before it accepts it, and fixes it up the same way (dr7's
+// reserved bits, dr4 and dr5). is64: for a 64-bit task. Returns false for a state XNU refuses.
+bool dtape_debug_state_validate(uint64_t dr[8], bool is64);
+
+// Sets a thread's debug state, arming the breakpoints it enables. The state must have been validated.
+kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_t dr[8]);
 
 __attribute__((always_inline))
 static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
@@ -131,6 +184,15 @@ static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
 	}
 	return (dtape_thread_t*)((char*)xnu_thread - offsetof(dtape_thread_t, xnu_thread));
 };
+
+static inline bool dtape_receive_auxiliary_too_large(dtape_thread_t* thread, mach_msg_size_t size)
+{
+	if (thread == NULL || !thread->receive_auxiliary.enabled) {
+		return false;
+	}
+	thread->receive_auxiliary.required = size;
+	return size > thread->receive_auxiliary.capacity;
+}
 
 __attribute__((always_inline))
 static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {

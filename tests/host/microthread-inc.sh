@@ -10,6 +10,7 @@ awk '
 ' "$root/src/thread.cpp" > "$out"
 awk '/^static thread_local .*interruptedContinuation =/ { print }' "$root/src/thread.cpp" >> "$out"
 sh "$here/extract-static.sh" "$root/src/thread.cpp" \
+	callThrew \
 	DarlingServer::Thread::currentThread \
 	DarlingServer::Thread::microthreadWorker \
 	DarlingServer::Thread::microthreadContinuation \

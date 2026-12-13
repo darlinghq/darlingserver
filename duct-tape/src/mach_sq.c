@@ -57,6 +57,9 @@
 
 // bounds of the server's loops over words the task can also change
 #define SQ_ATTEMPTS 64
+// a set's selections that come back to be tried again, before the set leaves the mode: each may walk every member's
+// queue, and the task can make every one a retry
+#define SQ_SET_RETRIES 4
 
 typedef struct dtape_sq_slot {
 	struct dtape_sq_region* region;
@@ -1141,6 +1144,7 @@ static int sq_receive_node(dtape_sq_slot_t* slot, ipc_port_t port, const dsq_set
 	dsq_node_t node;
 	uint32_t flags;
 	mach_msg_size_t msize;
+	mach_msg_size_t auxiliary_size = 0;
 	uint32_t seqno;
 	boolean_t too_large;
 	bool taken;
@@ -1159,6 +1163,7 @@ static int sq_receive_node(dtape_sq_slot_t* slot, ipc_port_t port, const dsq_set
 			return SQ_R_LEAVE;
 		}
 		msize = ipc_kmsg_copyout_size(first, thread->map);
+		auxiliary_size = first->ikm_auxiliary_size;
 	} else if ((flags & DSQ_NODE_INLINE) && index < DSQ_TNODES) {
 		msize = node.size;
 	} else {
@@ -1177,7 +1182,9 @@ static int sq_receive_node(dtape_sq_slot_t* slot, ipc_port_t port, const dsq_set
 		return SQ_R_RETRY;
 	}
 
-	too_large = msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size;
+	const bool auxiliary_too_large = dtape_receive_auxiliary_too_large(dtape_thread_for_xnu_thread(thread),
+	    auxiliary_size);
+	too_large = auxiliary_too_large || msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size;
 	if (too_large && (option & MACH_RCV_LARGE)) {
 		// left queued, as ipc_mqueue_select_on_thread() does; the receiver learns the member's name
 		thread->ith_receiver_name = mqueue->imq_receiver_name;
@@ -1211,7 +1218,7 @@ static int sq_receive_node(dtape_sq_slot_t* slot, ipc_port_t port, const dsq_set
 	}
 
 	msize = ipc_kmsg_copyout_size(kmsg, thread->map);
-	too_large = msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size;
+	too_large = auxiliary_too_large || msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size;
 
 	thread->ith_kmsg = kmsg;
 	thread->ith_seqno = seqno;
@@ -1247,6 +1254,7 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
 		goto leave;
 	}
 
+	uint32_t retries = 0;
 	for (uint32_t attempt = 0; attempt < SQ_ATTEMPTS; attempt++) {
 		dsq_set_pick_t pick;
 		dtape_sq_slot_t* member;
@@ -1266,6 +1274,9 @@ static boolean_t sq_set_receive(ipc_mqueue_t mqueue, mach_msg_option_t option, m
 		result = dsq_set_select(&region->view, pslot->index, DSQ_EPOCH_ANY, &pick);
 		if (result == DSQ_RETRY) {
 			dsq_set_exit(&region->view, pslot->index);
+			if (++retries >= SQ_SET_RETRIES) {
+				goto leave;
+			}
 			continue;
 		}
 		if (result == DSQ_EMPTY) {

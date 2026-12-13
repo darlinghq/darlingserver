@@ -37,6 +37,7 @@
 #include <darlingserver/logging.hpp>
 #include <darlingserver/stack-pool.hpp>
 #include <darlingserver/registry.hpp>
+#include <darlingserver/hw-breakpoints.hpp>
 
 #include <ucontext.h>
 
@@ -83,6 +84,15 @@ namespace DarlingServer {
 		std::shared_ptr<Call> _pendingCall;
 		Address _address;
 		mutable std::shared_mutex _rwlock;
+		// Held by the parent thread until its synchronous spawn consumes or cancels the ticket.
+		struct SpawnBootstrap {
+			uint64_t ticket;
+			dtape_spawn_bootstrap_port_t* port;
+			pid_t originPID;
+			FD origin;
+		};
+		std::optional<SpawnBootstrap> _spawnBootstrap;
+		dtape_spawn_bootstrap_port_t* _takeSpawnBootstrapPortLocked();
 		StackPool::Stack _stack;
 		bool _suspended = false;
 		ucontext_t _resumeContext;
@@ -97,6 +107,8 @@ namespace DarlingServer {
 		dtape_thread_t* _dtapeThread;
 		// atomic so that exec can reset it while holding only the process lock
 		std::atomic<uintptr_t> _cancelMarkedAddress = 0;
+		// the hardware breakpoints armed through the debug state (thread_set_state)
+		HardwareBreakpoints::ThreadBreakpoints _hwBreakpoints;
 		std::function<void()> _continuationCallback = nullptr;
 		bool _running = false;
 		bool _terminating = false;
@@ -145,6 +157,11 @@ namespace DarlingServer {
 		bool _handlingInterruptedCall = false;
 		dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
 		dtape_semaphore_t* _s2cInterruptExitSemaphore = nullptr;
+		// S2C calls on this thread (and wake-ups of their waits) under way; the S2C semaphores are not destroyed while
+		// there are any (see `_s2cPin()`); guarded by `_rwlock`
+		size_t _s2cPins = 0;
+		// the thread was released: its S2C semaphores are destroyed when the last pin goes; guarded by `_rwlock`
+		bool _s2cRetired = false;
 		bool _deferReplyForS2C = false;
 		std::optional<Message> _deferredReply = std::nullopt;
 
@@ -170,6 +187,12 @@ namespace DarlingServer {
 		friend struct ::DTapeHooks;
 
 		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength = 0, bool staleMappingReusable = false);
+		std::optional<Message> _s2cPerformPinned(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable);
+		bool _s2cPin(bool evenIfDead);
+		void _s2cUnpin();
+		void _s2cRetire();
+		void _s2cWakeForDeath();
+		bool _s2cFailIfDead(dtape_semaphore_t* wokenFrom, bool holdsPerformToken, int& outErrno);
 		void _s2cNoteStaleMapping(const Message& staleReply, size_t length, bool reusable);
 		void _s2cUndoStaleMappings();
 		uintptr_t _takeReusableStaleMapping(size_t length);
@@ -323,8 +346,21 @@ namespace DarlingServer {
 		void sendSignal(int signal) const;
 
 		/**
+		 * Arms the thread's hardware breakpoints (x86: the debug state's dr0..dr3 and dr7; arm64: the breakpoint and
+		 * watchpoint registers of ARM_DEBUG_STATE64). Returns 0, or a negative errno
+		 * after logging why they could not be armed; the previous ones then stay armed.
+		 */
+		int setHardwareBreakpoints(const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]);
+
+		/**
+		 * Drops the thread's hardware breakpoints, for an exec.
+		 */
+		void clearHardwareBreakpoints();
+
+		/**
 		 * Informs this Thread instance that the thread it was managing has died.
 		 */
+		void discardSpawnBootstrapPort();
 		void notifyDead();
 		bool isDead() const;
 

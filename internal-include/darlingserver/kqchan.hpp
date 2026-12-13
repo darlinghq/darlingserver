@@ -44,6 +44,11 @@ namespace DarlingServer {
 		std::optional<Message> _deferredNotification = std::nullopt;
 		std::mutex _sendingMutex;
 		uint64_t _notificationCount = 0;
+		// one-shot timer that calls _sendQueued() again after ENOBUFS or ENOMEM (see MessageQueue::retryTimeoutMs());
+		// made the first time it is needed, guarded by _sendingMutex
+		std::shared_ptr<FD> _retryTimer;
+		std::shared_ptr<Monitor> _retryMonitor;
+		bool _monitoringStopped = false; // see _stopMonitoring(); guarded by _sendingMutex
 
 		Kqchan(std::shared_ptr<DarlingServer::Process> process);
 
@@ -55,6 +60,17 @@ namespace DarlingServer {
 
 		void _sendNotification();
 		void _sendDeferredNotification();
+
+		/**
+		 * Sends the outbox until it is empty or the socket refuses a message. When the socket refused with ENOBUFS
+		 * or ENOMEM it arms the retry timer: those errors promise no writable event, so without the timer the
+		 * client would wait for ever for what is left in the outbox.
+		 */
+		void _sendQueued();
+		void _armSendRetry(int milliseconds);
+
+		// the peer is gone: stop watching the socket and the retry timer
+		void _stopMonitoring(std::shared_ptr<Monitor> socketMonitor);
 
 	public:
 		virtual ~Kqchan();
@@ -75,6 +91,7 @@ namespace DarlingServer {
 		uint64_t _receiveBufferSize;
 		uint64_t _savedFilterFlags;
 		dtape_kqchan_mach_port_t* _dtapeKqchan = nullptr;
+		std::weak_ptr<MachPort>* _notifyContext = nullptr;
 
 		// inline delivery state (see dserver_kqchan_msgnum_mach_port_arm); guarded by _notificationMutex
 		bool _armed = false; // the client has sent an arm message
@@ -89,7 +106,7 @@ namespace DarlingServer {
 		uint32_t _sequence = 0;
 
 		void _modify(uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags, pid_t nstid);
-		void _read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid);
+		void _read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid, bool stackData);
 		void _arm(uint64_t sharedState, uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid);
 		void _detach();
 

@@ -45,6 +45,9 @@ typedef bool (*dtape_hook_thread_get_stats_f)(void* thread_context, char* name, 
 typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
 typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
 typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
+// arms the thread's hardware breakpoints as given (all DTAPE_HW_BREAKPOINT_COUNT slots, disabled ones included); 0, or a negative errno
+// when they cannot be armed, in which case the previous ones stay armed
+typedef int (*dtape_hook_thread_set_hw_breakpoints_f)(void* thread_context, const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]);
 
 typedef void (*dtape_hook_current_thread_interrupt_disable_f)(void);
 typedef void (*dtape_hook_current_thread_interrupt_enable_f)(void);
@@ -75,7 +78,9 @@ typedef bool (*dtape_hook_fd_identity_f)(int fd, uint64_t* device, uint64_t* ino
 typedef uintptr_t (*dtape_hook_task_get_next_region_f)(void* task_context, uintptr_t address);
 // counts the resident pages of the region that starts at `start_address`: pages only this task maps, and pages shared with other mappings
 typedef bool (*dtape_hook_task_get_region_residency_f)(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages);
-typedef bool (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection);
+// keep_executable: pages that are executable now stay executable (see mach_vm_protect); returns 0 or a Linux errno
+// value (ESRCH: the task's threads are gone)
+typedef int (*dtape_hook_task_change_protection_f)(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable);
 typedef bool (*dtape_hook_task_sync_memory_f)(void* task_context, uintptr_t address, size_t size, int sync_flags);
 typedef void (*dtape_hook_task_context_dispose_f)(void* task_context, dtape_task_t* task);
 typedef dtape_eternal_id_t (*dtape_hook_task_eternal_id_f)(void* thread_context);
@@ -130,6 +135,7 @@ typedef struct dtape_hooks {
 	dtape_hook_thread_send_signal_f thread_send_signal;
 	dtape_hook_thread_context_dispose_f thread_context_dispose;
 	dtape_hook_thread_eternal_id_f thread_eternal_id;
+	dtape_hook_thread_set_hw_breakpoints_f thread_set_hw_breakpoints;
 
 	dtape_hook_current_thread_interrupt_disable_f current_thread_interrupt_disable;
 	dtape_hook_current_thread_interrupt_enable_f current_thread_interrupt_enable;

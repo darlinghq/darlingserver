@@ -49,6 +49,10 @@ struct kern_work_interval_args {
 	uint32_t notify_flags;
 	uint32_t create_flags;
 	uint16_t urgency;
+#ifdef __DARLING__
+	uint32_t phase;
+	uint64_t complexity;
+#endif
 };
 
 struct kern_work_interval_create_args {
@@ -89,6 +93,9 @@ void work_interval_auto_join_demote(thread_t thread);
 #endif /* CONFIG_SCHED_AUTO_JOIN */
 
 extern kern_return_t work_interval_thread_terminate(thread_t thread);
+#ifdef __DARLING__
+extern void dtape_work_interval_thread_dispose(thread_t thread);
+#endif
 #endif /* MACH_KERNEL_PRIVATE */
 
 __END_DECLS

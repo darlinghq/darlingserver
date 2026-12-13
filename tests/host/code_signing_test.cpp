@@ -717,6 +717,44 @@ static void testDarlingFlagLifetime() {
 	CHECK(darlingFlagsInheritedByFork(0) == 0, "fork: nothing is added");
 }
 
+static void testSimulatorLoaderSignature() {
+	uint64_t signedEnd = 0;
+	CHECK(verifySimulatorLoader(-1, 0, 0, 0, signedEnd) == -EBADF, "simulator loader rejects an invalid descriptor");
+
+	for (const char* name : {"adhoc", "cms-signed", "unsigned"}) {
+		Image image = verifyFixture(name);
+		int fd = open((fixtureDir + "/" + name).c_str(), O_RDONLY | O_CLOEXEC);
+		CHECK(fd >= 0 && verifySimulatorLoader(fd, 0, image.signatureOffset, image.signatureSize, signedEnd) == -EPERM,
+			std::string("simulator loader rejects ") + name);
+		close(fd);
+	}
+
+	const char* path = std::getenv("DARLING_IOS_26_5_DYLD_SIM");
+	if (!path)
+		return;
+
+	// iOS 26.5 (23F77) universal runtime, x86_64. The signed end was verified with
+	// F_ADDFILESIGS_FOR_DYLD_SIM on macOS 26.7.3 (25G342).
+	constexpr uint64_t sliceOffset = 16384;
+	constexpr uint64_t signatureOffset = 639920;
+	constexpr uint64_t signatureSize = 23312;
+	Image apple = verifyPath(path, sliceOffset, {}, Checks::SimulatorLoader);
+	CHECK(apple.state.status == dserver_cs_status_valid, "Apple Software Signing: " + apple.error);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	CHECK(verifySimulatorLoader(fd, sliceOffset, signatureOffset, signatureSize, signedEnd) == 0 && signedEnd == 643072,
+		"iOS 26.5 dyld_sim matches the macOS signed end");
+	CHECK(verifySimulatorLoader(fd, sliceOffset, signatureOffset + 1, signatureSize, signedEnd) == -EINVAL,
+		"simulator loader rejects inconsistent signature metadata");
+	close(fd);
+
+	auto tampered = readFile(path);
+	tampered.at(sliceOffset + signatureOffset - 1) ^= 1;
+	fd = open(writeWork("tampered-simulator-loader", tampered).c_str(), O_RDONLY | O_CLOEXEC);
+	CHECK(verifySimulatorLoader(fd, sliceOffset, signatureOffset, signatureSize, signedEnd) == -EPERM,
+		"simulator loader rejects an Apple-signed image with a modified page");
+	close(fd);
+}
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: %s <fixture directory> <work directory> [<tool store> <tool public key>]\n", argv[0]);
@@ -736,6 +774,7 @@ int main(int argc, char** argv) {
 	testFlagRules();
 	testPageSize();
 	testDarlingFlagLifetime();
+	testSimulatorLoaderSignature();
 
 	printf("%d failure(s)\n", fails);
 	return fails ? 1 : 0;

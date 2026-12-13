@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the mutex functions of duct-tape/src/locks.c on the host with stand-in hooks and check that a waiter resumed
-# without being woken leaves the wait queue, so that the queue stays intact and an unlock still wakes it once.
+# without being woken leaves the wait queue, so that the queue stays intact and an unlock still wakes it once, and that
+# a caller outside any microthread (no current thread) can lock and unlock without a message above debug level.
 # Usage: tests/mutex-unsignaled-wakeup.sh [git revision]
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -40,7 +41,11 @@ static thread_t current = &waiter;
 static thread_t current_thread(void) { return current; }
 static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t t) { return t; }
 static void panic(const char* message) { fprintf(stderr, "FAIL: panic: %s\n", message); exit(1); }
-static void dtape_log_warning(const char* message) { (void)message; }
+static int warnings, debugs;
+static void dtape_log_warning(const char* message) { (void)message; warnings++; }
+/* a revision that rate-limits the message is counted as a warning too */
+#define dtape_log_warning_limited dtape_log_warning
+static void dtape_log_debug(const char* message) { (void)message; debugs++; }
 
 static void dtape_mutex_unlock(dtape_mutex_t* mutex);
 static dtape_mutex_t m;
@@ -98,6 +103,23 @@ int main(void) {
     dtape_mutex_lock(&m);
     CHECK(resumes == 2);
     dtape_mutex_unlock(&m);
+
+    /* the server's main loop runs outside every microthread: there is no current thread, and each lock, try-lock and
+     * unlock falls back to the queue lock. millions of those in a run must not be reported as warnings. */
+    current = NULL;
+    for (int i = 0; i < 1000; i++) {
+        dtape_mutex_lock(&m);
+        CHECK(m.dtape_queue_lock.held);
+        dtape_mutex_unlock(&m);
+        CHECK(!m.dtape_queue_lock.held);
+        CHECK(dtape_mutex_try_lock(&m));
+        CHECK(m.dtape_queue_lock.held);
+        dtape_mutex_unlock(&m);
+        CHECK(!m.dtape_queue_lock.held);
+    }
+    CHECK(warnings == 0);
+    CHECK(debugs == 4000); /* 1000 rounds of lock, unlock, try-lock, unlock */
+    current = &waiter;
 
     printf("PASS\n");
     return 0;

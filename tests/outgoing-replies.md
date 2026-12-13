@@ -7,6 +7,8 @@ tests/run-host.sh call_push_reply_pipe   # the push_reply synchronization pipe i
 tests/run-host.sh message_send           # a reply that fails for its destination only is dropped
 tests/run-host.sh message_credentials    # cached sender credentials are correct, also after fork()
 tests/run-host.sh message_direct_send    # replies are sent by the producing thread, in order
+tests/run-host.sh message_send_stall     # replies left after ENOBUFS or ENOMEM are retried on a timer
+tests/run-host.sh kqchan_send_stall      # the same for a kqchan's outbox
 ```
 
 The same tests also run under `ctest` in the build directory (`darlingserver_<test>`), without
@@ -29,6 +31,18 @@ A direct send never overtakes queued messages, also with 4 threads sending at on
 retries like the main loop (`SANITIZE=thread` checks the locking). Descriptors are closed on the
 sending side once sent, and dead peers (ENOENT, ECONNREFUSED) are dropped without an error.
 `Server::sendMessage` itself and the main loop's retry need the whole server and are not covered.
+
+`message_send_stall` compiles the unchanged `src/message.cpp` with a `sendmmsg()` that fails on request
+(ENOBUFS and ENOMEM cannot be provoked from a test) and checks that `sendMany()` keeps the queue, that
+`retryTimeoutMs()` asks the owner to retry within a few milliseconds instead of waiting for an EPOLLOUT
+edge that may never come, that the retry delivers in order, and that a full receiver (EAGAIN) leaves the wake-up to EPOLLOUT.
+The main loop's use of the timeout (`Server::start`) needs the whole server and is not covered here.
+
+`kqchan_send_stall` is the same check for a kqchan, whose outbox is its own and not the main loop's. It runs
+the real `Kqchan::setup()` and send methods, cut out of `src/kqchan.cpp`, with the unchanged `src/message.cpp`,
+the real monitor registry and `Monitor`, a native epoll loop that dispatches like `Server::start`, and a `sendmmsg()`
+that fails with ENOBUFS or ENOMEM on request. Replies left in the outbox must be sent again by the retry timer
+without any writable event, repeated failures must be retried, and a hung-up peer must remove the timer's monitor too.
 
 `call_push_reply_pipe` cuts the real `Call::callFromMessage` out of `src/call.cpp` and runs it against
 stand-in `Message`, `Process`, `Thread` and registry types (`tests/host/call_stubs.hpp`), with a real

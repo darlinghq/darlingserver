@@ -46,6 +46,7 @@
 #include <sysexits.h>
 #include <grp.h>
 #include <vector>
+#include <execinfo.h>
 
 #include <darling-config.h>
 
@@ -288,6 +289,138 @@ static void detachStdio(void)
 
 	if (fd > STDERR_FILENO)
 		close(fd);
+}
+
+// The server's end always leaves a line in its log (<prefix>/private/var/log/dserver.log), so that a server that
+// went away while applications froze can be told apart from one that hung. After the server detaches from the
+// launcher, its stdout and stderr go to the log instead of /dev/null (a duct-tape panic's text, "Server exited main
+// loop!", std::terminate's "terminate called after throwing ...", glibc's malloc and stack-protector aborts). With
+// DSERVER_LOG_STDERR set, log messages therefore appear twice in the log. A fatal signal is logged with a backtrace
+// before the default action (the core is still dumped); a terminating signal is logged with the pid and uid that sent
+// it; exit() is logged with its status. Only a SIGKILL (OOM killer, a kill -9) leaves nothing here: then look in
+// the kernel's log (journalctl -k: "Killed process").
+static int g_evidenceFd = -1;
+
+static void evidenceWrite(const char* s) {
+	if (g_evidenceFd >= 0) {
+		ssize_t r = write(g_evidenceFd, s, strlen(s));
+		(void)r;
+	}
+}
+
+// async-signal-safe decimal
+static char* evidenceNumber(char* end, long v) {
+	bool neg = v < 0;
+	unsigned long u = neg ? -(unsigned long)v : (unsigned long)v;
+	*--end = '\0';
+	do { *--end = '0' + (u % 10); u /= 10; } while (u);
+	if (neg) *--end = '-';
+	return end;
+}
+
+static void evidenceLine(const char* what, int sig, const siginfo_t* si) {
+	char a[24], b[24], c[24], d[24];
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	evidenceWrite("[");
+	evidenceWrite(evidenceNumber(a + sizeof(a), ts.tv_sec));
+	evidenceWrite("](server, Error) darlingserver ");
+	evidenceWrite(evidenceNumber(d + sizeof(d), getpid()));
+	evidenceWrite(": ");
+	evidenceWrite(what);
+	evidenceWrite(" ");
+	evidenceWrite(evidenceNumber(a + sizeof(a), sig));
+	evidenceWrite(" (");
+	evidenceWrite(sigabbrev_np(sig) ? sigabbrev_np(sig) : "?");
+	evidenceWrite(") code ");
+	evidenceWrite(evidenceNumber(b + sizeof(b), si ? si->si_code : 0));
+	if (si && si->si_code <= 0) {
+		// sent by a process (kill, tgkill, sigqueue): who
+		evidenceWrite(" from pid ");
+		evidenceWrite(evidenceNumber(c + sizeof(c), si->si_pid));
+		evidenceWrite(" uid ");
+		evidenceWrite(evidenceNumber(d + sizeof(d), si->si_uid));
+	} else if (si) {
+		static const char hex[] = "0123456789abcdef";
+		char x[20];
+		uintptr_t v = (uintptr_t)si->si_addr;
+		int k = 19;
+		x[k] = '\0';
+		do { x[--k] = hex[v & 15]; v >>= 4; } while (v && k > 2);
+		x[--k] = 'x'; x[--k] = '0';
+		evidenceWrite(" addr ");
+		evidenceWrite(x + k);
+	}
+	evidenceWrite("\n");
+}
+
+static void evidenceFatal(int sig, siginfo_t* si, void*) {
+	evidenceLine("fatal signal", sig, si);
+	void* frames[64];
+	int n = backtrace(frames, 64);
+	if (g_evidenceFd >= 0) {
+		backtrace_symbols_fd(frames, n, g_evidenceFd);
+	}
+	signal(sig, SIG_DFL);
+	// a fault the kernel raised (SEGV, BUS, ILL, FPE) happens again on return, now with the default action (the core
+	// shows where); everything else (abort()'s raise, a kill, a breakpoint trap or a seccomp SIGSYS, which would not
+	// happen again) is raised again
+	bool refaults = sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE;
+	if (refaults && si && si->si_code > 0) {
+		return;
+	}
+	raise(sig);
+}
+
+static void evidenceTerminating(int sig, siginfo_t* si, void*) {
+	evidenceLine("terminated by signal", sig, si);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static void evidenceExit(int status, void*) {
+	char a[24];
+	evidenceWrite("darlingserver: exit(");
+	evidenceWrite(evidenceNumber(a + sizeof(a), status));
+	evidenceWrite(")\n");
+}
+
+static void leaveEvidence(const char* prefix) {
+	std::string path = std::string(prefix) + "/private/var/log/dserver.log";
+	std::error_code ec;
+	std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+	g_evidenceFd = open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+	if (g_evidenceFd < 0) {
+		return;
+	}
+	// stdout + stderr: the log (stdin stays /dev/null)
+	dup2(g_evidenceFd, STDOUT_FILENO);
+	dup2(g_evidenceFd, STDERR_FILENO);
+	setvbuf(stdout, NULL, _IOLBF, 0);
+
+	// backtrace() loads libgcc on its first call: not in a signal handler
+	void* warm[1];
+	backtrace(warm, 1);
+
+	// the handlers run on their own stack on this (the epoll) thread: a microthread's stack overflow is reported too
+	static char altStack[64 * 1024];
+	stack_t ss = {};
+	ss.ss_sp = altStack;
+	ss.ss_size = sizeof(altStack);
+	sigaltstack(&ss, NULL);
+
+	struct sigaction sa = {};
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sa.sa_sigaction = evidenceFatal;
+	for (int sig: { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS, SIGTRAP }) {
+		sigaction(sig, &sa, NULL);
+	}
+	sa.sa_sigaction = evidenceTerminating;
+	for (int sig: { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGALRM, SIGVTALRM, SIGXCPU, SIGXFSZ, SIGUSR2, SIGPWR, SIGSTKFLT }) {
+		sigaction(sig, &sa, NULL);
+	}
+	on_exit(evidenceExit, NULL);
 }
 
 void spawnLaunchd(const char* prefix)
@@ -1358,6 +1491,7 @@ int main(int argc, char** argv) {
 	auto server = new DarlingServer::Server(prefix);
 
 	detachStdio();
+	leaveEvidence(prefix);
 
 	// tell the child to go ahead; the socket has been created
 	sendReadyByte(childWaitFDs[1]);

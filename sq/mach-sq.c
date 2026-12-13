@@ -68,12 +68,10 @@ static inline bool dsq_still_queued(uint32_t seq_after, uint64_t d)
 
 uint32_t dsq_stamp_next(const dsq_view_t* v)
 {
-	for (;;)
-	{
-		uint32_t s = __atomic_add_fetch(&v->q->stamp, 1, __ATOMIC_RELAXED);
-		if (s != 0)
-			return s;
-	}
+	// 0 is never a stamp; it gives 1 rather than another turn: the task can write the counter, and could keep the
+	// server here (holding the region's lock) by setting it back to UINT32_MAX
+	uint32_t s = __atomic_add_fetch(&v->q->stamp, 1, __ATOMIC_RELAXED);
+	return s != 0 ? s : 1;
 }
 
 int dsq_publish(const dsq_view_t* v, uint32_t slot, uint32_t index, uint32_t epoch, uint32_t qlimit,

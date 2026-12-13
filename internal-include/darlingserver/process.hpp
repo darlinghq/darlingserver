@@ -27,6 +27,7 @@
 #include <vector>
 #include <mutex>
 #include <string>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -64,6 +65,8 @@ namespace DarlingServer {
 			x86_64 = dserver_rpc_architecture_x86_64,
 			ARM32 = dserver_rpc_architecture_arm32,
 			ARM64 = dserver_rpc_architecture_arm64,
+			// a 32-bit big-endian task (run emulated); its messages to the server are little-endian like the others'
+			PPC = dserver_rpc_architecture_ppc,
 		};
 
 		static constexpr const char* architectureToString(Architecture architecture) {
@@ -72,6 +75,7 @@ namespace DarlingServer {
 				case Architecture::x86_64:  return "x86_64";
 				case Architecture::ARM32:   return "ARM32";
 				case Architecture::ARM64:   return "ARM64";
+				case Architecture::PPC:     return "ppc";
 				default: return "Unknown";
 			}
 		}
@@ -113,6 +117,7 @@ namespace DarlingServer {
 		pid_t _nspid;
 		EternalID _eid;
 		std::shared_ptr<FD> _pidfd;
+		FD _procDirectory;
 		mutable std::shared_mutex _rwlock;
 		std::unordered_map<uint64_t, std::weak_ptr<Thread>> _threads;
 		std::string _cachedVchrootPath;
@@ -162,11 +167,19 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _parentProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
+		// Only the checked-in fork image can receive a spawn bootstrap action.
+		bool _spawnBootstrapEligible = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
+		// Process-scoped I/O policy, inherited at fork and kept across exec.
+		bool _materializeDatalessFiles = true;
 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
 		// or by a failure report (see noteExecCheckout)
 		unsigned int _execsInFlight = 0;
+		unsigned int _nativeExecsInFlight = 0;
+		uint64_t _execGeneration = 0;
+		std::optional<bool> _execDatalessMaterialization;
+		void _completeExecCheckoutLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -244,6 +257,9 @@ namespace DarlingServer {
 
 		EternalID eternalID() const;
 
+		// A borrowed descriptor for the original process, valid for this Process's lifetime.
+		int procDirectory() const;
+
 		std::vector<std::shared_ptr<Thread>> threads() const;
 
 		std::string vchrootPath() const;
@@ -257,6 +273,8 @@ namespace DarlingServer {
 		void setStartSuspended(bool startSuspended);
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
+		bool datalessMaterialization() const;
+		void setDatalessMaterialization(bool allowed);
 
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
@@ -268,9 +286,10 @@ namespace DarlingServer {
 		 */
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
 		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
-		void noteExecCheckout();
-		// an execve announced by noteExecCheckout() failed (its exec pipe got the failure byte)
-		void noteExecFailed();
+		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<bool> datalessPolicy);
+		// An exec announced by noteExecCheckout() failed (its exec pipe got the failure byte).
+		void noteExecFailed(uint64_t generation, bool managed);
+		void cancelDatalessExec(uint64_t generation);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
@@ -378,7 +397,8 @@ namespace DarlingServer {
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
 		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite);
-		void changeProtection(uintptr_t address, size_t pageCount, int protection);
+		// keepExecutable: pages that are executable now stay executable (only as far as PROCMAP_QUERY can tell)
+		void changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable = false);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);
 
 		uintptr_t getNextRegion(uintptr_t address) const;

@@ -108,6 +108,35 @@ typedef enum dtape_thread_state {
 	dtape_thread_state_uninterruptible,
 } dtape_thread_state_t;
 
+// One hardware breakpoint or watchpoint of a thread's debug state:
+// - x86: one of the four debug registers (dr0..dr3) as dr7 arms it;
+// - arm64: one of the 16 breakpoint registers (slots 0..15) or 16 watchpoint registers (slots 16..31) of
+//   ARM_DEBUG_STATE64.
+#if __aarch64__
+#define DTAPE_HW_BREAKPOINT_COUNT 32
+#else
+#define DTAPE_HW_BREAKPOINT_COUNT 4
+#endif
+
+typedef enum dtape_hw_breakpoint_condition {
+	// the x86 values are dr7's R/W encodings
+	dtape_hw_breakpoint_execute = 0,
+	dtape_hw_breakpoint_write = 1,
+	dtape_hw_breakpoint_read_write = 3,
+	// loads only (an arm64 watchpoint's LSC 01); x86 has no such condition
+	dtape_hw_breakpoint_read = 4,
+} dtape_hw_breakpoint_condition_t;
+
+typedef struct dtape_hw_breakpoint {
+	bool enabled;
+	dtape_hw_breakpoint_condition_t condition;
+	// the bytes covered:
+	// - x86: 1, 2, 4 or 8, starting at `address` rounded down to a multiple of them; 1 for execute;
+	// - arm64: 1 to 8 from `address`, all in the doubleword that contains it; 4 for execute (an A64 instruction).
+	uint8_t length;
+	uint64_t address;
+} dtape_hw_breakpoint_t;
+
 typedef struct dtape_load_info {
 	uint64_t task_count;
 	uint64_t thread_count;

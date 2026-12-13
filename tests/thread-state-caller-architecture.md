@@ -32,7 +32,9 @@ The script cuts `dtape_thread_load_state_from_user()`,
 allocations. It checks that a caller of the task's architecture still loads and
 saves the state, and, in separate cases, that a load and a save for a caller of
 the other architecture each make no copy and leave its sentinel-filled buffers
-byte for byte unchanged. Each case prints `CASE: <name>` first, so a failure or
+byte for byte unchanged. On x86-64 it also runs the load and save with an ARM64
+task and caller, including a simulated state change between the two transfers.
+Each case prints `CASE: <name>` first, so a failure or
 ASan report is attributed to it.
 
 Before the fix (`a31d7b9`) on aarch64, ASan reports a 272-byte read from the

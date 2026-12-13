@@ -129,8 +129,11 @@ add_executable(darlingserver
 	src/logging.cpp
 	src/process.cpp
 	src/thread.cpp
+	src/hw-breakpoints.cpp
 	src/utility.cpp
 	src/kqchan.cpp
+	src/kernel-control.cpp
+	src/network-authority.cpp
 	src/async-writer.cpp
 	src/stack-pool.cpp
 	src/system-config.cpp

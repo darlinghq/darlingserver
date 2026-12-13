@@ -407,7 +407,8 @@ static kern_return_t processor_set_tasks_internal(processor_set_t pset, task_arr
 
 	// keep only the tasks the caller may get a port for
 	for (size_t i = 0; i < actual; ++i) {
-		if (dtape_hooks->task_port_allowed(dtape_task_for_xnu_task(current_task())->context, tasks[i]->context, hook_flavor)) {
+		// never the kernel task, as in task_for_pid()
+		if (&tasks[i]->xnu_task != kernel_task && dtape_hooks->task_port_allowed(dtape_task_for_xnu_task(current_task())->context, tasks[i]->context, hook_flavor)) {
 			tasks[used++] = tasks[i];
 		} else {
 			dtape_task_release(tasks[i]);
