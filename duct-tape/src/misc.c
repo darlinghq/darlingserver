@@ -242,9 +242,27 @@ void thread_group_release(struct thread_group* tg) {
 	// no-op in Darling
 }
 
-// No task has the app role (task policy is not implemented).
-boolean_t task_is_app(task_t task) {
-	return FALSE;
+// The work interval code (kern/work_interval.c) groups the threads of an interval under CONFIG_THREAD_GROUPS too.
+// There are no groups: an interval's group is none, whose id is 0, and naming it or putting a thread in it
+// does nothing. task_is_app() is task.c's, for every architecture.
+struct thread_group* thread_group_create_and_retain(void) {
+	return NULL;
+}
+
+void thread_group_set_name(struct thread_group* tg, const char* name) {
+	// no-op in Darling
+}
+
+struct thread_group* thread_group_get_home_group(thread_t t) {
+	return NULL;
+}
+
+uint64_t thread_group_get_id(struct thread_group* tg) {
+	return 0;
+}
+
+void thread_set_work_interval_thread_group(thread_t t, struct thread_group* tg, bool auto_join) {
+	// no-op in Darling
 }
 
 // fls for ARM64
