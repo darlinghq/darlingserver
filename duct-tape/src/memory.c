@@ -52,7 +52,12 @@ long sysconf(int name);
 int memfd_create(const char *name, unsigned int flags);
 
 int close(int fd);
+int open(const char* path, int flags, ...);
 int ftruncate(int fd, off_t length);
+int snprintf(char* buffer, size_t size, const char* format, ...);
+
+#define LINUX_O_RDONLY 0
+#define LINUX_O_CLOEXEC 02000000
 
 #define MAP_ANONYMOUS 0x20
 #define MAP_SHARED 0x01
@@ -1335,6 +1340,19 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
 // maps `page_count` pages in the task: anonymous memory if `descriptor` is NULL, otherwise its memfd (shared) from `page_offset`
 static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_t* descriptor, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
 	if (descriptor) {
+		if (flags & dtape_memory_flag_readonly_backing) {
+			// A shared Linux mapping of a writable fd permits mprotect to add write
+			// access later. Reopen the same object without granting that right.
+			char path[sizeof("/proc/self/fd/2147483647")];
+			snprintf(path, sizeof(path), "/proc/self/fd/%d", descriptor->memfd);
+			int fd = open(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+			if (fd < 0)
+				return 0;
+			uintptr_t mapped = dtape_hooks->task_map_file(map->dtape_task->context, fd, page_count, prot,
+				address, page_offset, flags & ~dtape_memory_flag_readonly_backing);
+			close(fd);
+			return mapped;
+		}
 		return dtape_hooks->task_map_file(map->dtape_task->context, descriptor->memfd, page_count, prot, address, page_offset, flags);
 	} else {
 		return dtape_hooks->task_allocate_pages(map->dtape_task->context, page_count, prot, address, flags);
@@ -1434,12 +1452,14 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	dtape_map_shared_descriptor_t* copy_source = (copy && descriptor) ? descriptor : NULL;
 	dtape_map_shared_descriptor_t* map_descriptor = copy_source ? NULL : descriptor;
 	int map_prot = copy_source ? (PROT_READ | PROT_WRITE) : prot;
+	dtape_memory_flags_t backing_flags = map_descriptor && !(max_protection & VM_PROT_WRITE)
+		? dtape_memory_flag_readonly_backing : dtape_memory_flag_none;
 
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
 		if (((*address & ~page_mask) & mask) != 0) {
 			kr = KERN_NO_SPACE;
 		} else {
-			dtape_memory_flags_t memflags = dtape_memory_flag_fixed;
+			dtape_memory_flags_t memflags = dtape_memory_flag_fixed | backing_flags;
 			if (flags & VM_FLAGS_OVERWRITE) {
 				memflags |= dtape_memory_flag_overwrite;
 			}
@@ -1450,7 +1470,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 		}
 	} else if ((mask | page_mask) == page_mask) {
 		// *address is only a hint for where to start looking
-		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, dtape_memory_flag_none);
+		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, backing_flags);
 		if (!mapped) {
 			kr = KERN_NO_SPACE;
 		}
@@ -1473,7 +1493,8 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 				uintptr_t reserved_end = reserved + reserved_pages * page_size;
 				uintptr_t mapped_end = aligned + page_count * page_size;
 
-				mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
+				mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset,
+					dtape_memory_flag_fixed | dtape_memory_flag_overwrite | backing_flags);
 				if (!mapped) {
 					kr = KERN_NO_SPACE;
 					dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, reserved_pages);
