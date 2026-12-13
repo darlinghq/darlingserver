@@ -179,6 +179,8 @@ namespace DarlingServer {
 		unsigned int _nativeExecsInFlight = 0;
 		uint64_t _execGeneration = 0;
 		std::optional<bool> _execDatalessMaterialization;
+		std::vector<uint8_t> _execLaunchRequirement;
+		std::vector<uint8_t> _imageLaunchRequirement;
 		void _completeExecCheckoutLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
@@ -284,7 +286,8 @@ namespace DarlingServer {
 		 */
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
 		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
-		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<bool> datalessPolicy);
+		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<bool> datalessPolicy,
+			std::vector<uint8_t> launchRequirement = {});
 		// An exec announced by noteExecCheckout() failed (its exec pipe got the failure byte).
 		void noteExecFailed(uint64_t generation, bool managed);
 		void cancelDatalessExec(uint64_t generation);
@@ -363,7 +366,9 @@ namespace DarlingServer {
 		 * @returns `false` if, under the `enforce` policy, the process may not register an image (a
 		 *          forked process, or one that already registered since it started).
 		 */
-		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image);
+		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+			std::optional<uint64_t> launchGeneration = std::nullopt);
+		std::pair<uint64_t, std::vector<uint8_t>> imageLaunchRequirement() const;
 
 		/**
 		 * Sets and clears `CS_*` flags; the caller decides which ones may be changed.

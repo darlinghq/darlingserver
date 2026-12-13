@@ -529,6 +529,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 };
 
 void DarlingServer::Process::_completeExecCheckoutLocked() {
+	_imageLaunchRequirement = std::move(_execLaunchRequirement);
+	_execLaunchRequirement.clear();
 	if (_execDatalessMaterialization) {
 		_materializeDatalessFiles = *_execDatalessMaterialization;
 		_execDatalessMaterialization.reset();
@@ -538,17 +540,21 @@ void DarlingServer::Process::_completeExecCheckoutLocked() {
 	++_execGeneration;
 };
 
-std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, std::optional<bool> datalessPolicy) {
+std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, std::optional<bool> datalessPolicy,
+		std::vector<uint8_t> launchRequirement) {
 	std::unique_lock lock(_rwlock);
 
 	// Linux closes all exec listener pipes when any competing exec succeeds.
 	// Give an exec carrying process state an unambiguous checkout.
-	if (_execDatalessMaterialization || (datalessPolicy && (_execsInFlight || _nativeExecsInFlight))) {
+	const bool carriesPolicy = datalessPolicy || !launchRequirement.empty();
+	if (_execDatalessMaterialization || !_execLaunchRequirement.empty() ||
+			(carriesPolicy && (_execsInFlight || _nativeExecsInFlight))) {
 		return std::nullopt;
 	}
-	if (datalessPolicy) {
+	if (carriesPolicy) {
 		++_execGeneration;
 		_execDatalessMaterialization = datalessPolicy;
+		_execLaunchRequirement = std::move(launchRequirement);
 	}
 	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
 
@@ -567,8 +573,9 @@ void DarlingServer::Process::noteExecFailed(uint64_t generation, bool managed) {
 	if (inFlight > 0) {
 		--inFlight;
 	}
-	if (_execDatalessMaterialization) {
+	if (_execDatalessMaterialization || !_execLaunchRequirement.empty()) {
 		_execDatalessMaterialization.reset();
+		_execLaunchRequirement.clear();
 		++_execGeneration;
 	}
 };
@@ -1315,8 +1322,22 @@ std::shared_ptr<const DarlingServer::CodeSigning::Image> DarlingServer::Process:
 	return _csImage;
 };
 
-bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image) {
+std::pair<uint64_t, std::vector<uint8_t>> DarlingServer::Process::imageLaunchRequirement() const {
+	std::shared_lock lock(_rwlock);
+	return {_csState.generation, _imageLaunchRequirement};
+}
+
+bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+		std::optional<uint64_t> launchGeneration) {
 	std::unique_lock lock(_rwlock);
+
+	if (launchGeneration) {
+		if (_imageLaunchRequirement.empty() || !_csMayRegister || *launchGeneration != _csState.generation) {
+			return false;
+		}
+	} else if (!_imageLaunchRequirement.empty()) {
+		return false;
+	}
 
 	// registering once per exec only matters when a code signing policy is in effect
 	if (!image || (!_csMayRegister && _csState.code_signing_policy == dserver_code_signing_policy_enforce)) {

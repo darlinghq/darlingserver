@@ -18,6 +18,7 @@
  */
 
 #define _GNU_SOURCE 1
+#include <darlingserver/launch-requirement.h>
 #include <darlingserver/call.hpp>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
@@ -601,7 +602,8 @@ void DarlingServer::Call::SpawnBootstrapCancel::processCall() {
 
 static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& process, DarlingServer::Thread& thread,
 		int& pipe,
-		bool managed, std::optional<bool> datalessPolicy, uint64_t& generation) {
+		bool managed, std::optional<bool> datalessPolicy, uint64_t& generation,
+		std::vector<uint8_t> launchRequirement = {}) {
 	using namespace DarlingServer;
 
 	int flags = fcntl(pipe, F_GETFL);
@@ -611,7 +613,7 @@ static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& proc
 
 	auto fd = std::make_shared<FD>(pipe);
 	pipe = -1;
-	auto checkout = process->noteExecCheckout(managed, datalessPolicy);
+	auto checkout = process->noteExecCheckout(managed, datalessPolicy, std::move(launchRequirement));
 	if (!checkout) {
 		return -EBUSY;
 	}
@@ -641,6 +643,31 @@ static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& proc
 			}
 		}));
 	return 0;
+}
+
+void DarlingServer::Call::LaunchExecCheckout::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH);
+		return;
+	}
+	if (_body.requirement_size < 2 || _body.requirement_size > DSERVER_LAUNCH_REQUIREMENT_MAX) {
+		_sendReply(-EINVAL);
+		return;
+	}
+
+	std::vector<uint8_t> bytes(_body.requirement_size);
+	iovec destination{bytes.data(), bytes.size()};
+	iovec source{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.requirement)), bytes.size()};
+	ssize_t copied = process_vm_readv(process->id(), &destination, 1, &source, 1, 0);
+	if (copied < 0 || static_cast<size_t>(copied) != bytes.size()) {
+		_sendReply(copied < 0 ? -errno : -EFAULT);
+		return;
+	}
+
+	uint64_t generation;
+	_sendReply(watchExecCheckout(process, *thread, _body.exec_listener_pipe, true, std::nullopt, generation, std::move(bytes)));
 }
 
 void DarlingServer::Call::DatalessExecCheckout::processCall() {
@@ -2371,6 +2398,12 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
+			if (!process->imageLaunchRequirement().second.empty()) {
+				// An older loader cannot enforce a requirement. Stop it before it can enter the image.
+				thread->sendSignal(SIGKILL);
+				_sendReply(-EPERM, 0);
+				return;
+			}
 			// read before anything is recorded; the descriptor stays ours (and is closed with the call).
 			// pages and the CMS signature are only checked when the process's policy asks for it.
 			auto policy = process->codeSigningState().code_signing_policy;
@@ -2395,6 +2428,34 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 
 	_sendReply(code, flags);
 };
+
+void DarlingServer::Call::CsHasLaunchRequirement::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	_sendReply(process ? 0 : -ESRCH, process && !process->imageLaunchRequirement().second.empty());
+}
+
+void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	auto [generation, bytes] = process->imageLaunchRequirement();
+	if (bytes.empty()) {
+		_sendReply(-EINVAL, 0);
+		return;
+	}
+
+	auto image = std::make_shared<CodeSigning::Image>();
+	int code = CodeSigning::verifyLaunchImage(_body.image, _body.image_offset,
+		{bytes.data(), bytes.size()}, trustStoreContains, *image);
+	if (code == 0 && !process->registerCodeSigningImage(image, generation)) {
+		code = -EPERM;
+	}
+	_sendReply(code, code == 0 ? image->state.flags : 0);
+}
 
 void DarlingServer::Call::CsGetState::processCall() {
 	int code = 0;

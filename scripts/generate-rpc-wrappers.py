@@ -1144,6 +1144,25 @@ calls = [
 	('spawn_bootstrap_cancel', [
 		('ticket', 'uint64_t'),
 	], []),
+	# Checkout a Mach-O exec with a launch requirement bound to that exec attempt.
+	('launch_exec_checkout', [
+		('exec_listener_pipe', '@fd'),
+		('requirement', 'void*', 'uint64_t'),
+		('requirement_size', 'uint64_t'),
+	], []),
+
+	('cs_has_launch_requirement', [], [
+		('required', 'bool'),
+	]),
+
+	# Register the sealed executable snapshot after checking the requirement from checkout.
+	('cs_register_launch_image', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+	], [
+		('flags', 'uint32_t'),
+	]),
+
 ]
 
 ALLOWED_PRIVATE_TYPES = [
