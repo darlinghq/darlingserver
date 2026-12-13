@@ -1662,6 +1662,9 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 		// the task died (also while the call was under way): what a message to a dead task's port gets on macOS
 		return MACH_SEND_INVALID_DEST;
 	}
+	if (error == 13 /* Linux EACCES */) {
+		return KERN_PROTECTION_FAILURE;
+	}
 	if (error != 0) {
 		return KERN_FAILURE;
 	}
