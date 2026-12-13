@@ -195,15 +195,25 @@ static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_
 static kern_return_t mach_vm_map_external(vm_map_t map, mach_vm_offset_t* address, size_t size,
         mach_vm_offset_t mask, int flags, void* port, uint64_t offset, int copy,
         int current, int maximum, vm_inherit_t inherit) {
-    CHECK(mask == 0 && !port && !offset && !copy && current == VM_PROT_NONE &&
+    CHECK(!port && !offset && !copy && current == VM_PROT_NONE &&
         maximum == VM_PROT_ALL && inherit == VM_INHERIT_DEFAULT);
     int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
     if (!(flags & VM_FLAGS_ANYWHERE))
         mmap_flags |= flags & VM_FLAGS_OVERWRITE ? MAP_FIXED : MAP_FIXED_NOREPLACE;
-    void* allocated = mmap((void*)*address, size, current, mmap_flags, -1, 0);
+    uint64_t padding = (flags & VM_FLAGS_ANYWHERE) ? (mask | (page_size() - 1)) + 1 - page_size() : 0;
+    void* allocated = mmap((void*)*address, size + padding, current, mmap_flags, -1, 0);
     if (allocated == MAP_FAILED)
         return KERN_NO_SPACE;
     *address = (uintptr_t)allocated;
+    if (padding) {
+        uintptr_t aligned = (*address + mask) & ~mask;
+        size_t leading = aligned - *address;
+        if (leading)
+            CHECK(munmap(allocated, leading) == 0);
+        if (padding > leading)
+            CHECK(munmap((void*)(aligned + size), padding - leading) == 0);
+        *address = aligned;
+    }
     if (fail_second_piece && (flags & VM_FLAGS_ANYWHERE))
         remap_reservation = *address;
     return KERN_SUCCESS;
@@ -316,6 +326,23 @@ int main(void) {
     CHECK(!hook_region_info(NULL, remap_reservation + ps, &region));
     CHECK(grown_bytes[0] == 'd' && grown_bytes[ps] == 'f');
     puts("PASS: an anywhere remap removes the destination after partial placement fails");
+
+    const uint64_t alignment_mask = 16 * ps - 1;
+    char* alignment_control = mmap(NULL, 2 * ps, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(alignment_control != MAP_FAILED);
+    next_anywhere = (uintptr_t)alignment_control;
+    if (!(next_anywhere & alignment_mask))
+        next_anywhere += ps;
+    mach_vm_offset_t aligned = 0;
+    CHECK(mach_vm_remap_external_shared(&map, &aligned, ps, alignment_mask, VM_FLAGS_ANYWHERE,
+        &map, (uintptr_t)src, &cur, &max, VM_INHERIT_DEFAULT) == KERN_SUCCESS);
+    next_anywhere = 0;
+    CHECK(aligned != 0 && !(aligned & alignment_mask));
+    ((char*)aligned)[3] = 'z';
+    CHECK(src[3] == 'z' && ((char*)whole)[3] == 'z');
+    CHECK(munmap((void*)aligned, ps) == 0);
+    CHECK(munmap(alignment_control, 2 * ps) == 0);
+    puts("PASS: an aligned one-page remap shares the original object");
 
     CHECK(munmap(grown + ps, ps) == 0);
     mach_vm_offset_t unchanged = alias;

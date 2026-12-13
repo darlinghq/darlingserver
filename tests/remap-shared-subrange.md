@@ -19,3 +19,5 @@ tests/remap-shared-subrange.sh <rev>    # memory.c at <rev>
 - A hole in the source must fail before a fixed destination is replaced.
 - Failure to place the second piece of an anywhere remap must unmap the full
   reservation, preserve the source, and leave the destination result untouched.
+- A one-page shared remap with an alignment mask larger than a page must
+  satisfy the mask and retain write sharing.

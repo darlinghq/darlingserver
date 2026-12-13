@@ -2130,7 +2130,9 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 	if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, start_memaddr, &region_info) ||
 			region_info.start_address > start_memaddr)
 		return KERN_INVALID_ADDRESS;
-	if (region_info.start_address + region_info.page_count * sysconf(_SC_PAGESIZE) < end_memaddr) {
+	bool needs_aligned_reservation = (flags & VM_FLAGS_ANYWHERE) && (mask & ~VM_MAP_PAGE_MASK(target_map));
+	if (needs_aligned_reservation ||
+			region_info.start_address + region_info.page_count * sysconf(_SC_PAGESIZE) < end_memaddr) {
 		return mach_vm_remap_shared_pieces(target_map, address, mask, flags, src_map,
 			start_memaddr, end_memaddr, memory_address - start_memaddr, cur_protection, max_protection);
 	}
