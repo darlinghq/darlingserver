@@ -598,10 +598,10 @@ void DarlingServer::Process::noteExecFailed(uint64_t generation, bool managed) {
 	}
 };
 
-void DarlingServer::Process::cancelSpawnBootstrapExec(uint64_t generation) {
+void DarlingServer::Process::cancelSpawnExecPolicy(uint64_t generation) {
 	{
 		std::shared_lock lock(_rwlock);
-		if (generation != _execGeneration || !_execBootstrapPort) {
+		if (generation != _execGeneration || (!_execBootstrapPort && !_execDatalessMaterialization)) {
 			return;
 		}
 	}

@@ -1168,6 +1168,8 @@ calls = [
 		('requirement', 'void*', 'uint64_t'),
 		('requirement_size', 'uint64_t'),
 		('bootstrap_ticket', 'uint64_t'),
+		('set_dataless', 'bool'),
+		('materialize_dataless', 'bool'),
 	], [
 		('generation', 'uint64_t'),
 	]),

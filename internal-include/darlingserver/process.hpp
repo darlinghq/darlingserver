@@ -292,7 +292,7 @@ namespace DarlingServer {
 			std::optional<dtape_spawn_bootstrap_port_t*> bootstrapPort = std::nullopt);
 		// An exec announced by noteExecCheckout() failed (its exec pipe got the failure byte).
 		void noteExecFailed(uint64_t generation, bool managed);
-		void cancelSpawnBootstrapExec(uint64_t generation);
+		void cancelSpawnExecPolicy(uint64_t generation);
 		void cancelDatalessExec(uint64_t generation);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);

@@ -699,7 +699,7 @@ void DarlingServer::Call::SpawnLaunchExecCheckout::processCall() {
 		if (!process) {
 			return -ESRCH;
 		}
-		if (_body.bootstrap_ticket == 0 || _body.requirement_size == 1 ||
+		if ((!_body.bootstrap_ticket && !_body.set_dataless) || _body.requirement_size == 1 ||
 				_body.requirement_size > DSERVER_LAUNCH_REQUIREMENT_MAX) {
 			return -EINVAL;
 		}
@@ -715,15 +715,19 @@ void DarlingServer::Call::SpawnLaunchExecCheckout::processCall() {
 		}
 
 		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
-		{
+		if (_body.bootstrap_ticket) {
 			std::unique_lock lock(thread->_rwlock);
 			if (!thread->_spawnBootstrap || thread->_spawnBootstrap->ticket != _body.bootstrap_ticket) {
 				return -ENOENT;
 			}
 			right.reset(thread->_takeSpawnBootstrapPortLocked());
 		}
-		return watchExecCheckout(process, *thread, _body.exec_listener_pipe, true, std::nullopt,
-			generation, std::move(bytes), &right);
+		std::optional<bool> dataless;
+		if (_body.set_dataless) {
+			dataless = _body.materialize_dataless;
+		}
+		return watchExecCheckout(process, *thread, _body.exec_listener_pipe, true, dataless,
+			generation, std::move(bytes), _body.bootstrap_ticket ? &right : nullptr);
 	};
 	int error = checkout();
 	_sendReply(error, generation);
@@ -736,7 +740,7 @@ void DarlingServer::Call::SpawnLaunchExecCancel::processCall() {
 		_sendReply(-ESRCH);
 		return;
 	}
-	process->cancelSpawnBootstrapExec(_body.generation);
+	process->cancelSpawnExecPolicy(_body.generation);
 	_sendReply(0);
 }
 
