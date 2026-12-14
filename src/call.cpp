@@ -1971,6 +1971,48 @@ void DarlingServer::Call::GetExecutableUuid::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::SetProcessResponsibility::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH);
+		return;
+	}
+	if (_body.pid <= 0 || _body.responsible_pid <= 0) {
+		_sendReply(-EINVAL);
+		return;
+	}
+	// The authenticated caller supplies its own identity as the responsible process.
+	if (_body.responsible_pid != caller->nsid() || !caller->maySetProcessResponsibility()) {
+		_sendReply(-EPERM);
+		return;
+	}
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target || (*target)->isDead()) {
+		_sendReply(-ESRCH);
+		return;
+	}
+	_sendReply((*target)->setResponsibleProcess(caller) ? 0 : -EPERM);
+};
+
+void DarlingServer::Call::GetProcessResponsibility::processCall() {
+	auto thread = _thread.lock();
+	if (!thread || !thread->process()) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	if (_body.pid <= 0) {
+		_sendReply(-EINVAL, 0);
+		return;
+	}
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target || (*target)->isDead()) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	_sendReply(0, (*target)->responsibleProcessID());
+};
+
 void DarlingServer::Call::GetProcessUniqueIdentifiers::processCall() {
 	auto thread = _thread.lock();
 	auto caller = thread ? thread->process() : nullptr;

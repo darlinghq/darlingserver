@@ -59,6 +59,7 @@ static constexpr const char* getTaskAllowEntitlement = "com.apple.security.get-t
 static constexpr const char* disableLibraryValidationEntitlement = "com.apple.security.cs.disable-library-validation";
 // CLEAR_LV_ENTITLEMENT in xnu's <sys/codesign.h>
 static constexpr const char* clearLibraryValidationEntitlement = "com.apple.private.security.clear-library-validation";
+static constexpr const char* setProcessResponsibilityEntitlement = "com.apple.private.tcc.manager.set-responsible";
 
 DarlingServer::CodeSigning::Image::Image() {
 	memset(&state, 0, sizeof(state));
@@ -269,7 +270,10 @@ namespace {
 };
 
 int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
-		bool requireAppleSoftwareSignature) {
+		bool requireAppleSoftwareSignature, bool* appleSoftwareSigned) {
+	if (appleSoftwareSigned) {
+		*appleSoftwareSigned = false;
+	}
 	const struct dc_cs_codedirectory* primary = nullptr;
 
 	for (uint32_t i = 0; i < image.codedirectory_count; ++i) {
@@ -332,9 +336,15 @@ int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::
 	}
 
 	X509* signer = sk_X509_value(certificates.get(), 0);
-	if (requireAppleSoftwareSignature && !verifyAppleSoftwareSigner(cms.get(), signer)) {
-		error = "the CMS signer does not satisfy the Apple Software Signing policy";
-		return -1;
+	if (requireAppleSoftwareSignature || appleSoftwareSigned) {
+		bool satisfiesPolicy = verifyAppleSoftwareSigner(cms.get(), signer);
+		if (requireAppleSoftwareSignature && !satisfiesPolicy) {
+			error = "the CMS signer does not satisfy the Apple Software Signing policy";
+			return -1;
+		}
+		if (appleSoftwareSigned) {
+			*appleSoftwareSigned = satisfiesPolicy;
+		}
 	}
 
 	const X509_PUBKEY* publicKey = X509_get_X509_PUBKEY(signer);
@@ -524,6 +534,26 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 		return signatureProblem(err);
 	}
 
+	bool getTaskAllow = false;
+	bool requestsProcessResponsibility = false;
+	if (image.entitlements) {
+		static const char* const keys[] = {
+			getTaskAllowEntitlement, disableLibraryValidationEntitlement,
+			clearLibraryValidationEntitlement, setProcessResponsibilityEntitlement,
+		};
+		enum dc_cs_entitlement_value values[4];
+		if (dc_cs_entitlements_lookup(image.entitlements + 8, image.entitlements_length - 8, keys, 4, values) == 0) {
+			getTaskAllow = (values[0] == DC_CS_ENTITLEMENT_TRUE);
+			result.disablesLibraryValidation = (values[1] == DC_CS_ENTITLEMENT_TRUE);
+			result.mayClearLibraryValidation = (values[2] == DC_CS_ENTITLEMENT_TRUE);
+			requestsProcessResponsibility = (values[3] == DC_CS_ENTITLEMENT_TRUE);
+		}
+	}
+
+	// Authorization for changing another process's attribution always requires page
+	// and certificate validation, independently of the prefix's exec policy.
+	checkIntegrity |= requestsProcessResponsibility;
+
 	// problems with the signed contents; fatal only under enforcement
 	std::string problem;
 
@@ -548,12 +578,15 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 
 	if (image.cms && image.cms_length > 0) {
 		std::string cmsProblem;
-		if (checkIntegrity && verifyCms(image, result.signerKey, cmsProblem, requireAppleSoftwareSignature) != 0) {
+		bool appleSoftwareSigned = false;
+		if (checkIntegrity && verifyCms(image, result.signerKey, cmsProblem, requireAppleSoftwareSignature,
+				requestsProcessResponsibility ? &appleSoftwareSigned : nullptr) != 0) {
 			result.signerKey = {};
 			if (problem.empty()) {
 				problem = cmsProblem;
 			}
 		}
+		result.maySetProcessResponsibility = requestsProcessResponsibility && appleSoftwareSigned && problem.empty();
 		result.state.signer = dserver_cs_signer_certificate;
 	} else {
 		result.state.signer = dserver_cs_signer_adhoc;
@@ -569,18 +602,7 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	}
 	result.error = problem;
 
-	bool getTaskAllow = false;
 	if (image.entitlements) {
-		static const char* const keys[] = { getTaskAllowEntitlement, disableLibraryValidationEntitlement, clearLibraryValidationEntitlement };
-		enum dc_cs_entitlement_value values[3];
-
-		// a malformed document grants nothing; the blob is still bound to the signature, so it is kept
-		if (dc_cs_entitlements_lookup(image.entitlements + 8, image.entitlements_length - 8, keys, 3, values) == 0) {
-			getTaskAllow = (values[0] == DC_CS_ENTITLEMENT_TRUE);
-			result.disablesLibraryValidation = (values[1] == DC_CS_ENTITLEMENT_TRUE);
-			result.mayClearLibraryValidation = (values[2] == DC_CS_ENTITLEMENT_TRUE);
-		}
-
 		result.entitlements.assign(image.entitlements, image.entitlements + image.entitlements_length);
 	}
 	if (image.der_entitlements) {

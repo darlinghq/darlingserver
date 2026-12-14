@@ -1144,6 +1144,18 @@ calls = [
 	('spawn_bootstrap_cancel', [
 		('ticket', 'uint64_t'),
 	], []),
+
+	# Record a signed manager's responsibility for its own child.
+	('set_process_responsibility', [
+		('pid', 'int32_t'),
+		('responsible_pid', 'int32_t'),
+	], []),
+
+	('get_process_responsibility', [
+		('pid', 'int32_t'),
+	], [
+		('responsible_pid', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
