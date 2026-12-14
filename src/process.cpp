@@ -535,19 +535,30 @@ void DarlingServer::Process::_completeExecCheckoutLocked() {
 		_materializeDatalessFiles = *_execDatalessMaterialization;
 		_execDatalessMaterialization.reset();
 	}
+	if (_execBootstrapPort) {
+		auto* port = *_execBootstrapPort;
+		_execBootstrapPort.reset();
+		if (int error = dtape_spawn_bootstrap_set(_dtapeTask, port)) {
+			dtape_spawn_bootstrap_release(port);
+			processLog.warning() << *this << ": Failed to set bootstrap port after exec (" << error
+				<< ")" << processLog.endLog;
+		}
+	}
 	_execsInFlight = 0;
 	_nativeExecsInFlight = 0;
 	++_execGeneration;
 };
 
 std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, std::optional<bool> datalessPolicy,
-		std::vector<uint8_t> launchRequirement) {
+		std::vector<uint8_t> launchRequirement,
+		std::optional<dtape_spawn_bootstrap_port_t*> bootstrapPort) {
 	std::unique_lock lock(_rwlock);
 
 	// Linux closes all exec listener pipes when any competing exec succeeds.
 	// Give an exec carrying process state an unambiguous checkout.
-	const bool carriesPolicy = datalessPolicy || !launchRequirement.empty();
-	if (_execDatalessMaterialization || !_execLaunchRequirement.empty() ||
+	const bool carriesPolicy = datalessPolicy || !launchRequirement.empty() || bootstrapPort;
+	if (_dead || (bootstrapPort && !managed) || _execDatalessMaterialization ||
+			!_execLaunchRequirement.empty() || _execBootstrapPort ||
 			(carriesPolicy && (_execsInFlight || _nativeExecsInFlight))) {
 		return std::nullopt;
 	}
@@ -555,6 +566,7 @@ std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, s
 		++_execGeneration;
 		_execDatalessMaterialization = datalessPolicy;
 		_execLaunchRequirement = std::move(launchRequirement);
+		_execBootstrapPort = bootstrapPort;
 	}
 	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
 
@@ -573,12 +585,28 @@ void DarlingServer::Process::noteExecFailed(uint64_t generation, bool managed) {
 	if (inFlight > 0) {
 		--inFlight;
 	}
-	if (_execDatalessMaterialization || !_execLaunchRequirement.empty()) {
+	if (_execDatalessMaterialization || !_execLaunchRequirement.empty() || _execBootstrapPort) {
 		_execDatalessMaterialization.reset();
 		_execLaunchRequirement.clear();
+		auto* port = _execBootstrapPort.value_or(nullptr);
+		_execBootstrapPort.reset();
 		++_execGeneration;
+		lock.unlock();
+		if (port) {
+			Thread::kernelAsync([port]() { dtape_spawn_bootstrap_release(port); });
+		}
 	}
 };
+
+void DarlingServer::Process::cancelSpawnBootstrapExec(uint64_t generation) {
+	{
+		std::shared_lock lock(_rwlock);
+		if (generation != _execGeneration || !_execBootstrapPort) {
+			return;
+		}
+	}
+	noteExecFailed(generation, true);
+}
 
 void DarlingServer::Process::cancelDatalessExec(uint64_t generation) {
 	std::unique_lock lock(_rwlock);
@@ -1576,6 +1604,7 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 
 void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
+	dtape_spawn_bootstrap_port_t* pendingExecPort;
 	{
 		std::unique_lock lock(_rwlock);
 		if (_dead) {
@@ -1585,6 +1614,8 @@ void DarlingServer::Process::notifyDead() {
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		_dead = true;
 		threads = _threads;
+		pendingExecPort = _execBootstrapPort.value_or(nullptr);
+		_execBootstrapPort.reset();
 
 		// clear out all kqchannels we own
 		_kqchannels.clear();
@@ -1612,7 +1643,8 @@ void DarlingServer::Process::notifyDead() {
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	// also destroy the fork-wait semaphore here
 	// tearing down the IPC space sends port notifications, so dtape_task_dying runs here too
-	Thread::kernelAsync([self = shared_from_this()]() {
+	Thread::kernelAsync([self = shared_from_this(), pendingExecPort]() {
+		dtape_spawn_bootstrap_release(pendingExecPort);
 		dtape_task_dying(self->_dtapeTask);
 
 		dtape_semaphore_t* forkWaitSemaphore = nullptr;

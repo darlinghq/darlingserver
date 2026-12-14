@@ -180,6 +180,7 @@ namespace DarlingServer {
 		uint64_t _execGeneration = 0;
 		std::optional<bool> _execDatalessMaterialization;
 		std::vector<uint8_t> _execLaunchRequirement;
+		std::optional<dtape_spawn_bootstrap_port_t*> _execBootstrapPort;
 		std::vector<uint8_t> _imageLaunchRequirement;
 		void _completeExecCheckoutLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
@@ -287,9 +288,11 @@ namespace DarlingServer {
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
 		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
 		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<bool> datalessPolicy,
-			std::vector<uint8_t> launchRequirement = {});
+			std::vector<uint8_t> launchRequirement = {},
+			std::optional<dtape_spawn_bootstrap_port_t*> bootstrapPort = std::nullopt);
 		// An exec announced by noteExecCheckout() failed (its exec pipe got the failure byte).
 		void noteExecFailed(uint64_t generation, bool managed);
+		void cancelSpawnBootstrapExec(uint64_t generation);
 		void cancelDatalessExec(uint64_t generation);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);

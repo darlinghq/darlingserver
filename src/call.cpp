@@ -604,7 +604,7 @@ void DarlingServer::Call::SpawnBootstrapCancel::processCall() {
 static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& process, DarlingServer::Thread& thread,
 		int& pipe,
 		bool managed, std::optional<bool> datalessPolicy, uint64_t& generation,
-		std::vector<uint8_t> launchRequirement = {}) {
+		std::vector<uint8_t> launchRequirement = {}, SpawnBootstrapRight* right = nullptr) {
 	using namespace DarlingServer;
 
 	int flags = fcntl(pipe, F_GETFL);
@@ -614,36 +614,56 @@ static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& proc
 
 	auto fd = std::make_shared<FD>(pipe);
 	pipe = -1;
-	auto checkout = process->noteExecCheckout(managed, datalessPolicy, std::move(launchRequirement));
+	std::optional<dtape_spawn_bootstrap_port_t*> bootstrapPort;
+	if (right) {
+		bootstrapPort = right->get();
+	}
+	auto checkout = process->noteExecCheckout(managed, datalessPolicy, std::move(launchRequirement), bootstrapPort);
 	if (!checkout) {
 		return -EBUSY;
 	}
 	generation = *checkout;
+	if (right) {
+		right->release();
+	}
 	thread.discardSpawnBootstrapPort();
 
 	// Record checkout before replying, so the new image can check in before the
 	// monitor handles the old image's exec pipe.
 	std::weak_ptr<Process> weakProcess = process;
-	Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp,
-		false, true, [fd, weakProcess, managed, generation](std::shared_ptr<Monitor> monitor, Monitor::Event) {
-			Server::sharedInstance().removeMonitor(monitor);
-			auto process = weakProcess.lock();
-			if (!process) {
-				return;
-			}
+	auto onHangUp = [fd, weakProcess, managed, generation](std::shared_ptr<Monitor> monitor, Monitor::Event) {
+		Server::sharedInstance().removeMonitor(monitor);
+		auto process = weakProcess.lock();
+		if (!process) {
+			return;
+		}
 
-			char failure;
-			int result = read(fd->fd(), &failure, sizeof(failure));
-			if (result < 0) {
-				throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
-			}
-			if (result > 0) {
-				process->noteExecFailed(generation, managed);
-			} else if (!managed) {
-				process->notifyDead();
-			}
-		}));
-	return 0;
+		char failure;
+		int result;
+		do {
+			result = read(fd->fd(), &failure, sizeof(failure));
+		} while (result < 0 && errno == EINTR);
+		if (result != 0) {
+			process->noteExecFailed(generation, managed);
+		} else if (!managed) {
+			process->notifyDead();
+		}
+	};
+	int error = 0;
+	try {
+		Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp,
+			false, true, onHangUp));
+	} catch (const std::system_error& failure) {
+		error = failure.code().value();
+	} catch (const std::bad_alloc&) {
+		error = ENOMEM;
+	} catch (const std::length_error&) {
+		error = ENOMEM;
+	}
+	if (error != 0) {
+		process->noteExecFailed(generation, managed);
+	}
+	return -error;
 }
 
 void DarlingServer::Call::LaunchExecCheckout::processCall() {
@@ -669,6 +689,55 @@ void DarlingServer::Call::LaunchExecCheckout::processCall() {
 
 	uint64_t generation;
 	_sendReply(watchExecCheckout(process, *thread, _body.exec_listener_pipe, true, std::nullopt, generation, std::move(bytes)));
+}
+
+void DarlingServer::Call::SpawnLaunchExecCheckout::processCall() {
+	uint64_t generation = 0;
+	auto checkout = [&]() -> int {
+		auto thread = _thread.lock();
+		auto process = thread ? thread->process() : nullptr;
+		if (!process) {
+			return -ESRCH;
+		}
+		if (_body.bootstrap_ticket == 0 || _body.requirement_size == 1 ||
+				_body.requirement_size > DSERVER_LAUNCH_REQUIREMENT_MAX) {
+			return -EINVAL;
+		}
+
+		std::vector<uint8_t> bytes(_body.requirement_size);
+		if (!bytes.empty()) {
+			iovec destination{bytes.data(), bytes.size()};
+			iovec source{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.requirement)), bytes.size()};
+			ssize_t copied = process_vm_readv(process->id(), &destination, 1, &source, 1, 0);
+			if (copied < 0 || static_cast<size_t>(copied) != bytes.size()) {
+				return copied < 0 ? -errno : -EFAULT;
+			}
+		}
+
+		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
+		{
+			std::unique_lock lock(thread->_rwlock);
+			if (!thread->_spawnBootstrap || thread->_spawnBootstrap->ticket != _body.bootstrap_ticket) {
+				return -ENOENT;
+			}
+			right.reset(thread->_takeSpawnBootstrapPortLocked());
+		}
+		return watchExecCheckout(process, *thread, _body.exec_listener_pipe, true, std::nullopt,
+			generation, std::move(bytes), &right);
+	};
+	int error = checkout();
+	_sendReply(error, generation);
+}
+
+void DarlingServer::Call::SpawnLaunchExecCancel::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH);
+		return;
+	}
+	process->cancelSpawnBootstrapExec(_body.generation);
+	_sendReply(0);
 }
 
 void DarlingServer::Call::DatalessExecCheckout::processCall() {

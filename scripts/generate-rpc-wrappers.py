@@ -1163,6 +1163,18 @@ calls = [
 		('flags', 'uint32_t'),
 	]),
 
+	('spawn_launch_exec_checkout', [
+		('exec_listener_pipe', '@fd'),
+		('requirement', 'void*', 'uint64_t'),
+		('requirement_size', 'uint64_t'),
+		('bootstrap_ticket', 'uint64_t'),
+	], [
+		('generation', 'uint64_t'),
+	]),
+
+	('spawn_launch_exec_cancel', [
+		('generation', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
