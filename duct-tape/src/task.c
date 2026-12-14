@@ -52,8 +52,9 @@ bool dtape_spawn_bootstrap_copy(uint32_t name, dtape_spawn_bootstrap_port_t** po
 	}
 
 	ipc_port_t right = ip_object_to_port(object);
-	// Match task_set_special_port for every action, including those replaced by a later action.
-	if (right->ip_immovable_receive || right->ip_immovable_send) {
+	// A receive right can stay pinned in its owning task while its send
+	// rights move between tasks. Bootstrap checkout only copies a send right.
+	if (right->ip_immovable_send) {
 		ipc_port_release_send(right);
 		return false;
 	}
@@ -62,7 +63,12 @@ bool dtape_spawn_bootstrap_copy(uint32_t name, dtape_spawn_bootstrap_port_t** po
 }
 
 int dtape_spawn_bootstrap_set(dtape_task_t* child, dtape_spawn_bootstrap_port_t* port) {
-	kern_return_t result = task_set_special_port(&child->xnu_task, TASK_BOOTSTRAP_PORT, port);
+	if (task_is_driver(current_task()) || (IP_VALID(port) && port->ip_immovable_send)) {
+		return -EINVAL;
+	}
+	// The general setter also rejects immovable receive rights. The spawn
+	// ticket owns a validated send right and can only set the bootstrap port.
+	kern_return_t result = task_set_special_port_internal(&child->xnu_task, TASK_BOOTSTRAP_PORT, port);
 	switch (result) {
 		case KERN_SUCCESS:
 			return 0;
