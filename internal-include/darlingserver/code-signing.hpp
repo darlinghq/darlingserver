@@ -115,6 +115,10 @@ namespace DarlingServer {
 		 */
 		Image verifyImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted);
 
+		// Validate a dyld cache's embedded CodeDirectory and its covered pages.
+		// Returns -ENOEXEC for a non-cache so fcntl can preserve its Mach-O behavior.
+		int verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize);
+
 		/**
 		 * Like verifyImage, but the flags are exactly what macOS reports, whatever @p checks is.
 		 * verifyImage applies `reportedFlags` to this.

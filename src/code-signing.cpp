@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
@@ -629,6 +630,83 @@ int DarlingServer::CodeSigning::verifySimulatorLoader(int fd, uint64_t imageOffs
 	}
 	uint64_t mask = (uint64_t{1} << image.pageSizeLog2) - 1;
 	signedEnd = (image.state.code_limit + mask) & ~mask;
+	return 0;
+}
+
+int DarlingServer::CodeSigning::verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize) {
+	// The common dyld cache header places the signature offset and size
+	// at bytes 40 and 48 respectively. Both fields are little-endian.
+	std::array<uint8_t, 56> head;
+	struct stat before;
+	if (fstat(fd, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size < static_cast<off_t>(head.size()) ||
+			!readAt(fd, 0, head.data(), head.size()) || memcmp(head.data(), "dyld_v1 ", 8) != 0) {
+		return -ENOEXEC;
+	}
+
+	const auto headerValue = [&head](size_t offset) {
+		uint64_t value = 0;
+		for (size_t byte = 0; byte < sizeof(value); ++byte) {
+			value |= static_cast<uint64_t>(head[offset + byte]) << (8 * byte);
+		}
+		return value;
+	};
+	const auto fileSize = static_cast<uint64_t>(before.st_size);
+	if (signatureOffset < head.size() || signatureOffset > fileSize ||
+			signatureSize < 12 || signatureSize > maxSignatureSize ||
+			signatureSize != fileSize - signatureOffset || signatureOffset != headerValue(40)) {
+		return -EINVAL;
+	}
+	const auto headerSize = headerValue(48);
+	if (headerSize != 0 && headerSize != signatureSize) {
+		return -EINVAL;
+	}
+
+	dc_cs_image image{};
+	image.size = fileSize;
+	image.load_commands_end = head.size();
+	image.signature_offset = signatureOffset;
+	image.signature_size = signatureSize;
+	std::vector<uint8_t> signature(signatureSize);
+	char error[256];
+	if (!readAt(fd, signatureOffset, signature.data(), signature.size()) ||
+			dc_cs_parse_signature(signature.data(), signature.size(), &image, error, sizeof(error)) != 0 ||
+			image.code_limit != signatureOffset) {
+		return -EBADMSG;
+	}
+
+	if (image.cms_length != 0) {
+		std::array<uint8_t, 32> signerKey;
+		std::string cmsError;
+		if (verifyCms(image, signerKey, cmsError) != 0) {
+			return -EBADMSG;
+		}
+	}
+
+	// Batch file reads while verifying the original per-page hashes. A
+	// cache component can be several hundred megabytes, so keep memory bounded.
+	const uint64_t pageSize = 1ull << image.page_size_log2;
+	std::vector<uint8_t> buffer(std::max<uint64_t>(pageSize, 1024 * 1024));
+	for (uint64_t offset = 0; offset < signatureOffset;) {
+		const size_t count = std::min<uint64_t>(buffer.size(), signatureOffset - offset);
+		if (!readAt(fd, offset, buffer.data(), count)) {
+			return -EIO;
+		}
+		for (size_t position = 0; position < count; position += pageSize) {
+			const uint32_t slot = (offset + position) / pageSize;
+			const size_t length = std::min<uint64_t>(pageSize, count - position);
+			if (dc_cs_verify_page(&image, slot, buffer.data() + position, length) != 0) {
+				return -EBADMSG;
+			}
+		}
+		offset += count;
+	}
+
+	struct stat after;
+	if (fstat(fd, &after) != 0 || before.st_size != after.st_size ||
+			before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+			before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) {
+		return -EAGAIN;
+	}
 	return 0;
 }
 

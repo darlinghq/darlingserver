@@ -2607,6 +2607,24 @@ void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
 	_sendReply(code, signedEnd);
 }
 
+void DarlingServer::Call::CsVerifyDyldCache::processCall() {
+	auto thread = _thread.lock();
+	if (!thread || !thread->process()) {
+		_sendReply(-ESRCH);
+		return;
+	}
+
+	// Keep the request and its file descriptor alive if the guest thread
+	// exits while the blocking worker is still reading the cache.
+	auto call = std::static_pointer_cast<CsVerifyDyldCache>(thread->activeCall());
+	thread.reset();
+	auto result = std::make_shared<int>(-EIO);
+	Thread::runBlocking([call = std::move(call), result] {
+		*result = CodeSigning::verifyDyldCache(call->_body.file, call->_body.signature_offset, call->_body.signature_size);
+	});
+	_sendReply(*result);
+}
+
 //
 // IOSurface service (see "IOSurface service" in rpc-supplement.h)
 //
