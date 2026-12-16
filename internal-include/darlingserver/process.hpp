@@ -61,7 +61,7 @@ namespace DarlingServer {
 	public:
 		struct SpawnExecOptions {
 			std::optional<bool> datalessPolicy;
-			std::optional<dtape_spawn_bootstrap_port_t*> bootstrapPort;
+			dtape_spawn_port_actions_t* portActions = nullptr;
 		};
 
 		enum class Architecture {
@@ -173,7 +173,7 @@ namespace DarlingServer {
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
 		// Only the checked-in fork image can receive a spawn bootstrap action.
-		bool _spawnBootstrapEligible = false;
+		bool _spawnPortsEligible = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
 		// Process-scoped I/O policy, inherited at fork and kept across exec.
@@ -185,7 +185,7 @@ namespace DarlingServer {
 		uint64_t _execGeneration = 0;
 		std::optional<SpawnExecOptions> _execSpawnOptions;
 		void _completeExecCheckoutLocked();
-		dtape_spawn_bootstrap_port_t* _discardSpawnExecOptionsLocked();
+		dtape_spawn_port_actions_t* _discardSpawnExecOptionsLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;

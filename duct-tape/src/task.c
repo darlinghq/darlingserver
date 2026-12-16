@@ -35,7 +35,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-bool dtape_spawn_bootstrap_copy(uint32_t name, dtape_spawn_bootstrap_port_t** port) {
+struct dtape_spawn_port_actions {
+	bool set_bootstrap;
+	ipc_port_t bootstrap;
+	ipc_port_t* registered;
+	uint32_t registered_count;
+};
+
+static bool dtape_spawn_copy_port(uint32_t name, ipc_port_t* port) {
 	*port = IP_NULL;
 	if (name == MACH_PORT_NULL) {
 		return true;
@@ -52,7 +59,7 @@ bool dtape_spawn_bootstrap_copy(uint32_t name, dtape_spawn_bootstrap_port_t** po
 	}
 
 	ipc_port_t right = ip_object_to_port(object);
-	// Match task_set_special_port for every action, including those replaced by a later action.
+	// Match task_set_special_port and mach_ports_register for every action.
 	if (right->ip_immovable_receive || right->ip_immovable_send) {
 		ipc_port_release_send(right);
 		return false;
@@ -61,22 +68,85 @@ bool dtape_spawn_bootstrap_copy(uint32_t name, dtape_spawn_bootstrap_port_t** po
 	return true;
 }
 
-int dtape_spawn_bootstrap_set(dtape_task_t* child, dtape_spawn_bootstrap_port_t* port) {
-	kern_return_t result = task_set_special_port(&child->xnu_task, TASK_BOOTSTRAP_PORT, port);
-	switch (result) {
-		case KERN_SUCCESS:
-			return 0;
-		case KERN_FAILURE:
-			return -ESRCH;
-		default:
-			return -EINVAL;
-	}
-}
-
-void dtape_spawn_bootstrap_release(dtape_spawn_bootstrap_port_t* port) {
+static void dtape_spawn_release_port(ipc_port_t port) {
 	if (IP_VALID(port)) {
 		ipc_port_release_send(port);
 	}
+}
+
+void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions) {
+	if (!actions) {
+		return;
+	}
+	dtape_spawn_release_port(actions->bootstrap);
+	if (actions->registered) {
+		for (uint32_t i = 0; i < actions->registered_count; i++) {
+			dtape_spawn_release_port(actions->registered[i]);
+		}
+		kfree(actions->registered, actions->registered_count * sizeof(ipc_port_t));
+	}
+	free(actions);
+}
+
+int dtape_spawn_port_actions_prepare(const uint32_t* names, uint32_t bootstrap_count,
+		uint32_t registered_count, dtape_spawn_port_actions_t** prepared) {
+	*prepared = NULL;
+	if (registered_count > TASK_PORT_REGISTER_MAX) {
+		return -EINVAL;
+	}
+	dtape_spawn_port_actions_t* actions = calloc(1, sizeof(*actions));
+	if (!actions) {
+		return -ENOMEM;
+	}
+	actions->set_bootstrap = bootstrap_count != 0;
+	if (registered_count) {
+		const size_t bytes = registered_count * sizeof(ipc_port_t);
+		actions->registered = kalloc(bytes);
+		if (!actions->registered) {
+			dtape_spawn_port_actions_destroy(actions);
+			return -ENOMEM;
+		}
+		memset(actions->registered, 0, bytes);
+		actions->registered_count = registered_count;
+	}
+	for (uint32_t i = 0; i < bootstrap_count; i++) {
+		ipc_port_t port;
+		if (!dtape_spawn_copy_port(names[i], &port)) {
+			dtape_spawn_port_actions_destroy(actions);
+			return -EINVAL;
+		}
+		dtape_spawn_release_port(actions->bootstrap);
+		actions->bootstrap = port;
+	}
+	for (uint32_t i = 0; i < registered_count; i++) {
+		if (!dtape_spawn_copy_port(names[bootstrap_count + i], &actions->registered[i])) {
+			dtape_spawn_port_actions_destroy(actions);
+			return -EINVAL;
+		}
+	}
+	*prepared = actions;
+	return 0;
+}
+
+int dtape_spawn_port_actions_apply(dtape_task_t* child, dtape_spawn_port_actions_t* actions) {
+	task_t task = &child->xnu_task;
+	if (actions->set_bootstrap) {
+		kern_return_t result = task_set_special_port(task, TASK_BOOTSTRAP_PORT, actions->bootstrap);
+		if (result != KERN_SUCCESS) {
+			return result == KERN_FAILURE ? -ESRCH : -EINVAL;
+		}
+		actions->bootstrap = IP_NULL;
+	}
+	if (actions->registered_count) {
+		kern_return_t result = mach_ports_register(task, actions->registered, actions->registered_count);
+		if (result != KERN_SUCCESS) {
+			return -EINVAL;
+		}
+		// The kernel consumed the send rights and the kalloc'd array.
+		actions->registered = NULL;
+		actions->registered_count = 0;
+	}
+	return 0;
 }
 
 struct dtape_proc {

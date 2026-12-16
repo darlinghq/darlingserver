@@ -1049,6 +1049,10 @@ calls = [
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
+	('spawn_ports_prepare', [
+		('names', 'const uint32_t*', 'uint64_t'),
+		('bootstrap_count', 'uint32_t'),
+		('registered_count', 'uint32_t'),
 	('thread_set_voucher', [
 		('voucher_name', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
@@ -1095,6 +1099,14 @@ calls = [
 		('darwin_errno', 'int32_t'),
 	]),
 
+	('spawn_ports_apply', [
+		('parent_tid', 'int32_t'),
+		('ticket', 'uint64_t'),
+	], []),
+
+	('spawn_ports_cancel', [
+		('ticket', 'uint64_t'),
+	], []),
 	# Instance reports carry the phase and workload complexity separately
 	# from the fixed ABI of the legacy work_interval_ctl notification.
 	('work_interval_instance', [
@@ -1129,7 +1141,7 @@ calls = [
 	('spawn_exec_checkout', [
 		('exec_listener_pipe', '@fd'),
 		('dataless_policy', 'int32_t'),
-		('bootstrap_ticket', 'uint64_t'),
+		('ports_ticket', 'uint64_t'),
 	], [
 		('generation', 'uint64_t'),
 	]),
