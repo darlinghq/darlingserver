@@ -1053,6 +1053,10 @@ calls = [
 		('names', 'const uint32_t*', 'uint64_t'),
 		('bootstrap_count', 'uint32_t'),
 		('registered_count', 'uint32_t'),
+	], [
+		('ticket', 'uint64_t'),
+	]),
+
 	('thread_set_voucher', [
 		('voucher_name', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
@@ -1159,22 +1163,6 @@ calls = [
 		('generation', 'uint64_t'),
 	], []),
 
-	('spawn_bootstrap_prepare', [
-		('ports', 'const uint32_t*', 'uint64_t'),
-		('count', 'uint32_t'),
-	], [
-		('ticket', 'uint64_t'),
-	]),
-
-	('spawn_bootstrap_apply', [
-		('parent_tid', 'int32_t'),
-		('ticket', 'uint64_t'),
-	], []),
-
-	('spawn_bootstrap_cancel', [
-		('ticket', 'uint64_t'),
-	], []),
-
 	# Record a signed manager's responsibility for its own child.
 	('set_process_responsibility', [
 		('pid', 'int32_t'),
@@ -1185,6 +1173,8 @@ calls = [
 		('pid', 'int32_t'),
 	], [
 		('responsible_pid', 'int32_t'),
+	]),
+
 	# Snapshot the signed image only if the PID's current task matches the audit-token version.
 	('cs_copy_entitlements_by_audit', [
 		('pid', 'int32_t'),
