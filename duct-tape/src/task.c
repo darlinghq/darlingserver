@@ -406,6 +406,10 @@ void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
 	*pid_version = proc_pidversion(proc);
 }
 
+uint32_t dtape_task_pidversion(dtape_task_t* task) {
+	return proc_pidversion(task->bsd_proc);
+}
+
 uint32_t proc_persona_id(proc_t proc) {
 	return persona_id_from_proc(proc);
 }

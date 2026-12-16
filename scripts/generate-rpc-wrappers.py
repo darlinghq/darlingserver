@@ -1144,6 +1144,17 @@ calls = [
 	('spawn_bootstrap_cancel', [
 		('ticket', 'uint64_t'),
 	], []),
+
+	# Snapshot the signed image only if the PID's current task matches the audit-token version.
+	('cs_copy_entitlements_by_audit', [
+		('pid', 'int32_t'),
+		('pidversion', 'uint32_t'),
+		('der', 'bool'),
+		('buffer', 'void*', 'uint64_t'),
+		('buffer_size', 'uint64_t'),
+	], [
+		('length', 'uint64_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

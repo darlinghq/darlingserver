@@ -419,6 +419,12 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 		_dtapeTask = newTask;
 
+		// Retire the old signature before exposing the new task identity.
+		auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
+		_resetCodeSigningState();
+		_csState.darling_flags |= kept;
+		_csMayRegister = true;
+
 		// now replace the main thread's duct-taped thread with a new one
 		auto oldThread = mainThread->_dtapeThread;
 		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
@@ -479,15 +485,6 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			mainThread->_s2cStaleMappingReusable = false;
 			mainThread->_s2cStaleMappings.clear();
 			mainThread->_s2cReusableStaleMappings.clear();
-		}
-
-		// the new image has not been verified yet, and it starts under the policy in effect now;
-		// a denial of attachment and a sandbox survive the exec
-		{
-			auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
-			_resetCodeSigningState();
-			_csState.darling_flags |= kept;
-			_csMayRegister = true;
 		}
 	}
 
@@ -1310,12 +1307,23 @@ uint32_t DarlingServer::Process::guestUID() const {
 
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
 	std::shared_lock lock(_rwlock);
-	return _csState;
+	auto state = _csState;
+	state.audit_pidversion = !_dead && _dtapeTask ? dtape_task_pidversion(_dtapeTask) : 0;
+	return state;
 };
 
 std::shared_ptr<const DarlingServer::CodeSigning::Image> DarlingServer::Process::codeSigningImage() const {
 	std::shared_lock lock(_rwlock);
 	return _csImage;
+};
+
+bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const {
+	std::shared_lock lock(_rwlock);
+	if (version == 0 || _dead || !_dtapeTask || dtape_task_pidversion(_dtapeTask) != version) {
+		return false;
+	}
+	image = _csImage;
+	return true;
 };
 
 bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image) {
