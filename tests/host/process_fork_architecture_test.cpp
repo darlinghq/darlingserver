@@ -78,7 +78,7 @@ namespace DarlingServer {
 
 		ID _pid;
 		NSID _nspid;
-		bool _spawnBootstrapEligible = false;
+		bool _spawnPortsEligible = false;
 		Architecture _architecture;
 		std::shared_ptr<FD> _pidfd;
 		FD _procDirectory;
@@ -87,6 +87,7 @@ namespace DarlingServer {
 		std::shared_ptr<FD> _vchrootDescriptor;
 		dtape_task_t* _dtapeTask = nullptr;
 		std::weak_ptr<Process> _parentProcess;
+		std::weak_ptr<Process> _responsibleProcess;
 		bool _forkParentGone = false;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		std::vector<uint32_t> _groups;

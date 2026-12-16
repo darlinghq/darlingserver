@@ -2179,15 +2179,6 @@ dtape_spawn_port_actions_t* DarlingServer::Thread::_takeSpawnPortsLocked() {
 	return actions;
 };
 
-void DarlingServer::Thread::discardSpawnBootstrapPort() {
-	dtape_spawn_bootstrap_port_t* pending;
-	{
-		std::unique_lock lock(_rwlock);
-		pending = _takeSpawnBootstrapPortLocked();
-	}
-	dtape_spawn_bootstrap_release(pending);
-};
-
 void DarlingServer::Thread::notifyDead() {
 	bool canRelease = false;
 	dtape_spawn_port_actions_t* spawnPorts;

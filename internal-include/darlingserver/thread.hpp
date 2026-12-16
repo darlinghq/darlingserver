@@ -371,7 +371,6 @@ namespace DarlingServer {
 		/**
 		 * Informs this Thread instance that the thread it was managing has died.
 		 */
-		void discardSpawnBootstrapPort();
 		void notifyDead();
 		bool isDead() const;
 
