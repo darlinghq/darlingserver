@@ -52,7 +52,12 @@ long sysconf(int name);
 int memfd_create(const char *name, unsigned int flags);
 
 int close(int fd);
+int open(const char* path, int flags, ...);
 int ftruncate(int fd, off_t length);
+int snprintf(char* buffer, size_t size, const char* format, ...);
+
+#define LINUX_O_RDONLY 0
+#define LINUX_O_CLOEXEC 02000000
 
 #define MAP_ANONYMOUS 0x20
 #define MAP_SHARED 0x01
@@ -845,6 +850,32 @@ static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor_create(uint6
 	return descriptor;
 };
 
+// A host mapping can begin inside a shared descriptor, for example after mprotect
+// splits the mapping or a caller maps only part of a named entry.
+static dtape_map_shared_descriptor_t* dtape_descriptor_for_region(
+		const dtape_memory_region_info_t* region, uintptr_t address, size_t size,
+		uint64_t* byte_offset) {
+	if (!region->shared || address < region->start_address)
+		return NULL;
+
+	uint64_t relative = address - region->start_address;
+	if (relative > UINT64_MAX - region->map_offset)
+		return NULL;
+
+	uint64_t offset = region->map_offset + relative;
+	dtape_map_shared_descriptor_t* descriptor =
+		dtape_map_shared_descriptor_find(region->device, region->inode);
+	if (!descriptor)
+		return NULL;
+	if (offset > descriptor->size || size > descriptor->size - offset) {
+		dtape_map_shared_descriptor_release(descriptor);
+		return NULL;
+	}
+
+	*byte_offset = offset;
+	return descriptor;
+};
+
 // the VM_PROT_* bits of the protection of a region as the task's memory hooks report it
 static vm_prot_t dtape_prot_from_region(int protection) {
 	vm_prot_t prot = VM_PROT_NONE;
@@ -1005,20 +1036,11 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 			return KERN_PROTECTION_FAILURE;
 		}
 
-		if (!(permission & MAP_MEM_VM_COPY) && region_info.shared) {
+		if (!(permission & MAP_MEM_VM_COPY)) {
 			// A range that is a mapping of a descriptor's memfd (an entry mapped by mach_vm_map or a range
 			// shared by mach_vm_remap, here or in the task this one was forked from) is shared through that
 			// object, at the offset the mapping has in it.
-			descriptor = dtape_map_shared_descriptor_find(region_info.device, region_info.inode);
-			if (descriptor) {
-				uint64_t object_offset = region_info.map_offset + (map_start - region_info.start_address);
-				if (object_offset + map_size > descriptor->size) {
-					dtape_map_shared_descriptor_release(descriptor);
-					descriptor = NULL;
-				} else {
-					entry_offset = object_offset;
-				}
-			}
+			descriptor = dtape_descriptor_for_region(&region_info, map_start, map_size, &entry_offset);
 		}
 
 		if (!descriptor && !(permission & MAP_MEM_VM_COPY)) {
@@ -1344,6 +1366,19 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
 // maps `page_count` pages in the task: anonymous memory if `descriptor` is NULL, otherwise its memfd (shared) from `page_offset`
 static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_t* descriptor, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
 	if (descriptor) {
+		if (flags & dtape_memory_flag_readonly_backing) {
+			// A shared Linux mapping of a writable fd permits mprotect to add write
+			// access later. Reopen the same object without granting that right.
+			char path[sizeof("/proc/self/fd/2147483647")];
+			snprintf(path, sizeof(path), "/proc/self/fd/%d", descriptor->memfd);
+			int fd = open(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+			if (fd < 0)
+				return 0;
+			uintptr_t mapped = dtape_hooks->task_map_file(map->dtape_task->context, fd, page_count, prot,
+				address, page_offset, flags & ~dtape_memory_flag_readonly_backing);
+			close(fd);
+			return mapped;
+		}
 		return dtape_hooks->task_map_file(map->dtape_task->context, descriptor->memfd, page_count, prot, address, page_offset, flags);
 	} else {
 		return dtape_hooks->task_allocate_pages(map->dtape_task->context, page_count, prot, address, flags);
@@ -1443,12 +1478,14 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	dtape_map_shared_descriptor_t* copy_source = (copy && descriptor) ? descriptor : NULL;
 	dtape_map_shared_descriptor_t* map_descriptor = copy_source ? NULL : descriptor;
 	int map_prot = copy_source ? (PROT_READ | PROT_WRITE) : prot;
+	dtape_memory_flags_t backing_flags = map_descriptor && !(max_protection & VM_PROT_WRITE)
+		? dtape_memory_flag_readonly_backing : dtape_memory_flag_none;
 
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
 		if (((*address & ~page_mask) & mask) != 0) {
 			kr = KERN_NO_SPACE;
 		} else {
-			dtape_memory_flags_t memflags = dtape_memory_flag_fixed;
+			dtape_memory_flags_t memflags = dtape_memory_flag_fixed | backing_flags;
 			if (flags & VM_FLAGS_OVERWRITE) {
 				memflags |= dtape_memory_flag_overwrite;
 			}
@@ -1459,7 +1496,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 		}
 	} else if ((mask | page_mask) == page_mask) {
 		// *address is only a hint for where to start looking
-		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, dtape_memory_flag_none);
+		mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, *address & ~page_mask, page_offset, backing_flags);
 		if (!mapped) {
 			kr = KERN_NO_SPACE;
 		}
@@ -1482,7 +1519,8 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 				uintptr_t reserved_end = reserved + reserved_pages * page_size;
 				uintptr_t mapped_end = aligned + page_count * page_size;
 
-				mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset, dtape_memory_flag_fixed | dtape_memory_flag_overwrite);
+				mapped = dtape_task_map_pages(target_map, map_descriptor, page_count, map_prot, aligned, page_offset,
+					dtape_memory_flag_fixed | dtape_memory_flag_overwrite | backing_flags);
 				if (!mapped) {
 					kr = KERN_NO_SPACE;
 					dtape_hooks->task_free_pages(target_map->dtape_task->context, reserved, reserved_pages);
@@ -1649,6 +1687,9 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 	if (error == 3 /* Linux ESRCH */) {
 		// the task died (also while the call was under way): what a message to a dead task's port gets on macOS
 		return MACH_SEND_INVALID_DEST;
+	}
+	if (error == 13 /* Linux EACCES */) {
+		return KERN_PROTECTION_FAILURE;
 	}
 	if (error != 0) {
 		return KERN_FAILURE;
@@ -1932,6 +1973,169 @@ out:
 	return kr;
 };
 
+typedef struct dtape_remap_piece {
+	struct dtape_remap_piece* next;
+	dtape_memory_region_info_t region;
+	dtape_map_shared_entry_t* source;
+	dtape_map_shared_entry_t* target;
+	uintptr_t address;
+	size_t size;
+} dtape_remap_piece_t;
+
+static void dtape_remap_pieces_destroy(dtape_remap_piece_t* piece) {
+	while (piece) {
+		dtape_remap_piece_t* next = piece->next;
+		if (piece->source)
+			dtape_map_shared_entry_destroy(piece->source);
+		if (piece->target)
+			dtape_map_shared_entry_destroy(piece->target);
+		free(piece);
+		piece = next;
+	}
+};
+
+static kern_return_t dtape_remap_prepare_piece(vm_map_t map, dtape_remap_piece_t* piece, size_t page_size) {
+	uint64_t offset = 0;
+	dtape_map_shared_descriptor_t* descriptor =
+		dtape_descriptor_for_region(&piece->region, piece->address, piece->size, &offset);
+	kern_return_t kr = KERN_SUCCESS;
+	if (!descriptor) {
+		// Copying an independently shared file to a new object would disconnect its aliases.
+		if (piece->region.shared)
+			return KERN_NOT_SUPPORTED;
+
+		void* staging;
+		descriptor = dtape_memory_entry_descriptor_create(piece->size, &staging);
+		if (!descriptor)
+			return KERN_RESOURCE_SHORTAGE;
+		kr = copyinmap(map, piece->address, staging, piece->size);
+		munmap(staging, piece->size);
+		if (kr == KERN_SUCCESS) {
+			piece->source = dtape_map_shared_entry_create(piece->address, piece->size, 0, descriptor);
+			if (!piece->source)
+				kr = KERN_RESOURCE_SHORTAGE;
+		}
+	}
+
+	if (kr == KERN_SUCCESS) {
+		piece->target = dtape_map_shared_entry_create(0, piece->size, offset / page_size, descriptor);
+		if (!piece->target)
+			kr = KERN_RESOURCE_SHORTAGE;
+	}
+	dtape_map_shared_descriptor_release(descriptor);
+	return kr;
+};
+
+static bool dtape_remap_piece_unchanged(vm_map_t map, const dtape_remap_piece_t* piece) {
+	dtape_memory_region_info_t current;
+	const dtape_memory_region_info_t* original = &piece->region;
+	return dtape_hooks->task_get_memory_region_info(map->dtape_task->context, piece->address, &current) &&
+		current.start_address == original->start_address &&
+		current.page_count == original->page_count &&
+		current.map_offset == original->map_offset &&
+		current.device == original->device && current.inode == original->inode &&
+		current.shared == original->shared && current.protection == original->protection;
+};
+
+// Keep one backing object and protection per source piece. A table grown by
+// remapping its old part must continue aliasing the older table after another grow.
+static kern_return_t mach_vm_remap_shared_pieces(vm_map_t target_map, mach_vm_offset_t* address,
+		mach_vm_offset_t mask, int flags, vm_map_t src_map, uintptr_t start,
+		uintptr_t end, uintptr_t data_offset, vm_prot_t* cur_protection,
+		vm_prot_t* max_protection) {
+	const size_t page_size = sysconf(_SC_PAGESIZE);
+	const dtape_memory_flags_t overwrite = dtape_memory_flag_fixed | dtape_memory_flag_overwrite;
+	dtape_remap_piece_t* pieces = NULL;
+	dtape_remap_piece_t** next_piece = &pieces;
+	vm_prot_t common_protection = VM_PROT_ALL;
+	mach_vm_offset_t destination = *address;
+	size_t size = end - start;
+	kern_return_t kr = KERN_SUCCESS;
+
+	// Collect all pieces before changing either map. Gaps and unsupported backing
+	// objects fail here, before any part of the destination can be replaced.
+	for (uintptr_t at = start; at < end;) {
+		dtape_remap_piece_t* piece = calloc(1, sizeof(*piece));
+		if (!piece) {
+			kr = KERN_RESOURCE_SHORTAGE;
+			goto out;
+		}
+		*next_piece = piece;
+		next_piece = &piece->next;
+		piece->address = at;
+		if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, at, &piece->region) ||
+				piece->region.start_address > at) {
+			kr = KERN_INVALID_ADDRESS;
+			goto out;
+		}
+		uint64_t last = piece->region.start_address + piece->region.page_count * page_size;
+		if (last <= at) {
+			kr = KERN_INVALID_ADDRESS;
+			goto out;
+		}
+		piece->size = (last < end ? last : end) - at;
+		kr = dtape_remap_prepare_piece(src_map, piece, page_size);
+		if (kr != KERN_SUCCESS)
+			goto out;
+		common_protection &= dtape_prot_from_region(piece->region.protection);
+		at += piece->size;
+	}
+
+	for (dtape_remap_piece_t* piece = pieces; piece; piece = piece->next) {
+		if (!dtape_remap_piece_unchanged(src_map, piece)) {
+			kr = KERN_INVALID_ADDRESS;
+			goto out;
+		}
+	}
+
+	for (dtape_remap_piece_t* piece = pieces; piece; piece = piece->next) {
+		if (!piece->source)
+			continue;
+		// As with the uniform remap, writes racing copyinmap and this replacement
+		// cannot be made atomic across the host's address spaces.
+		int prot = dtape_linux_protection(dtape_prot_from_region(piece->region.protection));
+		uintptr_t mapped = dtape_task_map_pages(src_map, piece->source->descriptor,
+			piece->size / page_size, prot, piece->address, 0, overwrite);
+		if (mapped != piece->address) {
+			kr = KERN_FAILURE;
+			goto out;
+		}
+		dtape_map_insert_shared_entry(src_map, piece->source);
+		piece->source = NULL;
+	}
+
+	kr = mach_vm_map_external(target_map, &destination, size, mask,
+		flags & (VM_FLAGS_ANYWHERE | VM_FLAGS_OVERWRITE), IP_NULL, 0, FALSE,
+		VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_DEFAULT);
+	if (kr != KERN_SUCCESS)
+		goto out;
+
+	for (dtape_remap_piece_t* piece = pieces; piece; piece = piece->next) {
+		uintptr_t target_address = destination + (piece->address - start);
+		int prot = dtape_linux_protection(dtape_prot_from_region(piece->region.protection));
+		uintptr_t mapped = dtape_task_map_pages(target_map, piece->target->descriptor,
+			piece->size / page_size, prot, target_address, piece->target->page_offset, overwrite);
+		if (mapped != target_address) {
+			dtape_hooks->task_free_pages(target_map->dtape_task->context, destination, size / page_size);
+			kr = KERN_FAILURE;
+			goto out;
+		}
+		piece->target->address = target_address;
+	}
+
+	for (dtape_remap_piece_t* piece = pieces; piece; piece = piece->next) {
+		dtape_map_insert_shared_entry(target_map, piece->target);
+		piece->target = NULL;
+	}
+	*address = destination + ((flags & VM_FLAGS_RETURN_DATA_ADDR) ? data_offset : 0);
+	*cur_protection = common_protection;
+	*max_protection = VM_PROT_ALL;
+
+out:
+	dtape_remap_pieces_destroy(pieces);
+	return kr;
+};
+
 static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t size, mach_vm_offset_t mask, int flags, vm_map_t src_map, mach_vm_offset_t memory_address, vm_prot_t* cur_protection, vm_prot_t* max_protection, vm_inherit_t inheritance) {
 	kern_return_t kr = KERN_SUCCESS;
 	int memfd = -1;
@@ -1943,18 +2147,27 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 	dtape_map_shared_descriptor_t* descriptor = NULL;
 	dtape_map_shared_entry_t* src_shared_entry = NULL;
 	dtape_map_shared_entry_t* target_shared_entry = NULL;
+	uint64_t byte_offset = 0;
 	dtape_map_shared_entry_t* src_existing_entries[8];
 	size_t src_existing_entry_count = 0;
 
 	// the task's pages are the host's (the map's page size), which on arm64 can be smaller than XNU's (PAGE_SIZE):
 	// rounding to XNU's would share, and replace, the task's neighbouring pages as well
+	if (size == 0 || memory_address > UINTPTR_MAX - VM_MAP_PAGE_MASK(src_map) ||
+			size > UINTPTR_MAX - VM_MAP_PAGE_MASK(src_map) - memory_address)
+		return KERN_INVALID_ARGUMENT;
 	uintptr_t end_memaddr = vm_map_round_page(memory_address + size, VM_MAP_PAGE_MASK(src_map));
 	uintptr_t start_memaddr = vm_map_trunc_page(memory_address, VM_MAP_PAGE_MASK(src_map));
 	size_t map_size = end_memaddr - start_memaddr;
 
-	if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, memory_address, &region_info)) {
-		kr = KERN_FAILURE;
-		goto out;
+	if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, start_memaddr, &region_info) ||
+			region_info.start_address > start_memaddr)
+		return KERN_INVALID_ADDRESS;
+	bool needs_aligned_reservation = (flags & VM_FLAGS_ANYWHERE) && (mask & ~VM_MAP_PAGE_MASK(target_map));
+	if (needs_aligned_reservation ||
+			region_info.start_address + region_info.page_count * sysconf(_SC_PAGESIZE) < end_memaddr) {
+		return mach_vm_remap_shared_pieces(target_map, address, mask, flags, src_map,
+			start_memaddr, end_memaddr, memory_address - start_memaddr, cur_protection, max_protection);
 	}
 
 	if (region_info.protection & dtape_memory_protection_read) {
@@ -1970,6 +2183,10 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 		vm_prot |= VM_PROT_EXECUTE;
 	}
 
+	descriptor = dtape_descriptor_for_region(&region_info, start_memaddr, map_size, &byte_offset);
+	if (descriptor)
+		goto src_setup_done;
+
 	dtape_map_sweep_shared_entries(src_map, start_memaddr, map_size);
 	dtape_mutex_lock(&src_map->shared_entry_lock);
 
@@ -1979,6 +2196,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 		// special case for what LLDB does with dyld info
 		dtape_map_shared_descriptor_retain(src_existing_entries[0]->descriptor);
 		descriptor = src_existing_entries[0]->descriptor;
+		byte_offset = src_existing_entries[0]->page_offset * sysconf(_SC_PAGESIZE);
 		dtape_mutex_unlock(&src_map->shared_entry_lock);
 		goto src_setup_done;
 	} else if (src_existing_entry_count != 0) {
@@ -2054,7 +2272,9 @@ src_setup_done:
 				target_flags |= dtape_memory_flag_overwrite;
 			}
 		}
-		target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, req_addr, 0, target_flags);
+		target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd,
+			dtape_byte_count_to_page_count_round_up(map_size), prot, req_addr,
+			byte_offset / sysconf(_SC_PAGESIZE), target_flags);
 	}
 	if (!target_addr) {
 		// a fixed address that cannot be mapped (the range is in use and VM_FLAGS_OVERWRITE is not set) is KERN_NO_SPACE
@@ -2062,7 +2282,8 @@ src_setup_done:
 		goto out;
 	}
 
-	target_shared_entry = dtape_map_shared_entry_create(target_addr, map_size, 0, descriptor);
+	target_shared_entry = dtape_map_shared_entry_create(target_addr, map_size,
+		byte_offset / sysconf(_SC_PAGESIZE), descriptor);
 	if (!target_shared_entry) {
 		kr = KERN_RESOURCE_SHORTAGE;
 		goto out;

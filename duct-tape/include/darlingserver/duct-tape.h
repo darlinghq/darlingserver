@@ -56,6 +56,13 @@ typedef void (*dtape_kqchan_mach_port_notification_callback_f)(void* context);
  * An @p nsid value of `0` indicates the task being created is the kernel task.
  */
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
+// These run in a microthread. Copy resolves a send right in the current task and preserves literal null/dead names.
+// Set consumes a real right on success. A null right clears the child's bootstrap port.
+typedef struct dtape_spawn_port_actions dtape_spawn_port_actions_t;
+int dtape_spawn_port_actions_prepare(const uint32_t* names, uint32_t bootstrap_count,
+	uint32_t registered_count, dtape_spawn_port_actions_t** prepared);
+int dtape_spawn_port_actions_apply(dtape_task_t* child, dtape_spawn_port_actions_t* actions);
+void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 // arms a new thread with the task-wide debug state (task_set_state), if the task has one
 void dtape_thread_inherit_debug_state(dtape_thread_t* thread);
@@ -79,6 +86,10 @@ dtape_fileport_result_t dtape_fileport_makeport(dtape_task_t* task, int fd, uint
  * and `dtape_fileport_result_no_resources` if the descriptor could not be duplicated.
  */
 dtape_fileport_result_t dtape_fileport_makefd(dtape_task_t* task, uint32_t port_name, int* out_fd);
+
+int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argument, uint64_t length);
+int dtape_work_interval_instance(uint32_t phase, uint64_t interval, uint64_t start, uint64_t deadline,
+                                uint64_t finish, uint64_t complexity);
 
 void dtape_kqchan_mach_port_destroy(dtape_kqchan_mach_port_t* kqchan);
 void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
@@ -133,6 +144,9 @@ void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task)
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
 void dtape_task_set_executable_path(dtape_task_t* task, const char* path);
 void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]);
+void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
+	uint64_t* parent_unique_id, int32_t* pid_version);
+uint32_t dtape_task_pidversion(dtape_task_t* task);
 bool dtape_task_try_resume(dtape_task_t* task);
 /**
  * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
