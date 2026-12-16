@@ -1197,7 +1197,15 @@ filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev)
 	self->ith_continuation = NULL;
 	option |= MACH_RCV_TIMEOUT; // never wait
 	self->ith_state = MACH_RCV_IN_PROGRESS;
+#ifdef __DARLING__
+	/*
+	 * The channel's knote has no owning XNU kqueue and cannot
+	 * inherit synchronous IPC priority from copied-out port rights.
+	 */
+	self->ith_knote = ITH_KNOTE_NULL;
+#else
 	self->ith_knote = kn;
+#endif
 
 	wresult = ipc_mqueue_receive_on_thread(
 		mqueue,

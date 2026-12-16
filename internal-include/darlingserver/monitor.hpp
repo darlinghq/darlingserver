@@ -36,6 +36,7 @@ namespace DarlingServer {
 
 		void enable(bool edgeTriggered = false, bool oneshot = false);
 		void disable();
+		void setEvents(Event events);
 
 		std::shared_ptr<FD> fd() const;
 	};

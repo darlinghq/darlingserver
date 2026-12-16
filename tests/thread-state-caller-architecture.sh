@@ -50,11 +50,19 @@ enum { x86_THREAD_STATE32 = 1, x86_FLOAT_STATE32, x86_THREAD_STATE64, x86_FLOAT_
 #define x86_FLOAT_STATE32_COUNT (sizeof(x86_float_state32_t) / 4)
 #define ARM_THREAD_STATE64_COUNT (sizeof(arm_thread_state64_t) / 4)
 #define ARM_NEON_STATE64_COUNT (sizeof(arm_neon_state64_t) / 4)
+typedef arm_thread_state64_t dtape_arm64_thread_state_t;
+typedef arm_neon_state64_t dtape_arm64_float_state_t;
+#define DTAPE_ARM_THREAD_STATE64 ARM_THREAD_STATE64
+#define DTAPE_ARM_NEON_STATE64 ARM_NEON_STATE64
+#define DTAPE_ARM_THREAD_STATE64_COUNT ARM_THREAD_STATE64_COUNT
+#define DTAPE_ARM_NEON_STATE64_COUNT ARM_NEON_STATE64_COUNT
 #define LINUX_EFAULT 14
+#define LINUX_EINVAL 22
+#define KERN_SUCCESS 0
 #define LINUX_ENOSYS 38
 
 typedef enum { dserver_rpc_architecture_invalid, dserver_rpc_architecture_i386, dserver_rpc_architecture_x86_64,
-               dserver_rpc_architecture_arm32, dserver_rpc_architecture_arm64 } dserver_rpc_architecture_t;
+               dserver_rpc_architecture_arm32, dserver_rpc_architecture_arm64, dserver_rpc_architecture_ppc } dserver_rpc_architecture_t;
 typedef int kern_return_t;
 typedef unsigned int mach_msg_type_number_t, *thread_state_t;
 typedef void *thread_t;
@@ -107,17 +115,18 @@ static unsigned char *buffer(size_t n, unsigned char fill) {
 /* Each case prints its name first, so an ASan report or CHECK failure is attributed to it. */
 static void begin(const char *name) { printf("CASE: %s\n", name); fflush(stdout); copies = 0; }
 
-static void native_round_trip(void) {
+static void round_trip(const char *name, dserver_rpc_architecture_t architecture, const size_t sizes[2]) {
     dtape_thread_t thread;
-    unsigned char *t = buffer(native_sizes[0], 0x11), *f = buffer(native_sizes[1], 0x22);
-    begin("native caller loads and saves");
-    CHECK(dtape_thread_load_state_from_user(&thread, STATE_ARGS(native, (uintptr_t)t, (uintptr_t)f)) == 0);
+    unsigned char *t = buffer(sizes[0], 0x11), *f = buffer(sizes[1], 0x22);
+    the_task.architecture = architecture;
+    begin(name);
+    CHECK(dtape_thread_load_state_from_user(&thread, STATE_ARGS(architecture, (uintptr_t)t, (uintptr_t)f)) == 0);
     CHECK(copies == 2 && saved[0][0] == 0x11 && saved[1][0] == 0x22);
     /* A debugger changes the state while the thread waits in the server. */
     memset(saved, 0x5a, sizeof(saved));
-    CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(native, (uintptr_t)t, (uintptr_t)f)) == 0);
+    CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(architecture, (uintptr_t)t, (uintptr_t)f)) == 0);
     CHECK(copies == 4);
-    CHECK(t[0] == 0x5a && t[native_sizes[0] - 1] == 0x5a && f[0] == 0x5a && f[native_sizes[1] - 1] == 0x5a);
+    CHECK(t[0] == 0x5a && t[sizes[0] - 1] == 0x5a && f[0] == 0x5a && f[sizes[1] - 1] == 0x5a);
     free(t);
     free(f);
 }
@@ -152,11 +161,13 @@ static void foreign_save(void) {
 }
 
 int main(void) {
-    the_task.architecture = native;
-    native_round_trip();
+    round_trip("native caller loads and saves", native, native_sizes);
     foreign_load();
     foreign_save();
-    puts("PASS: a native caller transfers the state; an emulated caller's buffers are neither read nor written");
+#if defined(__x86_64__)
+    round_trip("ARM64 task and caller on x86-64", foreign, foreign_sizes);
+#endif
+    puts("PASS: state transfers use the matching caller and task architectures");
     return 0;
 }
 C

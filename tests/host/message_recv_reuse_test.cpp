@@ -83,7 +83,7 @@ static bool sendTagged(int s, const sockaddr_un* to, unsigned char tag, size_t l
 }
 
 // pops one message and checks that it is the one sendTagged() sent
-static bool popTagged(MessageQueue& q, unsigned char tag, size_t len, int nfds) {
+static bool popTagged(MessageQueue& q, unsigned char tag, size_t len, int nfds, bool wireSlots = false) {
 	auto m = q.pop();
 	if (!m || m->data().size() != len) return false;
 	for (size_t i = 0; i < len; ++i) {
@@ -91,7 +91,7 @@ static bool popTagged(MessageQueue& q, unsigned char tag, size_t len, int nfds) 
 	}
 	if ((int)m->descriptors().size() != nfds || m->pid() != getpid()) return false;
 	for (int i = 0; i < nfds; ++i) {
-		int fd = m->extractDescriptorAtIndex(0);
+		int fd = wireSlots ? m->extractDescriptorAtSlot(i) : m->extractDescriptorAtIndex(0);
 		unsigned char b = 0;
 		bool ok = fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC) && read(fd, &b, 1) == 1 && b == (unsigned char)(tag + i);
 		close(fd);
@@ -138,6 +138,10 @@ int main(int, char** argv) {
 		std::printf("  a round with one message, then an empty one: %u allocation(s)\n", allocations);
 		CHECK(allocations <= 2, "[reuse] receiving one message replaces only that message's buffer (at most a queue node besides)");
 		CHECK(popTagged(q, 10, 100, 2), "[reuse] the message arrives with its payload, sender credentials and descriptors");
+
+		sendTagged(client, &serverAddr, 11, 100, 2);
+		q.receiveMany(server);
+		CHECK(popTagged(q, 11, 100, 2, true), "[rpc] extraction preserves the remaining wire descriptor slots");
 
 		// slot 0 was used, slots 1.. were not: both kinds must still take a full-size message with 4 descriptors
 		for (int round = 0; round < 3; ++round) {

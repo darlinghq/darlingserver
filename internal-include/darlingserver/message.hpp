@@ -157,6 +157,12 @@ namespace DarlingServer {
 		int extractDescriptorAtIndex(size_t index);
 
 		/**
+		 * Transfers the descriptor at an original SCM_RIGHTS slot. Earlier
+		 * extractions leave empty slots and do not change the remaining indices.
+		 */
+		int extractDescriptorAtSlot(size_t slot);
+
+		/**
 		 * Gives up ownership of the descriptors previously held by this Message and acquires ownership
 		 * of the descriptors passed in the given vector.
 		 *

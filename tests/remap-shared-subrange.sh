@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the real mach_vm_remap_external_shared() and dtape_map_find_shared_entries_locked()
-# from duct-tape/src/memory.c on the host and check that a shared remap of the first page of a
-# region that is already shared reuses the existing shared object, one page long.
+# and the piecewise remap code from duct-tape/src/memory.c. Check that shared remaps
+# reuse existing objects, even when the source contains several mappings.
 # Usage: tests/remap-shared-subrange.sh [git revision]
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -28,10 +28,14 @@ cat >"$work/harness.c" <<'C'
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL: %s (line %d)\n", #c, __LINE__); exit(1); } } while (0)
 /* Values from duct-tape/xnu/osfmk/mach/kern_return.h, mach/vm_prot.h and mach/vm_statistics.h. */
 #define KERN_SUCCESS 0
+#define KERN_INVALID_ADDRESS 1
+#define KERN_INVALID_ARGUMENT 4
 #define KERN_FAILURE 5
 #define KERN_RESOURCE_SHORTAGE 6
 #define KERN_NO_SPACE 3
@@ -44,12 +48,15 @@ cat >"$work/harness.c" <<'C'
 #define VM_FLAGS_ANYWHERE 0x0001
 #define VM_FLAGS_OVERWRITE 0x4000
 #define VM_FLAGS_RETURN_DATA_ADDR 0x100000
+#define VM_INHERIT_DEFAULT 0
+#define IP_NULL NULL
+#define FALSE 0
 typedef int kern_return_t, vm_prot_t;
 typedef unsigned int vm_inherit_t;
 typedef uint64_t mach_vm_offset_t, mach_vm_size_t, vm_map_address_t;
 /* duct-tape/include/darlingserver/duct-tape/types.h */
 typedef enum { dtape_memory_protection_read = 1 << 0, dtape_memory_protection_write = 1 << 1, dtape_memory_protection_execute = 1 << 2 } dtape_memory_protection_t;
-typedef struct { uintptr_t start_address; uint64_t page_count, map_offset; dtape_memory_protection_t protection; bool shared; } dtape_memory_region_info_t;
+typedef struct { uintptr_t start_address; uint64_t page_count, map_offset, device, inode; dtape_memory_protection_t protection; bool shared; } dtape_memory_region_info_t;
 typedef enum { dtape_memory_flag_none = 0, dtape_memory_flag_fixed = 1 << 0, dtape_memory_flag_overwrite = 1 << 1 } dtape_memory_flags_t;
 
 /* Stand-ins for the shared-entry bookkeeping (an RB tree in darlingserver; a sorted array is enough here). */
@@ -96,6 +103,7 @@ static void dtape_map_shared_entry_destroy(dtape_map_shared_entry_t* entry) {
     free(entry);
 }
 static dtape_map_shared_entry_t* last_inserted;
+static struct entry_set* tracked_entries;
 static void dtape_map_insert_shared_entry(dtape_map_t* map, dtape_map_shared_entry_t* entry) {
     struct entry_set* set = &map->shared_entries;
     size_t i = set->count++;
@@ -108,17 +116,62 @@ static void dtape_map_insert_shared_entry(dtape_map_t* map, dtape_map_shared_ent
     last_inserted = entry;
 }
 
+static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_find(uint64_t device, uint64_t inode) {
+    for (size_t i = 0; i < tracked_entries->count; ++i) {
+        dtape_map_shared_descriptor_t* desc = tracked_entries->entries[i]->descriptor;
+        struct stat st;
+        CHECK(fstat(desc->memfd, &st) == 0);
+        if (st.st_dev == device && st.st_ino == inode) {
+            dtape_map_shared_descriptor_retain(desc);
+            return desc;
+        }
+    }
+    return NULL;
+}
+
+static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor_create(uint64_t size, void** mapping) {
+    int fd = memfd_create("darling-remap-test", MFD_CLOEXEC);
+    CHECK(fd >= 0 && ftruncate(fd, size) == 0);
+    *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(*mapping != MAP_FAILED);
+    return dtape_map_shared_descriptor_create(fd, size);
+}
+
 /* The "task" is this process: its memory is accessed directly. */
 /* Where the next "anywhere" mapping goes, if set: lets the test place it the way Linux places it in a guest. */
 static uintptr_t next_anywhere;
+static bool fail_second_piece;
+static uintptr_t remap_reservation;
 static bool hook_region_info(void* ctx, uintptr_t address, dtape_memory_region_info_t* info) {
-    (void)ctx; (void)address;
-    memset(info, 0, sizeof(*info));
-    info->protection = dtape_memory_protection_read | dtape_memory_protection_write;
-    return true;
+    (void)ctx;
+    FILE* maps = fopen("/proc/self/maps", "r");
+    CHECK(maps);
+    char line[1024], perms[5];
+    unsigned long start, end, offset, inode;
+    unsigned major, minor;
+    bool found = false;
+    while (fgets(line, sizeof(line), maps)) {
+        if (sscanf(line, "%lx-%lx %4s %lx %x:%x %lu", &start, &end, perms, &offset,
+                &major, &minor, &inode) != 7 || address < start || address >= end)
+            continue;
+        int prot = (perms[0] == 'r' ? dtape_memory_protection_read : 0) |
+            (perms[1] == 'w' ? dtape_memory_protection_write : 0) |
+            (perms[2] == 'x' ? dtape_memory_protection_execute : 0);
+        *info = (dtape_memory_region_info_t){start, (end - start) / page_size(), offset,
+            makedev(major, minor), inode, prot, perms[3] == 's'};
+        found = true;
+        break;
+    }
+    fclose(maps);
+    return found;
 }
 static uintptr_t hook_map_file(void* ctx, int fd, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
     (void)ctx;
+    if (fail_second_piece && address == remap_reservation + page_size()) {
+        dtape_memory_region_info_t first_piece;
+        CHECK(remap_reservation && hook_region_info(NULL, remap_reservation, &first_piece) && first_piece.shared);
+        return 0;
+    }
     if (!(flags & dtape_memory_flag_fixed) && next_anywhere) {
         address = next_anywhere;
         flags |= dtape_memory_flag_fixed;
@@ -127,10 +180,46 @@ static uintptr_t hook_map_file(void* ctx, int fd, uint64_t page_count, int prot,
     void* p = mmap((void*)address, page_count * page_size(), prot, MAP_SHARED | ((flags & dtape_memory_flag_fixed) ? MAP_FIXED : 0), fd, page_offset * page_size());
     return p == MAP_FAILED ? 0 : (uintptr_t)p;
 }
+static int hook_free_pages(void* ctx, uintptr_t address, size_t count) {
+    return munmap((void*)address, count * page_size());
+}
 static struct {
     bool (*task_get_memory_region_info)(void*, uintptr_t, dtape_memory_region_info_t*);
     uintptr_t (*task_map_file)(void*, int, uint64_t, int, uintptr_t, uint64_t, dtape_memory_flags_t);
-} hooks = { hook_region_info, hook_map_file }, *dtape_hooks = &hooks;
+    int (*task_free_pages)(void*, uintptr_t, size_t);
+} hooks = { hook_region_info, hook_map_file, hook_free_pages }, *dtape_hooks = &hooks;
+static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_t* desc,
+        size_t count, int prot, uintptr_t addr, uint64_t offset, dtape_memory_flags_t flags) {
+    return hook_map_file(map->dtape_task->context, desc->memfd, count, prot, addr, offset, flags);
+}
+static kern_return_t mach_vm_map_external(vm_map_t map, mach_vm_offset_t* address, size_t size,
+        mach_vm_offset_t mask, int flags, void* port, uint64_t offset, int copy,
+        int current, int maximum, vm_inherit_t inherit) {
+    CHECK(!port && !offset && !copy && current == VM_PROT_NONE &&
+        maximum == VM_PROT_ALL && inherit == VM_INHERIT_DEFAULT);
+    int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    if (!(flags & VM_FLAGS_ANYWHERE))
+        mmap_flags |= flags & VM_FLAGS_OVERWRITE ? MAP_FIXED : MAP_FIXED_NOREPLACE;
+    uint64_t padding = (flags & VM_FLAGS_ANYWHERE) ? (mask | (page_size() - 1)) + 1 - page_size() : 0;
+    void* allocated = mmap((void*)*address, size + padding, current, mmap_flags, -1, 0);
+    if (allocated == MAP_FAILED)
+        return KERN_NO_SPACE;
+    *address = (uintptr_t)allocated;
+    if (padding) {
+        uintptr_t aligned = (*address + mask) & ~mask;
+        size_t leading = aligned - *address;
+        if (leading)
+            CHECK(munmap(allocated, leading) == 0);
+        if (padding > leading)
+            CHECK(munmap((void*)(aligned + size), padding - leading) == 0);
+        *address = aligned;
+    }
+    if (fail_second_piece && (flags & VM_FLAGS_ANYWHERE))
+        remap_reservation = *address;
+    return KERN_SUCCESS;
+}
+static vm_prot_t dtape_prot_from_region(int prot) { return prot; }
+static int dtape_linux_protection(vm_prot_t prot) { return prot; }
 static kern_return_t copyinmap(vm_map_t map, uintptr_t from, void* to, size_t length) {
     (void)map;
     memcpy(to, (void*)from, length);
@@ -144,6 +233,11 @@ static __attribute__((unused)) void dtape_map_sweep_shared_entries(dtape_map_t* 
 /* In darlingserver this logs and reaches __builtin_unreachable(): the server dies. */
 #define dtape_stub_unsafe(...) (fprintf(stderr, "FAIL: %s reaches dtape_stub_unsafe (server abort)\n", __func__), exit(1))
 C
+if [[ $source == *'typedef struct dtape_remap_piece {'* ]]; then
+    sed -n '/^static dtape_map_shared_descriptor_t\* dtape_descriptor_for_region(/,/^};$/p' <<<"$source" >>"$work/harness.c"
+    sed -n '/^typedef struct dtape_remap_piece {/,/^static kern_return_t mach_vm_remap_external_shared(/p' <<<"$source" |
+        sed '$d' >>"$work/harness.c"
+fi
 for fn in dtape_map_find_shared_entries_locked mach_vm_remap_external_shared; do
     body=$(extract "$fn")
     [[ -n $body ]] || { echo "$fn not found" >&2; exit 2; }
@@ -161,6 +255,7 @@ int main(void) {
     const uint64_t ps = page_size();
     struct dtape_task task = { NULL };
     dtape_map_t map = { .dtape_task = &task };
+    tracked_entries = &map.shared_entries;
 
     /* Linux places a new mapping directly below the previous one, so in a guest the first remap
        ends where the source begins. Reserve room for that layout: [first remap][source]. */
@@ -194,6 +289,74 @@ int main(void) {
     CHECK(((char*)first)[2] == 'y');
 
     puts("PASS: a shared remap of the first page of a shared region maps one page of the same object");
+
+    /* Remap the second page of the old memfd next to a fresh anonymous page. */
+    char* grown = mmap(NULL, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(grown != MAP_FAILED);
+    memset(grown + ps, 'c', ps);
+    vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
+    mach_vm_offset_t fixed = (uintptr_t)grown;
+    CHECK(mach_vm_remap_external_shared(&map, &fixed, ps, 0, VM_FLAGS_OVERWRITE,
+        &map, (uintptr_t)src + ps, &cur, &max, VM_INHERIT_DEFAULT) == KERN_SUCCESS);
+    CHECK(fixed == (uintptr_t)grown);
+    CHECK(mprotect(grown, ps, PROT_READ) == 0);
+
+    mach_vm_offset_t alias;
+    CHECK(remap(&map, &alias, 2 * ps, (uintptr_t)grown) == KERN_SUCCESS);
+    volatile char* alias_bytes = (volatile char*)alias;
+    volatile char* grown_bytes = grown;
+    CHECK(alias_bytes[0] == 'b' && alias_bytes[ps] == 'c');
+    src[ps] = 'd';
+    alias_bytes[ps] = 'e';
+    CHECK(grown_bytes[0] == 'd' && alias_bytes[0] == 'd' && grown_bytes[ps] == 'e');
+    grown_bytes[ps] = 'f';
+    CHECK(alias_bytes[ps] == 'f');
+    dtape_memory_region_info_t region;
+    CHECK(hook_region_info(NULL, alias, &region) && region.protection == VM_PROT_READ);
+    CHECK(hook_region_info(NULL, alias + ps, &region) && region.protection == (VM_PROT_READ | VM_PROT_WRITE));
+    puts("PASS: growing a shared range preserves both objects, the nonzero file offset, and page protections");
+
+    size_t entries_before_failure = map.shared_entries.count;
+    fail_second_piece = true;
+    mach_vm_offset_t failed;
+    CHECK(remap(&map, &failed, 2 * ps, (uintptr_t)grown) == KERN_FAILURE);
+    fail_second_piece = false;
+    CHECK(failed == 0 && remap_reservation != 0 && map.shared_entries.count == entries_before_failure);
+    CHECK(!hook_region_info(NULL, remap_reservation, &region));
+    CHECK(!hook_region_info(NULL, remap_reservation + ps, &region));
+    CHECK(grown_bytes[0] == 'd' && grown_bytes[ps] == 'f');
+    puts("PASS: an anywhere remap removes the destination after partial placement fails");
+
+    const uint64_t alignment_mask = 16 * ps - 1;
+    char* alignment_control = mmap(NULL, 2 * ps, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(alignment_control != MAP_FAILED);
+    next_anywhere = (uintptr_t)alignment_control;
+    if (!(next_anywhere & alignment_mask))
+        next_anywhere += ps;
+    mach_vm_offset_t aligned = 0;
+    CHECK(mach_vm_remap_external_shared(&map, &aligned, ps, alignment_mask, VM_FLAGS_ANYWHERE,
+        &map, (uintptr_t)src, &cur, &max, VM_INHERIT_DEFAULT) == KERN_SUCCESS);
+    next_anywhere = 0;
+    CHECK(aligned != 0 && !(aligned & alignment_mask));
+    ((char*)aligned)[3] = 'z';
+    CHECK(src[3] == 'z' && ((char*)whole)[3] == 'z');
+    CHECK(munmap((void*)aligned, ps) == 0);
+    CHECK(munmap(alignment_control, 2 * ps) == 0);
+    puts("PASS: an aligned one-page remap shares the original object");
+
+    CHECK(munmap(grown + ps, ps) == 0);
+    mach_vm_offset_t unchanged = alias;
+    CHECK(mach_vm_remap_external_shared(&map, &unchanged, 2 * ps, 0, VM_FLAGS_OVERWRITE,
+        &map, (uintptr_t)grown, &cur, &max, VM_INHERIT_DEFAULT) == KERN_INVALID_ADDRESS);
+    CHECK(unchanged == alias && alias_bytes[0] == 'd' && alias_bytes[ps] == 'f');
+    puts("PASS: a hole in the source leaves a fixed destination intact");
+
+    CHECK(munmap((void*)alias, 2 * ps) == 0);
+    CHECK(munmap(grown, ps) == 0);
+    CHECK(munmap((void*)first, ps) == 0);
+    CHECK(munmap(reserved, 4 * ps) == 0);
+    for (size_t i = 0; i < map.shared_entries.count; ++i)
+        dtape_map_shared_entry_destroy(map.shared_entries.entries[i]);
     return 0;
 }
 C
