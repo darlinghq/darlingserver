@@ -123,6 +123,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 		// different architecture than its parent's task has.
 		if (forkChild) {
 			_architecture = parentProcess->_architecture;
+			_executableUuid = parentProcess->_executableUuid;
 		}
 	} else {
 		_resetCodeSigningState();
@@ -136,6 +137,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	if (parentProcess && forkChild) {
 		// a fork child's dyld does not run again to report its image information (an exec reports it anew)
 		dtape_task_inherit_dyld_info(_dtapeTask, parentProcess->_dtapeTask);
+		dtape_task_set_executable_uuid(_dtapeTask, _executableUuid.data());
 	}
 	_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
 
@@ -307,8 +309,11 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (func(id(), &local, 1, &remote, 1, 0) < 0) {
-		int code = errno;
+	const ssize_t transferred = func(id(), &local, 1, &remote, 1, 0);
+	// Callers require a complete buffer, including when a guest mapping changes
+	// between a region lookup and the transfer.
+	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
+		int code = transferred < 0 ? errno : EFAULT;
 		processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
@@ -393,6 +398,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		if (!mainThread) {
 			throw std::runtime_error("Main thread for process died?");
 		}
+		mainThread->dropRpcRingLane();
 		_threads[mainThread->nsid()] = mainThread;
 
 		dtape_spawn_port_actions_t* oldSpawnPorts;
@@ -413,6 +419,12 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		auto oldTask = _dtapeTask;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 		_dtapeTask = newTask;
+
+		// Retire the old signature before exposing the new task identity.
+		auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
+		_resetCodeSigningState();
+		_csState.darling_flags |= kept;
+		_csMayRegister = true;
 
 		// now replace the main thread's duct-taped thread with a new one
 		auto oldThread = mainThread->_dtapeThread;
@@ -474,15 +486,6 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			mainThread->_s2cStaleMappingReusable = false;
 			mainThread->_s2cStaleMappings.clear();
 			mainThread->_s2cReusableStaleMappings.clear();
-		}
-
-		// the new image has not been verified yet, and it starts under the policy in effect now;
-		// a denial of attachment and a sandbox survive the exec
-		{
-			auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
-			_resetCodeSigningState();
-			_csState.darling_flags |= kept;
-			_csMayRegister = true;
 		}
 	}
 
@@ -1327,12 +1330,23 @@ uint32_t DarlingServer::Process::guestUID() const {
 
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
 	std::shared_lock lock(_rwlock);
-	return _csState;
+	auto state = _csState;
+	state.audit_pidversion = !_dead && _dtapeTask ? dtape_task_pidversion(_dtapeTask) : 0;
+	return state;
 };
 
 std::shared_ptr<const DarlingServer::CodeSigning::Image> DarlingServer::Process::codeSigningImage() const {
 	std::shared_lock lock(_rwlock);
 	return _csImage;
+};
+
+bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const {
+	std::shared_lock lock(_rwlock);
+	if (version == 0 || _dead || !_dtapeTask || dtape_task_pidversion(_dtapeTask) != version) {
+		return false;
+	}
+	image = _csImage;
+	return true;
 };
 
 bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image) {

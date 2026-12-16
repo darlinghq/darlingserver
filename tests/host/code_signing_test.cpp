@@ -707,6 +707,111 @@ static void testPageSize() {
 	CHECK(verifyFixture("unsigned").pageSizeLog2 == 0, "unsigned: no hash page size");
 }
 
+static void testSharedCacheSignature() {
+	constexpr size_t signedSize = 4096;
+	constexpr size_t cdOffset = 20;
+	constexpr char identifier[] = "test.cache";
+	constexpr size_t identOffset = offsetof(CS_CodeDirectory, scatterOffset);
+	constexpr size_t hashOffset = identOffset + sizeof(identifier);
+	constexpr size_t hashSize = 32;
+	constexpr size_t signatureSize = cdOffset + hashOffset + hashSize;
+	std::vector<uint8_t> cache(signedSize + signatureSize);
+	memcpy(cache.data(), "dyld_v1  x86_64", 16);
+	auto writeLE = [&](size_t offset, uint64_t value, size_t width) {
+		for (size_t byte = 0; byte < width; ++byte) {
+			cache[offset + byte] = static_cast<uint8_t>(value >> (byte * 8));
+		}
+	};
+	writeLE(16, 56, 4); // mappingOffset
+	writeLE(20, 1, 4);  // mappingCount
+	writeLE(40, signedSize, 8);
+	writeLE(48, signatureSize, 8);
+
+	uint8_t* sig = cache.data() + signedSize;
+	uint8_t* cd = sig + cdOffset;
+	writeBE32(sig, CSMAGIC_EMBEDDED_SIGNATURE);
+	writeBE32(sig + 4, signatureSize);
+	writeBE32(sig + 8, 1);
+	writeBE32(sig + 12, CSSLOT_CODEDIRECTORY);
+	writeBE32(sig + 16, cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, magic), CSMAGIC_CODEDIRECTORY);
+	writeBE32(cd + offsetof(CS_CodeDirectory, length), signatureSize - cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, version), 0x20001);
+	writeBE32(cd + offsetof(CS_CodeDirectory, flags), CS_ADHOC);
+	writeBE32(cd + offsetof(CS_CodeDirectory, hashOffset), hashOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, identOffset), identOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, nCodeSlots), 1);
+	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize);
+	cd[offsetof(CS_CodeDirectory, hashType)] = CS_HASHTYPE_SHA256;
+	cd[offsetof(CS_CodeDirectory, hashSize)] = hashSize;
+	cd[offsetof(CS_CodeDirectory, pageSize)] = 12;
+	memcpy(cd + identOffset, identifier, sizeof(identifier));
+
+	unsigned digestSize = 0;
+	if (EVP_Digest(cache.data(), signedSize, cd + hashOffset, &digestSize, EVP_sha256(), nullptr) != 1
+		|| digestSize != hashSize) {
+		CHECK(false, "make a shared cache fixture hash");
+		return;
+	}
+
+	auto verifyCache = [&](const char* name) {
+		auto path = writeWork(name, cache);
+		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+		auto result = verifySharedCache(fd, 0);
+		close(fd);
+		return result;
+	};
+	auto valid = verifyCache("shared-cache");
+	CHECK(valid && valid->state.status == dserver_cs_status_valid, "valid shared cache signature");
+	CHECK(valid && valid->state.code_limit == signedSize && valid->pageSizeLog2 == 12, "shared cache signature covers all pages up to the signature");
+	CHECK(valid && (valid->state.flags & CS_PLATFORM_BINARY) == 0, "an ad-hoc shared cache is not a trusted platform file");
+	CHECK(verifyPath(writeWork("shared-cache-exec", cache)).state.status == dserver_cs_status_invalid,
+		"shared cache is not a signed Mach-O executable");
+
+	cache[signedSize - 1] ^= 1;
+	auto badPage = verifyCache("shared-cache-bad-page");
+	CHECK(badPage && badPage->state.status == dserver_cs_status_invalid, "reject a changed shared cache page");
+	cache[signedSize - 1] ^= 1;
+
+	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize - 1);
+	auto shortCoverage = verifyCache("shared-cache-short-coverage");
+	CHECK(shortCoverage && shortCoverage->state.status == dserver_cs_status_invalid, "reject a cache with a partially signed range");
+
+	writeLE(40, cache.size() - 8, 8);
+	writeLE(48, 8, 8);
+	auto shortSignature = verifyCache("shared-cache-short-signature");
+	CHECK(shortSignature && shortSignature->state.status == dserver_cs_status_invalid, "reject a truncated cache SuperBlob header");
+
+	// Use a sparse file to exercise the size gate without allocating gigabytes or hashing its pages.
+	auto verifySparseCache = [&](const char* name, uint64_t signedOffset) -> std::optional<Image> {
+		constexpr size_t sparseSignatureSize = 12;
+		writeLE(40, signedOffset, 8);
+		writeLE(48, sparseSignatureSize, 8);
+		auto path = writeWork(name, std::vector<uint8_t>(cache.begin(), cache.begin() + 56));
+		int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+		if (fd < 0) {
+			CHECK(false, "open a sparse shared-cache fixture");
+			return std::nullopt;
+		}
+		if (ftruncate(fd, static_cast<off_t>(signedOffset + sparseSignatureSize)) != 0) {
+			CHECK(false, "extend a sparse shared-cache fixture");
+			close(fd);
+			return std::nullopt;
+		}
+		auto result = verifySharedCache(fd, 0);
+		close(fd);
+		return result;
+	};
+	constexpr uint64_t gibibyte = 1024ull * 1024 * 1024;
+	auto largerCache = verifySparseCache("shared-cache-over-two-gib", 2 * gibibyte + 16384);
+	CHECK(largerCache && largerCache->state.status == dserver_cs_status_invalid
+		&& largerCache->error.find("bad SuperBlob magic") == 0,
+		"a cache over 2 GiB reaches signature verification and rejects the malformed signature");
+	auto oversizedCache = verifySparseCache("shared-cache-over-four-gib", 4 * gibibyte + 16384);
+	CHECK(oversizedCache && oversizedCache->state.status == dserver_cs_status_invalid
+		&& oversizedCache->error == "invalid shared-cache header", "reject a shared cache above the per-file work limit");
+}
+
 static void testDarlingFlagLifetime() {
 	const uint32_t all = DSERVER_CS_DENY_ATTACH | DSERVER_CS_TRUST_STORE | DSERVER_CS_SANDBOXED;
 	CHECK(darlingFlagsKeptAcrossExec(all) == (DSERVER_CS_DENY_ATTACH | DSERVER_CS_SANDBOXED), "exec: deny-attach and the sandbox are kept, the old image's trust store bit is not");
@@ -715,6 +820,44 @@ static void testDarlingFlagLifetime() {
 	CHECK(darlingFlagsInheritedByFork(all) == (DSERVER_CS_TRUST_STORE | DSERVER_CS_SANDBOXED), "fork: the child keeps its parent's sandbox and image, not its deny-attach");
 	CHECK(darlingFlagsInheritedByFork(DSERVER_CS_SANDBOXED) == DSERVER_CS_SANDBOXED, "fork: the child of a sandboxed process is sandboxed");
 	CHECK(darlingFlagsInheritedByFork(0) == 0, "fork: nothing is added");
+}
+
+static void testSimulatorLoaderSignature() {
+	uint64_t signedEnd = 0;
+	CHECK(verifySimulatorLoader(-1, 0, 0, 0, signedEnd) == -EBADF, "simulator loader rejects an invalid descriptor");
+
+	for (const char* name : {"adhoc", "cms-signed", "unsigned"}) {
+		Image image = verifyFixture(name);
+		int fd = open((fixtureDir + "/" + name).c_str(), O_RDONLY | O_CLOEXEC);
+		CHECK(fd >= 0 && verifySimulatorLoader(fd, 0, image.signatureOffset, image.signatureSize, signedEnd) == -EPERM,
+			std::string("simulator loader rejects ") + name);
+		close(fd);
+	}
+
+	const char* path = std::getenv("DARLING_IOS_26_5_DYLD_SIM");
+	if (!path)
+		return;
+
+	// iOS 26.5 (23F77) universal runtime, x86_64. The signed end was verified with
+	// F_ADDFILESIGS_FOR_DYLD_SIM on macOS 26.7.3 (25G342).
+	constexpr uint64_t sliceOffset = 16384;
+	constexpr uint64_t signatureOffset = 639920;
+	constexpr uint64_t signatureSize = 23312;
+	Image apple = verifyPath(path, sliceOffset, {}, Checks::SimulatorLoader);
+	CHECK(apple.state.status == dserver_cs_status_valid, "Apple Software Signing: " + apple.error);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	CHECK(verifySimulatorLoader(fd, sliceOffset, signatureOffset, signatureSize, signedEnd) == 0 && signedEnd == 643072,
+		"iOS 26.5 dyld_sim matches the macOS signed end");
+	CHECK(verifySimulatorLoader(fd, sliceOffset, signatureOffset + 1, signatureSize, signedEnd) == -EINVAL,
+		"simulator loader rejects inconsistent signature metadata");
+	close(fd);
+
+	auto tampered = readFile(path);
+	tampered.at(sliceOffset + signatureOffset - 1) ^= 1;
+	fd = open(writeWork("tampered-simulator-loader", tampered).c_str(), O_RDONLY | O_CLOEXEC);
+	CHECK(verifySimulatorLoader(fd, sliceOffset, signatureOffset, signatureSize, signedEnd) == -EPERM,
+		"simulator loader rejects an Apple-signed image with a modified page");
+	close(fd);
 }
 
 int main(int argc, char** argv) {
@@ -735,7 +878,9 @@ int main(int argc, char** argv) {
 	testLibraryValidation();
 	testFlagRules();
 	testPageSize();
+	testSharedCacheSignature();
 	testDarlingFlagLifetime();
+	testSimulatorLoaderSignature();
 
 	printf("%d failure(s)\n", fails);
 	return fails ? 1 : 0;

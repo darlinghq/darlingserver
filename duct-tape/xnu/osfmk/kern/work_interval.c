@@ -791,6 +791,20 @@ work_interval_thread_terminate(thread_t thread)
 	return KERN_SUCCESS;
 }
 
+#ifdef __DARLING__
+void
+dtape_work_interval_thread_dispose(thread_t thread)
+{
+	/* Duct tape destroys a thread from a server microthread after its last
+	 * reference is gone. It cannot run any more work interval operations. */
+	struct work_interval *work_interval = thread->th_work_interval;
+	if (work_interval != NULL) {
+		thread->th_work_interval = NULL;
+		work_interval_release(work_interval, 0);
+	}
+}
+#endif
+
 kern_return_t
 kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args)
 {
@@ -821,6 +835,11 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
 
 	uint64_t urgency_param1, urgency_param2;
 	kwi_args->urgency = (uint16_t)thread_get_urgency(thread, &urgency_param1, &urgency_param2);
+#ifdef __DARLING__
+	if (kwi_args->phase != 0) {
+		kwi_args->create_flags = work_interval->wi_create_flags;
+	}
+#endif
 
 	splx(s);
 
