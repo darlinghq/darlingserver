@@ -106,7 +106,7 @@ namespace DarlingServer {
 		uint32_t _sequence = 0;
 
 		void _modify(uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags, pid_t nstid);
-		void _read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid);
+		void _read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid, bool stackData);
 		void _arm(uint64_t sharedState, uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid);
 		void _detach();
 

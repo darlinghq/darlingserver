@@ -843,13 +843,7 @@ void DarlingServer::Server::start() {
 					continue;
 				}
 				if (call) {
-					auto thread = call->thread();
-					runningInline = true;
-					bool ranInline = _workQueue.tryRunInline(thread);
-					runningInline = false;
-					if (!ranInline) {
-						_workQueue.push(std::move(thread));
-					}
+					dispatchCall(call->thread());
 				}
 			}
 			if (gotCall && _spinNs) {
@@ -1067,6 +1061,23 @@ void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
 		workThrew(thread, "not a std::exception");
 	}
 };
+
+void DarlingServer::Server::dispatchCall(std::shared_ptr<Thread> thread) {
+	runningInline = true;
+	bool ranInline = _workQueue.tryRunInline(thread);
+	runningInline = false;
+	if (!ranInline) {
+		_workQueue.push(std::move(thread));
+	}
+}
+
+void DarlingServer::Server::dispatchRingCall(std::shared_ptr<Thread> thread) {
+	const uint64_t arrival = _spinNs ? monotonicNs() : 0;
+	dispatchCall(std::move(thread));
+	if (_spinNs) {
+		_noteCallForSpin(arrival);
+	}
+}
 
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
 	_workQueue.push(thread);

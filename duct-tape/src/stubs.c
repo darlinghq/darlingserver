@@ -87,11 +87,6 @@ void panic(const char* message, ...) {
 	abort();
 };
 
-kern_return_t bank_get_bank_ledger_thread_group_and_persona(ipc_voucher_t voucher, ledger_t* bankledger, struct thread_group** banktg, uint32_t* persona_id) {
-	dtape_stub();
-	return KERN_FAILURE;
-};
-
 int cpu_number(void) {
 	dtape_stub_safe();
 	return 0;
@@ -161,10 +156,6 @@ void waitq_set__CALLING_PREPOST_HOOK__(waitq_set_prepost_hook_t* kq_hook) {
 	dtape_stub();
 };
 
-void work_interval_port_notify(mach_msg_header_t* msg) {
-	dtape_stub();
-};
-
 int proc_get_effective_thread_policy(thread_t thread, int flavor) {
 	switch (flavor) {
 		case TASK_POLICY_LATENCY_QOS:
@@ -222,11 +213,6 @@ uint32_t PE_i_can_has_debugger(uint32_t* debug_flags) {
 		*debug_flags = 0;
 	}
 	return 0;
-};
-
-bool work_interval_port_type_render_server(mach_port_name_t port_name) {
-	dtape_stub_safe();
-	return false;
 };
 
 ipc_port_t convert_suid_cred_to_port(suid_cred_t sc) {

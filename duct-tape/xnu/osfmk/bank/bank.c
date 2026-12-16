@@ -62,10 +62,12 @@ static ZONE_DECLARE(bank_account_zone, "bank_account",
 #define CAST_TO_BANK_ACCOUNT(x) ((bank_account_t)((void *)(x)))
 
 ipc_voucher_attr_control_t  bank_voucher_attr_control;    /* communication channel from ATM to voucher system */
+#if !defined(__DARLING__) || CONFIG_PERSONAS
 struct persona;
 extern struct persona *system_persona, *proxy_system_persona;
 uint32_t persona_get_id(struct persona *persona);
 extern int unique_persona;
+#endif
 
 static ledger_template_t bank_ledger_template = NULL;
 struct _bank_ledger_indices bank_ledgers = { .cpu_time = -1, .energy = -1 };
@@ -82,10 +84,14 @@ static ledger_t bank_get_bank_task_ledger_with_ref(bank_task_t bank_task);
 static void bank_destroy_bank_task_ledger(bank_task_t bank_task);
 static void init_bank_ledgers(void);
 static boolean_t bank_task_is_propagate_entitled(task_t t);
+#if !defined(__DARLING__) || CONFIG_PERSONAS
 static boolean_t bank_task_is_persona_modify_entitled(task_t t);
+#endif
 static struct thread_group *bank_get_bank_task_thread_group(bank_task_t bank_task __unused);
 static struct thread_group *bank_get_bank_account_thread_group(bank_account_t bank_account __unused);
+#if !defined(__DARLING__) || CONFIG_PERSONAS
 static boolean_t bank_verify_persona_id(uint32_t persona_id);
+#endif
 
 /* lock to protect task->bank_context transition */
 static LCK_GRP_DECLARE(bank_lock_grp, "bank_lock");
@@ -112,8 +118,10 @@ extern uint32_t proc_getgid(void *p);
 extern void proc_getexecutableuuid(void *p, unsigned char *uuidbuf, unsigned long size);
 extern int kauth_cred_issuser(void *cred);
 extern void* kauth_cred_get(void);
+#if !defined(__DARLING__) || CONFIG_PERSONAS
 extern void* persona_lookup(uint32_t id);
 extern void persona_put(void* persona);
+#endif
 
 kern_return_t
 bank_release_value(
@@ -191,6 +199,14 @@ bank_init()
 {
 	kern_return_t kr = KERN_SUCCESS;
 
+#ifdef __DARLING__
+	bank_task_zone = zone_create("bank_task", sizeof(struct bank_task), ZC_NONE);
+	bank_account_zone = zone_create("bank_account", sizeof(struct bank_account), ZC_NONE);
+	if (!bank_task_zone || !bank_account_zone) {
+		panic("Could not create BANK voucher zones");
+	}
+	lck_spin_init(&g_bank_task_lock_data, LCK_GRP_NULL, LCK_ATTR_NULL);
+#endif
 	init_bank_ledgers();
 
 	/* Register the bank manager with the Vouchers sub system. */
@@ -324,6 +340,9 @@ bank_get_value(
 		break;
 
 	case MACH_VOUCHER_ATTR_BANK_MODIFY_PERSONA:
+#if defined(__DARLING__) && !CONFIG_PERSONAS
+		return KERN_NOT_SUPPORTED;
+#else
 
 		/* It creates a bank account attribute value with a new persona id
 		 * and auto-redeems it on behalf of the bank_holder.
@@ -410,6 +429,7 @@ bank_get_value(
 			return kr;
 		}
 		break;
+#endif
 
 	case MACH_VOUCHER_ATTR_AUTO_REDEEM:
 
@@ -451,17 +471,21 @@ bank_get_value(
 
 			cur_thread_group = bank_get_bank_task_thread_group(bank_merchant);
 
+#if CONFIG_THREAD_GROUPS
 			/* Change voucher thread group to current thread group for Apps */
 			if (task_is_app(task)) {
 				thread_group = cur_thread_group;
 			}
+#endif
 
+#if !defined(__DARLING__) || CONFIG_PERSONAS
 			/* Change the persona-id to current task persona-id if the task is not spawned in system persona */
 			if (unique_persona &&
 			    bank_merchant->bt_persona_id != persona_get_id(system_persona) &&
 			    bank_merchant->bt_persona_id != persona_get_id(proxy_system_persona)) {
 				persona_id = bank_merchant->bt_persona_id;
 			}
+#endif
 
 			/* Check if trying to redeem for self task, return the default bank task */
 			if (bank_holder == bank_merchant &&
@@ -501,6 +525,9 @@ bank_get_value(
 			task = current_task();
 			if (bank_element == BANK_DEFAULT_TASK_VALUE) {
 				bank_element = CAST_TO_BANK_ELEMENT(get_bank_task_context(task, FALSE));
+				if (bank_element == BANK_ELEMENT_NULL) {
+					return KERN_RESOURCE_SHORTAGE;
+				}
 			}
 
 			if (bank_element->be_type == BANK_TASK) {
@@ -666,6 +693,9 @@ bank_extract_content(
 
 		if (bank_element == BANK_DEFAULT_TASK_VALUE) {
 			bank_element = CAST_TO_BANK_ELEMENT(get_bank_task_context(current_task(), FALSE));
+			if (bank_element == BANK_ELEMENT_NULL) {
+				return KERN_RESOURCE_SHORTAGE;
+			}
 		}
 
 		if (MACH_VOUCHER_BANK_CONTENT_SIZE > *in_out_recipe_size) {
@@ -749,6 +779,9 @@ bank_command(
 
 			if (bank_element == BANK_DEFAULT_TASK_VALUE) {
 				bank_element = CAST_TO_BANK_ELEMENT(get_bank_task_context(current_task(), FALSE));
+				if (bank_element == BANK_ELEMENT_NULL) {
+					return KERN_RESOURCE_SHORTAGE;
+				}
 			}
 
 			if (bank_element->be_type == BANK_TASK) {
@@ -784,6 +817,9 @@ bank_command(
 
 			if (bank_element == BANK_DEFAULT_TASK_VALUE) {
 				bank_element = CAST_TO_BANK_ELEMENT(get_bank_task_context(current_task(), FALSE));
+				if (bank_element == BANK_ELEMENT_NULL) {
+					return KERN_RESOURCE_SHORTAGE;
+				}
 			}
 
 			if (bank_element->be_type == BANK_TASK) {
@@ -823,6 +859,9 @@ bank_command(
 
 			if (bank_element == BANK_DEFAULT_TASK_VALUE) {
 				bank_element = CAST_TO_BANK_ELEMENT(get_bank_task_context(current_task(), FALSE));
+				if (bank_element == BANK_ELEMENT_NULL) {
+					return KERN_RESOURCE_SHORTAGE;
+				}
 			}
 
 			if (bank_element->be_type == BANK_TASK) {
@@ -924,8 +963,12 @@ bank_task_alloc_init(task_t task)
  *          FALSE if not.
  */
 static boolean_t
-bank_task_is_propagate_entitled(task_t t)
+bank_task_is_propagate_entitled(task_t t __unused)
 {
+#if defined(__DARLING__) && !CONFIG_PERSONAS
+	// Only the authenticated sender can be the secure originator here.
+	return FALSE;
+#else
 	/* Check if it has an entitlement which disallows secure originator propagation */
 	boolean_t entitled = FALSE;
 	entitled = IOTaskHasEntitlement(t, ENTITLEMENT_PERSONA_NO_PROPAGATE);
@@ -939,6 +982,7 @@ bank_task_is_propagate_entitled(task_t t)
 	}
 
 	return FALSE;
+#endif
 }
 
 /*
@@ -947,6 +991,7 @@ bank_task_is_propagate_entitled(task_t t)
  * Returns: TRUE if entitled.
  *          FALSE if not.
  */
+#if !defined(__DARLING__) || CONFIG_PERSONAS
 static boolean_t
 bank_task_is_persona_modify_entitled(task_t t)
 {
@@ -954,6 +999,7 @@ bank_task_is_persona_modify_entitled(task_t t)
 	entitled = IOTaskHasEntitlement(t, ENTITLEMENT_PERSONA_MODIFY);
 	return entitled;
 }
+#endif
 
 /*
  * Routine: bank_account_alloc_init
@@ -1072,10 +1118,24 @@ get_bank_task_context
 {
 	bank_task_t bank_task;
 
+#ifdef __DARLING__
+	// The loader publishes image metadata after creating the task.
+	// Capture it on the first BANK operation that needs a task identity.
+	if (task == TASK_NULL) {
+		return BANK_TASK_NULL;
+	}
+	task_lock(task);
+	bank_task = task->bank_context;
+	task_unlock(task);
+	if (bank_task != BANK_TASK_NULL) {
+		return bank_task;
+	}
+#else
 	if (task->bank_context || !initialize) {
 		assert(task->bank_context != NULL);
 		return task->bank_context;
 	}
+#endif
 
 	bank_task = bank_task_alloc_init(task);
 
@@ -1301,8 +1361,10 @@ bank_task_destroy(task_t task)
 	task->bank_context = NULL;
 	global_bank_task_unlock();
 
-	bank_destroy_bank_task_ledger(bank_task);
-	bank_task_dealloc(bank_task, 1);
+	if (bank_task != BANK_TASK_NULL) {
+		bank_destroy_bank_task_ledger(bank_task);
+		bank_task_dealloc(bank_task, 1);
+	}
 }
 
 /*
@@ -1599,6 +1661,9 @@ bank_get_voucher_bank_account(ipc_voucher_t voucher)
 	}
 	if (bank_element == BANK_DEFAULT_TASK_VALUE) {
 		bank_element = CAST_TO_BANK_ELEMENT(get_bank_task_context(current_task(), FALSE));
+		if (bank_element == BANK_ELEMENT_NULL) {
+			return BANK_ACCOUNT_NULL;
+		}
 	}
 
 	if (bank_element->be_type == BANK_TASK) {
@@ -1722,6 +1787,9 @@ bank_get_bank_ledger_thread_group_and_persona(
 
 	bank_account = bank_get_voucher_bank_account(voucher);
 	bank_task = get_bank_task_context(current_task(), FALSE);
+	if (bank_task == BANK_TASK_NULL) {
+		return KERN_RESOURCE_SHORTAGE;
+	}
 	if (persona_id != NULL) {
 		if (bank_account != BANK_ACCOUNT_NULL) {
 			*persona_id = bank_account->ba_so_persona_id;
@@ -1768,6 +1836,7 @@ bank_get_bank_ledger_thread_group_and_persona(
  * Returns: None.
  * Note: Should be only called for current thread or thread which is not started.
  */
+#ifndef __DARLING__
 void
 bank_swap_thread_bank_ledger(thread_t thread __unused, ledger_t new_ledger __unused)
 {
@@ -1837,6 +1906,9 @@ bank_swap_thread_bank_ledger(thread_t thread __unused, ledger_t new_ledger __unu
 	}
 }
 
+#endif /* !__DARLING__ */
+#if !defined(__DARLING__) || CONFIG_PERSONAS
+
 /*
  * Routine: bank_verify_persona_id
  * Purpose: Verifies if the persona id is valid
@@ -1856,3 +1928,4 @@ bank_verify_persona_id(uint32_t persona_id)
 
 	return TRUE;
 }
+#endif

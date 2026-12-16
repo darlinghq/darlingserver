@@ -56,6 +56,12 @@ typedef void (*dtape_kqchan_mach_port_notification_callback_f)(void* context);
  * An @p nsid value of `0` indicates the task being created is the kernel task.
  */
 dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* context, dserver_rpc_architecture_t architecture);
+// These run in a microthread. Copy resolves a send right in the current task and preserves literal null/dead names.
+// Set consumes a real right on success. A null right clears the child's bootstrap port.
+typedef struct ipc_port dtape_spawn_bootstrap_port_t;
+bool dtape_spawn_bootstrap_copy(uint32_t name, dtape_spawn_bootstrap_port_t** port);
+int dtape_spawn_bootstrap_set(dtape_task_t* child, dtape_spawn_bootstrap_port_t* port);
+void dtape_spawn_bootstrap_release(dtape_spawn_bootstrap_port_t* port);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 // arms a new thread with the task-wide debug state (task_set_state), if the task has one
 void dtape_thread_inherit_debug_state(dtape_thread_t* thread);
@@ -79,6 +85,10 @@ dtape_fileport_result_t dtape_fileport_makeport(dtape_task_t* task, int fd, uint
  * and `dtape_fileport_result_no_resources` if the descriptor could not be duplicated.
  */
 dtape_fileport_result_t dtape_fileport_makefd(dtape_task_t* task, uint32_t port_name, int* out_fd);
+
+int dtape_work_interval_ctl(uint32_t operation, uint64_t interval, uint64_t argument, uint64_t length);
+int dtape_work_interval_instance(uint32_t phase, uint64_t interval, uint64_t start, uint64_t deadline,
+                                uint64_t finish, uint64_t complexity);
 
 void dtape_kqchan_mach_port_destroy(dtape_kqchan_mach_port_t* kqchan);
 void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
@@ -132,6 +142,10 @@ void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t len
 void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
 void dtape_task_set_executable_path(dtape_task_t* task, const char* path);
+void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]);
+void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
+	uint64_t* parent_unique_id, int32_t* pid_version);
+uint32_t dtape_task_pidversion(dtape_task_t* task);
 bool dtape_task_try_resume(dtape_task_t* task);
 /**
  * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
@@ -162,7 +176,7 @@ void dtape_timer_fired(void);
 
 void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags);
 void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan);
-bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size);
+bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size, bool stack_data);
 bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
 
 void dtape_semaphore_up(dtape_semaphore_t* semaphore);

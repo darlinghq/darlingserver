@@ -73,6 +73,7 @@ struct dtape_thread {
 	dtape_thread_user_state_head_t user_states;
 	dtape_thread_user_state_t default_state;
 	bool processing_signal;
+	bool bank_cpu_sample_valid;
 
 	// a mach_msg send to a kernel object that fails only because a server-to-client call it needed was interrupted
 	// is handed back to the sender to be restarted (see ipc_kobject_server()).
@@ -97,6 +98,14 @@ struct dtape_thread {
 	// set by mach_msg_overwrite_trap() for a receive-only call; consumed by mach_msg_receive_results(),
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
+	// Active Mach message vector receive. A vector with only the message
+	// buffer still validates that the queued message has no auxiliary data.
+	struct {
+		bool enabled;
+		uint64_t address;
+		uint32_t capacity;
+		uint32_t required;
+	} receive_auxiliary;
 	// a message this thread had already dequeued when mapping its out-of-line memory was interrupted by a signal.
 	// the restarted receive on the same port or port set (`pending_receive_object`, referenced) gets it
 	struct ipc_kmsg* pending_receive_kmsg;
@@ -175,6 +184,15 @@ static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
 	}
 	return (dtape_thread_t*)((char*)xnu_thread - offsetof(dtape_thread_t, xnu_thread));
 };
+
+static inline bool dtape_receive_auxiliary_too_large(dtape_thread_t* thread, mach_msg_size_t size)
+{
+	if (thread == NULL || !thread->receive_auxiliary.enabled) {
+		return false;
+	}
+	thread->receive_auxiliary.required = size;
+	return size > thread->receive_auxiliary.capacity;
+}
 
 __attribute__((always_inline))
 static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {

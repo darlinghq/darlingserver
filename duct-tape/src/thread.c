@@ -11,6 +11,10 @@
 #include <kern/thread.h>
 #include <kern/ipc_tt.h>
 #include <kern/policy_internal.h>
+#include <kern/ledger.h>
+#include <bank/bank_internal.h>
+#include <kern/sched_urgency.h>
+#include <kern/work_interval.h>
 #include <mach/thread_act.h>
 #if defined(__aarch64__)
 #include <mach/arm/thread_status.h>
@@ -108,6 +112,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->pending_receive_kmsg = NULL;
 	thread->pending_receive_object = NULL;
 	thread->pending_receive_seqno = 0;
+	thread->bank_cpu_sample_valid = false;
 	thread->sq_local_wait = false;
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;
@@ -184,9 +189,11 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	dtape_psynch_thread_destroy(thread);
 	dtape_thread_release_kept_descriptor(thread);
 	dtape_thread_abandon_pending_receive(thread);
+	dtape_work_interval_thread_dispose(&thread->xnu_thread);
 
 	// this next section uses code adapted from XNU's thread_deallocate_complete() in osfmk/kern/thread.c
 
+	bank_swap_thread_bank_ledger(&thread->xnu_thread, LEDGER_NULL);
 	ipc_thread_disable(&thread->xnu_thread);
 	ipc_thread_terminate(&thread->xnu_thread);
 
@@ -1062,6 +1069,27 @@ thread_t current_thread(void) {
 	dtape_thread_t* thread = dtape_hooks->current_thread();
 	return thread ? &thread->xnu_thread : NULL;
 };
+
+thread_urgency_t thread_get_urgency(thread_t thread, uint64_t* period, uint64_t* deadline) {
+	thread_urgency_t urgency = THREAD_URGENCY_NONE;
+	if (thread && !(thread->state & TH_IDLE)) {
+		urgency = thread->sched_mode == TH_MODE_REALTIME ? THREAD_URGENCY_REAL_TIME : THREAD_URGENCY_NORMAL;
+	}
+	if (period) {
+		*period = urgency == THREAD_URGENCY_REAL_TIME ? thread->realtime.period : 0;
+	}
+	if (deadline) {
+		*deadline = urgency == THREAD_URGENCY_REAL_TIME ? thread->realtime.deadline : 0;
+	}
+	return urgency;
+}
+
+// Like XNU's Intel machine hook, there is no hardware performance
+// controller to notify here. Membership and ownership are tracked by XNU.
+void machine_work_interval_notify(thread_t thread, struct kern_work_interval_args* args) {
+	(void)thread;
+	(void)args;
+}
 
 void (thread_reference)(thread_t thread) {
 	os_ref_retain(&thread->ref_count);
@@ -2371,18 +2399,52 @@ static void thread_replace_voucher(thread_t thread, ipc_voucher_t voucher, mach_
 	ipc_voucher_release(old_voucher);
 }
 
+void bank_swap_thread_bank_ledger(thread_t thread, ledger_t new_ledger) {
+	if (thread->t_bankledger == new_ledger) {
+		return;
+	}
+
+	dtape_thread_t* dtape_thread = dtape_thread_for_xnu_thread(thread);
+	uint64_t user_ns, system_ns;
+	char name[1];
+	bool sampled = dtape_hooks->thread_get_stats(dtape_thread->context, name, sizeof(name), &user_ns, &system_ns);
+	uint64_t elapsed = sampled ? user_ns + system_ns : 0;
+
+	thread_lock(thread);
+	ledger_t old_ledger = thread->t_bankledger;
+	uint64_t previous = thread->t_deduct_bank_ledger_time;
+	bool bill = old_ledger != LEDGER_NULL && sampled && dtape_thread->bank_cpu_sample_valid && elapsed >= previous;
+	thread->t_bankledger = new_ledger;
+	thread->t_deduct_bank_ledger_time = elapsed;
+	dtape_thread->bank_cpu_sample_valid = sampled;
+	thread_unlock(thread);
+
+	if (bill) {
+		ledger_credit_nocheck(old_ledger, bank_ledgers.cpu_time, elapsed - previous);
+	}
+}
+
 kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
 	// guest-reachable through MIG.
-	// XNU's thread_set_mach_voucher() without the bank ledger / thread group parts. XNU allows it for the current
-	// thread or one not started yet; user threads here are never marked started, so only the current one.
+	// XNU allows this for the caller or an unstarted thread. Darling does not
+	// track that state for user threads here, so require the calling thread.
 	if (thread == THREAD_NULL) {
 		return KERN_INVALID_ARGUMENT;
 	}
 	if (thread != current_thread()) {
 		return KERN_INVALID_ARGUMENT;
 	}
+
+	ledger_t ledger = LEDGER_NULL;
+	if (voucher != IPC_VOUCHER_NULL) {
+		kern_return_t result = bank_get_bank_ledger_thread_group_and_persona(voucher, &ledger, NULL, NULL);
+		if (result != KERN_SUCCESS) {
+			return result;
+		}
+	}
 	ipc_voucher_reference(voucher);
 	thread_replace_voucher(thread, voucher, MACH_PORT_NULL);
+	bank_swap_thread_bank_ledger(thread, ledger);
 	return KERN_SUCCESS;
 };
 
@@ -2399,7 +2461,17 @@ kern_return_t thread_set_voucher_name(mach_port_name_t name) {
 		}
 	}
 
+	ledger_t ledger = LEDGER_NULL;
+	if (voucher != IPC_VOUCHER_NULL) {
+		kern_return_t result = bank_get_bank_ledger_thread_group_and_persona(voucher, &ledger, NULL, NULL);
+		if (result != KERN_SUCCESS) {
+			ipc_voucher_release(voucher);
+			return result;
+		}
+	}
+
 	thread_replace_voucher(current_thread(), voucher, name);
+	bank_swap_thread_bank_ledger(current_thread(), ledger);
 	return KERN_SUCCESS;
 }
 
