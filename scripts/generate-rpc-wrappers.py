@@ -1175,6 +1175,16 @@ calls = [
 		('ticket', 'uint64_t'),
 	], []),
 
+	# Record a signed manager's responsibility for its own child.
+	('set_process_responsibility', [
+		('pid', 'int32_t'),
+		('responsible_pid', 'int32_t'),
+	], []),
+
+	('get_process_responsibility', [
+		('pid', 'int32_t'),
+	], [
+		('responsible_pid', 'int32_t'),
 	# Snapshot the signed image only if the PID's current task matches the audit-token version.
 	('cs_copy_entitlements_by_audit', [
 		('pid', 'int32_t'),

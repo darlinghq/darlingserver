@@ -170,6 +170,7 @@ namespace DarlingServer {
 		bool _scanSmaps(uintptr_t startAddress, uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
+		std::weak_ptr<Process> _responsibleProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
 		// Only the checked-in fork image can receive a spawn bootstrap action.
@@ -273,6 +274,10 @@ namespace DarlingServer {
 		void setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor);
 
 		std::shared_ptr<Process> parentProcess() const;
+
+		NSID responsibleProcessID() const;
+		bool setResponsibleProcess(const std::shared_ptr<Process>& responsible);
+		bool maySetProcessResponsibility() const;
 
 		bool startSuspended() const;
 		void setStartSuspended(bool startSuspended);

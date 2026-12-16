@@ -110,6 +110,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 
 		// inherit groups from parent process
 		_groups = parentProcess->_groups;
+		_responsibleProcess = parentProcess->_responsibleProcess;
 		_materializeDatalessFiles = parentProcess->_materializeDatalessFiles;
 
 		// a forked process runs the same code as its parent, in the same sandbox,
@@ -237,6 +238,61 @@ std::shared_ptr<DarlingServer::Process> DarlingServer::Process::currentProcess()
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::parentProcess() const {
 	return _parentProcess.lock();
+};
+
+DarlingServer::Process::NSID DarlingServer::Process::responsibleProcessID() const {
+	std::shared_ptr<Process> responsible;
+	{
+		std::shared_lock lock(_rwlock);
+		responsible = _responsibleProcess.lock();
+	}
+	return responsible && !responsible->isDead() ? responsible->nsid() : nsid();
+};
+
+namespace {
+
+std::optional<DarlingServer::Process::ID> kernelParentID(DarlingServer::Process::ID processID) {
+	std::ifstream status("/proc/" + std::to_string(processID) + "/status");
+	std::string line;
+	while (std::getline(status, line)) {
+		if (line.compare(0, 5, "PPid:") == 0) {
+			std::istringstream parentField(line.substr(5));
+			DarlingServer::Process::ID parentID;
+			if (parentField >> parentID && parentID > 0) {
+				return parentID;
+			}
+			break;
+		}
+	}
+	return std::nullopt;
+}
+
+} // namespace
+
+bool DarlingServer::Process::setResponsibleProcess(const std::shared_ptr<Process>& responsible) {
+	if (responsible.get() == this || responsible->isDead() || id() <= 0 ||
+		guestUID() != responsible->guestUID()) {
+		return false;
+	}
+
+	// An entitled service can adopt a child or a service started alongside it by launchd.
+	// Use the kernel parent because fork check-in receives a guest-supplied parent PID.
+	auto parentID = kernelParentID(id());
+	if (!parentID || *parentID != responsible->id()) {
+		auto init = processRegistry().lookupEntryByNSID(1);
+		if (!init || parentID != (*init)->id() || kernelParentID(responsible->id()) != parentID) {
+			return false;
+		}
+	}
+
+	std::unique_lock lock(_rwlock);
+	_responsibleProcess = responsible;
+	return true;
+};
+
+bool DarlingServer::Process::maySetProcessResponsibility() const {
+	std::shared_lock lock(_rwlock);
+	return _csImage && _csImage->maySetProcessResponsibility && (_csState.flags & CS_VALID);
 };
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::kernelProcess() {
@@ -1356,7 +1412,8 @@ bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const Code
 	std::unique_lock lock(_rwlock);
 
 	// registering once per exec only matters when a code signing policy is in effect
-	if (!image || (!_csMayRegister && _csState.code_signing_policy == dserver_code_signing_policy_enforce)) {
+	if (!image || (!_csMayRegister && (_csState.code_signing_policy == dserver_code_signing_policy_enforce ||
+			image->maySetProcessResponsibility))) {
 		return false;
 	}
 	_csMayRegister = false;
