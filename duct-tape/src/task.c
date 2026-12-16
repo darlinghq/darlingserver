@@ -67,8 +67,8 @@ static bool dtape_spawn_copy_port(uint32_t name, ipc_port_t* port) {
 	}
 
 	ipc_port_t right = ip_object_to_port(object);
-	// Match task_set_special_port and mach_ports_register for every action.
-	if (right->ip_immovable_receive || right->ip_immovable_send) {
+	// Spawn stashes a send right. The receive right retains its own guard.
+	if (right->ip_immovable_send) {
 		ipc_port_release_send(right);
 		return false;
 	}
