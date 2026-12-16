@@ -25,6 +25,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,6 +66,9 @@ namespace DarlingServer {
 			// the entitlements set the entitlement that lets a process turn its own library validation
 			// off (`CS_OPS_CLEAR_LV`)
 			bool mayClearLibraryValidation = false;
+
+		// A verified Apple Software Signing image with the TCC responsibility entitlement.
+		bool maySetProcessResponsibility = false;
 
 			// log2 of the hash page size of the CodeDirectory that is used (0 when there is none)
 			uint8_t pageSizeLog2 = 0;
@@ -130,6 +134,10 @@ namespace DarlingServer {
 		 */
 		Image verifyImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted);
 
+		// The receipt for registering a shared-cache file's signature. Cache pages are verified
+		// before reporting a covered range. Non-cache files still go through verifyImage.
+		std::optional<Image> verifySharedCache(int fd, uint64_t imageOffset);
+
 		/**
 		 * Like verifyImage, but the flags are exactly what macOS reports, whatever @p checks is.
 		 * verifyImage applies `reportedFlags` to this.
@@ -164,7 +172,8 @@ namespace DarlingServer {
 		 * @returns 0, or -1 with @p error set.
 		 */
 		int verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
-			bool requireAppleSoftwareSignature = false, LaunchIdentity* launchIdentity = nullptr);
+			bool requireAppleSoftwareSignature = false, bool* appleSoftwareSigned = nullptr,
+			LaunchIdentity* launchIdentity = nullptr);
 
 		/**
 		 * The `CS_*` flags that `csops(CS_OPS_STATUS)` reports for a process started from a valid image.

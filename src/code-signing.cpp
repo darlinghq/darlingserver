@@ -33,6 +33,8 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <endian.h>
+
 #include <darlingserver/launch-requirement.h>
 
 #include <fcntl.h>
@@ -62,6 +64,7 @@ static constexpr const char* getTaskAllowEntitlement = "com.apple.security.get-t
 static constexpr const char* disableLibraryValidationEntitlement = "com.apple.security.cs.disable-library-validation";
 // CLEAR_LV_ENTITLEMENT in xnu's <sys/codesign.h>
 static constexpr const char* clearLibraryValidationEntitlement = "com.apple.private.security.clear-library-validation";
+static constexpr const char* setProcessResponsibilityEntitlement = "com.apple.private.tcc.manager.set-responsible";
 
 DarlingServer::CodeSigning::Image::Image() {
 	memset(&state, 0, sizeof(state));
@@ -273,7 +276,10 @@ namespace {
 };
 
 int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
-		bool requireAppleSoftwareSignature, LaunchIdentity* launchIdentity) {
+		bool requireAppleSoftwareSignature, bool* appleSoftwareSigned, LaunchIdentity* launchIdentity) {
+	if (appleSoftwareSigned) {
+		*appleSoftwareSigned = false;
+	}
 	const struct dc_cs_codedirectory* primary = nullptr;
 
 	for (uint32_t i = 0; i < image.codedirectory_count; ++i) {
@@ -336,10 +342,16 @@ int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::
 	}
 
 	X509* signer = sk_X509_value(certificates.get(), 0);
-	bool appleSoftware = (requireAppleSoftwareSignature || launchIdentity) && verifyAppleSigner(cms.get(), signer, true);
-	if (requireAppleSoftwareSignature && !appleSoftware) {
-		error = "the CMS signer does not satisfy the Apple Software Signing policy";
-		return -1;
+	bool appleSoftware = false;
+	if (requireAppleSoftwareSignature || appleSoftwareSigned || launchIdentity) {
+		appleSoftware = verifyAppleSigner(cms.get(), signer, true);
+		if (requireAppleSoftwareSignature && !appleSoftware) {
+			error = "the CMS signer does not satisfy the Apple Software Signing policy";
+			return -1;
+		}
+		if (appleSoftwareSigned) {
+			*appleSoftwareSigned = appleSoftware;
+		}
 	}
 
 	const X509_PUBKEY* publicKey = X509_get_X509_PUBKEY(signer);
@@ -431,6 +443,112 @@ uint32_t DarlingServer::CodeSigning::reportedFlags(uint32_t status, uint32_t fla
 	}
 	return flags & ~static_cast<uint32_t>(CS_ENFORCEMENT | CS_KILL);
 };
+
+namespace {
+	std::string codePageProblem(int fd, uint64_t offset, const dc_cs_image& image) {
+		std::vector<uint8_t> page(static_cast<size_t>(1) << image.page_size_log2);
+		uint64_t pageSize = page.size();
+		for (uint32_t slot = 0; slot < image.code_slot_count; ++slot) {
+			size_t length = static_cast<size_t>(dc_cs_page_length(&image, slot));
+			if (!readAt(fd, offset + slot * pageSize, page.data(), length)) {
+				return "cannot read code page " + std::to_string(slot);
+			}
+			if (dc_cs_verify_page(&image, slot, page.data(), length) != 0) {
+				return "code page " + std::to_string(slot) + " does not match its hash";
+			}
+		}
+		return {};
+	}
+}
+
+std::optional<DarlingServer::CodeSigning::Image> DarlingServer::CodeSigning::verifySharedCache(int fd, uint64_t imageOffset) {
+	// Leading fields of Apple's public dyld_cache_header. Each cache or subcache is a separate file.
+	struct CacheHeader {
+		char magic[16];
+		uint32_t mappingOffset;
+		uint32_t mappingCount;
+		uint32_t imagesOffset;
+		uint32_t imagesCount;
+		uint64_t dyldBaseAddress;
+		uint64_t signatureOffset;
+		uint64_t signatureSize;
+	};
+	static_assert(sizeof(CacheHeader) == 56);
+	constexpr uint64_t mappingEntrySize = 32;
+	// Apple's ARM64 simulator cache builder can put more than 2 GiB in one file.
+	constexpr uint64_t maxVerifiedCacheSize = 4ull * 1024 * 1024 * 1024;
+	struct stat st;
+	CacheHeader header;
+	if (imageOffset != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
+		|| st.st_size < static_cast<off_t>(sizeof(header))
+		|| !readAt(fd, 0, &header, sizeof(header))
+		|| memcmp(header.magic, "dyld_v1 ", 8) != 0) {
+		return std::nullopt;
+	}
+
+	Image result;
+	result.state.status = dserver_cs_status_invalid;
+	uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+	uint64_t signatureOffset = le64toh(header.signatureOffset);
+	uint64_t signatureSize = le64toh(header.signatureSize);
+	uint64_t mappingOffset = le32toh(header.mappingOffset);
+	uint64_t mappingCount = le32toh(header.mappingCount);
+	if (signatureOffset > fileSize || signatureOffset > maxVerifiedCacheSize
+		|| mappingOffset < sizeof(header) || mappingOffset > signatureOffset
+		|| mappingCount == 0 || mappingCount > (signatureOffset - mappingOffset) / mappingEntrySize) {
+		result.error = "invalid shared-cache header";
+		return result;
+	}
+	if (signatureSize == 0) {
+		signatureSize = fileSize - signatureOffset;
+	}
+	if (signatureSize < 12 || signatureSize > maxSignatureSize || signatureSize != fileSize - signatureOffset) {
+		result.error = "invalid shared-cache signature range";
+		return result;
+	}
+
+	dc_cs_image image{};
+	image.size = fileSize;
+	image.load_commands_end = mappingOffset + mappingCount * mappingEntrySize;
+	image.signature_offset = signatureOffset;
+	image.signature_size = static_cast<uint32_t>(signatureSize);
+	std::vector<uint8_t> signature(image.signature_size);
+	if (!readAt(fd, signatureOffset, signature.data(), signature.size())) {
+		result.error = "cannot read the shared-cache signature";
+		return result;
+	}
+	char error[256] = "";
+	if (dc_cs_parse_signature(signature.data(), signature.size(), &image, error, sizeof(error)) != 0) {
+		result.error = error;
+		return result;
+	}
+	if (image.code_limit != signatureOffset) {
+		result.error = "the signature does not cover the whole shared cache";
+		return result;
+	}
+	result.error = codePageProblem(fd, 0, image);
+	if (!result.error.empty()) {
+		return result;
+	}
+
+	if (image.cms && image.cms_length > 0) {
+		if (verifyCms(image, result.signerKey, result.error) != 0) {
+			return result;
+		}
+		result.state.signer = dserver_cs_signer_certificate;
+	} else if (image.cd_flags & CS_ADHOC) {
+		result.state.signer = dserver_cs_signer_adhoc;
+	} else {
+		result.error = "a non-ad-hoc shared cache has no CMS signature";
+		return result;
+	}
+
+	result.state.status = dserver_cs_status_valid;
+	result.state.flags = CS_SIGNED | CS_VALID;
+	result.state.code_limit = image.code_limit;
+	result.pageSizeLog2 = image.page_size_log2;
+	return result;
+}
 
 DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::verifyImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted) {
 	Image result = readImage(fd, imageOffset, checks, trusted);
@@ -540,6 +658,26 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 		return signatureProblem(err);
 	}
 
+	bool getTaskAllow = false;
+	bool requestsProcessResponsibility = false;
+	if (image.entitlements) {
+		static const char* const keys[] = {
+			getTaskAllowEntitlement, disableLibraryValidationEntitlement,
+			clearLibraryValidationEntitlement, setProcessResponsibilityEntitlement,
+		};
+		enum dc_cs_entitlement_value values[4];
+		if (dc_cs_entitlements_lookup(image.entitlements + 8, image.entitlements_length - 8, keys, 4, values) == 0) {
+			getTaskAllow = (values[0] == DC_CS_ENTITLEMENT_TRUE);
+			result.disablesLibraryValidation = (values[1] == DC_CS_ENTITLEMENT_TRUE);
+			result.mayClearLibraryValidation = (values[2] == DC_CS_ENTITLEMENT_TRUE);
+			requestsProcessResponsibility = (values[3] == DC_CS_ENTITLEMENT_TRUE);
+		}
+	}
+
+	// Authorization for changing another process's attribution always requires page
+	// and certificate validation, independently of the prefix's exec policy.
+	checkIntegrity |= requestsProcessResponsibility;
+
 	// problems with the signed contents; fatal only under enforcement
 	std::string problem;
 
@@ -549,27 +687,21 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	}
 
 	if (checkIntegrity) {
-		std::vector<uint8_t> page(static_cast<size_t>(1) << image.page_size_log2);
-		uint64_t pageSize = page.size();
-
-		for (uint32_t i = 0; i < image.code_slot_count && problem.empty(); ++i) {
-			size_t length = static_cast<size_t>(dc_cs_page_length(&image, i));
-			if (!readAt(fd, imageOffset + i * pageSize, page.data(), length)) {
-				problem = "cannot read code page " + std::to_string(i);
-			} else if (dc_cs_verify_page(&image, i, page.data(), length) != 0) {
-				problem = "code page " + std::to_string(i) + " does not match its hash";
-			}
-		}
+		problem = codePageProblem(fd, imageOffset, image);
 	}
 
 	if (image.cms && image.cms_length > 0) {
 		std::string cmsProblem;
-		if (checkIntegrity && verifyCms(image, result.signerKey, cmsProblem, requireAppleSoftwareSignature, launch ? &result.launchIdentity : nullptr) != 0) {
+		bool appleSoftwareSigned = false;
+		if (checkIntegrity && verifyCms(image, result.signerKey, cmsProblem, requireAppleSoftwareSignature,
+				requestsProcessResponsibility ? &appleSoftwareSigned : nullptr,
+				launch ? &result.launchIdentity : nullptr) != 0) {
 			result.signerKey = {};
 			if (problem.empty()) {
 				problem = cmsProblem;
 			}
 		}
+		result.maySetProcessResponsibility = requestsProcessResponsibility && appleSoftwareSigned && problem.empty();
 		result.state.signer = dserver_cs_signer_certificate;
 	} else {
 		result.state.signer = dserver_cs_signer_adhoc;
@@ -585,18 +717,7 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	}
 	result.error = problem;
 
-	bool getTaskAllow = false;
 	if (image.entitlements) {
-		static const char* const keys[] = { getTaskAllowEntitlement, disableLibraryValidationEntitlement, clearLibraryValidationEntitlement };
-		enum dc_cs_entitlement_value values[3];
-
-		// a malformed document grants nothing; the blob is still bound to the signature, so it is kept
-		if (dc_cs_entitlements_lookup(image.entitlements + 8, image.entitlements_length - 8, keys, 3, values) == 0) {
-			getTaskAllow = (values[0] == DC_CS_ENTITLEMENT_TRUE);
-			result.disablesLibraryValidation = (values[1] == DC_CS_ENTITLEMENT_TRUE);
-			result.mayClearLibraryValidation = (values[2] == DC_CS_ENTITLEMENT_TRUE);
-		}
-
 		result.entitlements.assign(image.entitlements, image.entitlements + image.entitlements_length);
 	}
 	if (image.der_entitlements) {

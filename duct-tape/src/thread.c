@@ -2250,9 +2250,8 @@ kern_return_t thread_policy(thread_t thread, policy_t policy, policy_base_t base
 	return KERN_SUCCESS;
 };
 
-// Darling keeps no per-thread scheduling policy (thread_policy_set accepts and ignores it), so every
-// thread reports what a thread with nothing set reports on macOS. Each flavor fills in only its own
-// count of integers; `get_default` is left as the caller passed it unless noted.
+// QoS requested by the current pthread is recorded independently of the default.
+// Each flavor fills in only its own count; `get_default` is left as passed unless noted.
 kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
 	if (!thread || !policy_info || !count || !get_default) {
 		return KERN_INVALID_ARGUMENT;
@@ -2332,8 +2331,16 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
 			// Rosetta (tier 2).
 			// Test: tests/src/thread_policy_get.c (main tree), "QOS".
 			thread_qos_policy_t info = (thread_qos_policy_t)policy_info;
-			info->qos_tier = *get_default ? THREAD_QOS_UNSPECIFIED : THREAD_QOS_LEGACY;
+			info->qos_tier = THREAD_QOS_UNSPECIFIED;
 			info->tier_importance = 0;
+			if (!*get_default) {
+				thread_mtx_lock(thread);
+				info->qos_tier = thread->requested_policy.thrp_qos;
+				info->tier_importance = -(int)thread->requested_policy.thrp_qos_relprio;
+				thread_mtx_unlock(thread);
+				if (info->qos_tier == THREAD_QOS_UNSPECIFIED)
+					info->qos_tier = THREAD_QOS_LEGACY;
+			}
 			*count = THREAD_QOS_POLICY_COUNT;
 			return KERN_SUCCESS;
 		}
@@ -2354,10 +2361,43 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
 	}
 };
 
+// BSDTHREAD_CTL_SET_SELF acts on the caller's own thread. The public Mach
+// thread_policy_set entry point follows separate access and policy rules.
+int dtape_thread_set_requested_qos(int32_t qos_tier, int32_t tier_importance) {
+	if (qos_tier <= THREAD_QOS_UNSPECIFIED || qos_tier >= THREAD_QOS_LAST ||
+			tier_importance < THREAD_QOS_MIN_TIER_IMPORTANCE || tier_importance > 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	thread_t thread = current_thread();
+	if (thread == THREAD_NULL)
+		return KERN_INVALID_ARGUMENT;
+
+	thread_mtx_lock(thread);
+	if (!thread->active) {
+		thread_mtx_unlock(thread);
+		return KERN_TERMINATED;
+	}
+	thread->requested_policy.thrp_qos = qos_tier;
+	thread->requested_policy.thrp_qos_relprio = -tier_importance;
+	thread_mtx_unlock(thread);
+	return KERN_SUCCESS;
+}
+
 kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t count) {
 	dtape_stub_safe();
 	return KERN_SUCCESS;
 };
+
+// Takes ownership of the new voucher reference.
+static void thread_replace_voucher(thread_t thread, ipc_voucher_t voucher, mach_port_name_t name) {
+	thread_mtx_lock(thread);
+	ipc_voucher_t old_voucher = thread->ith_voucher;
+	thread->ith_voucher = voucher;
+	thread->ith_voucher_name = name;
+	thread_mtx_unlock(thread);
+	ipc_voucher_release(old_voucher);
+}
 
 void bank_swap_thread_bank_ledger(thread_t thread, ledger_t new_ledger) {
 	if (thread->t_bankledger == new_ledger) {
@@ -2403,15 +2443,41 @@ kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
 		}
 	}
 	ipc_voucher_reference(voucher);
-	thread_mtx_lock(thread);
-	ipc_voucher_t old_voucher = thread->ith_voucher;
-	thread->ith_voucher = voucher;
-	thread->ith_voucher_name = MACH_PORT_NULL;
-	thread_mtx_unlock(thread);
+	thread_replace_voucher(thread, voucher, MACH_PORT_NULL);
 	bank_swap_thread_bank_ledger(thread, ledger);
-	ipc_voucher_release(old_voucher);
 	return KERN_SUCCESS;
 };
+
+kern_return_t thread_set_voucher_name(mach_port_name_t name) {
+	if (name == MACH_PORT_DEAD) {
+		return KERN_INVALID_RIGHT;
+	}
+
+	ipc_voucher_t voucher = IPC_VOUCHER_NULL;
+	if (name != MACH_PORT_NULL) {
+		voucher = convert_port_name_to_voucher(name);
+		if (voucher == IPC_VOUCHER_NULL) {
+			return KERN_INVALID_ARGUMENT;
+		}
+	}
+
+	ledger_t ledger = LEDGER_NULL;
+	if (voucher != IPC_VOUCHER_NULL) {
+		kern_return_t result = bank_get_bank_ledger_thread_group_and_persona(voucher, &ledger, NULL, NULL);
+		if (result != KERN_SUCCESS) {
+			ipc_voucher_release(voucher);
+			return result;
+		}
+	}
+
+	thread_replace_voucher(current_thread(), voucher, name);
+	bank_swap_thread_bank_ledger(current_thread(), ledger);
+	return KERN_SUCCESS;
+}
+
+int dtape_thread_set_voucher(uint32_t voucher_name) {
+	return thread_set_voucher_name(voucher_name);
+}
 
 kern_return_t thread_set_policy(thread_t thread, processor_set_t pset, policy_t policy, policy_base_t base, mach_msg_type_number_t base_count, policy_limit_t limit, mach_msg_type_number_t limit_count) {
 	// guest-reachable through MIG.

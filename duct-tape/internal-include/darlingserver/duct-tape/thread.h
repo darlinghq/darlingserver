@@ -102,6 +102,7 @@ struct dtape_thread {
 	// buffer still validates that the queued message has no auxiliary data.
 	struct {
 		bool enabled;
+		bool linear;
 		uint64_t address;
 		uint32_t capacity;
 		uint32_t required;
@@ -185,13 +186,20 @@ static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
 	return (dtape_thread_t*)((char*)xnu_thread - offsetof(dtape_thread_t, xnu_thread));
 };
 
-static inline bool dtape_receive_auxiliary_too_large(dtape_thread_t* thread, mach_msg_size_t size)
+/* Use the same capacity and required-size rules in ordinary and shared queues. */
+static inline bool dtape_receive_message_too_large(dtape_thread_t* thread, mach_msg_size_t auxiliary_size,
+    mach_msg_size_t message_size, mach_msg_size_t trailer_size, mach_msg_size_t capacity)
 {
-	if (thread == NULL || !thread->receive_auxiliary.enabled) {
-		return false;
+	uint64_t needed = (uint64_t)message_size + trailer_size;
+	if (thread != NULL && thread->receive_auxiliary.enabled) {
+		thread->receive_auxiliary.required = auxiliary_size;
+		if (thread->receive_auxiliary.linear) {
+			needed += auxiliary_size;
+		} else if (auxiliary_size > thread->receive_auxiliary.capacity) {
+			return true;
+		}
 	}
-	thread->receive_auxiliary.required = size;
-	return size > thread->receive_auxiliary.capacity;
+	return needed > capacity;
 }
 
 __attribute__((always_inline))
