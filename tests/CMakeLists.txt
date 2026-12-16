@@ -65,6 +65,10 @@ dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${
 # the run mode decision (root, user namespace, no privileges) and the libexec override rule
 dserver_host_test(run_mode SOURCES ${host}/run_mode_test.cpp ${root}/src/run-mode.cpp)
 
+# the optional bubblewrap sandbox: the setting, the marker, the search for the tool, the command line
+# it is run with, and the mode a sandbox child is classified as
+dserver_host_test(bwrap_sandbox TEMP_DIR SOURCES ${host}/bwrap_sandbox_test.cpp ${root}/src/bwrap-sandbox.cpp ${root}/src/run-mode.cpp)
+
 # tests that compile real functions cut out of a source file
 
 add_custom_command(

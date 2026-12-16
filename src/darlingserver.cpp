@@ -50,6 +50,7 @@
 
 #include <darling-config.h>
 
+#include <darlingserver/bwrap-sandbox.hpp>
 #include <darlingserver/server.hpp>
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
@@ -957,6 +958,27 @@ static FsMode resolveFsMode(const char* prefix, int prefixFd, uid_t uid, gid_t g
 	return FsMode::Overlayfs;
 };
 
+// Whether the prefix records that it was assembled by copying the image, which is what a prefix whose
+// kernel overlay mount failed ends up with. bubblewrap would mount the same kernel overlay, so such a
+// prefix keeps its mode instead of being handed to the sandbox.
+static bool prefixRecordedCopyMode(const char* prefix) {
+	static const char suffix[] = ".darling-fsmode";
+	std::string path = std::string(prefix) + suffix;
+	std::string value;
+	FILE* file = fopen(path.c_str(), "r");
+	char buffer[32];
+
+	if (file == NULL) {
+		return false;
+	}
+	if (fgets(buffer, sizeof(buffer), file) != NULL) {
+		buffer[strcspn(buffer, "\r\n")] = '\0';
+		value = buffer;
+	}
+	fclose(file);
+	return value == "copy";
+}
+
 // Mounts the kernel's overlayfs with the prefix as its upper directory. The upper and work
 // directories are named through their descriptors, so the option string holds no path the user chose.
 static int mountOverlayfs(int prefixFd, int workFd) {
@@ -1184,6 +1206,31 @@ int main(int argc, char** argv) {
 			exit(1);
 		}
 		DarlingServer::Config::setLibexecPath(libexec);
+
+		// The optional bubblewrap sandbox (see BwrapSandbox). It is entered here, before any namespace
+		// or mount is made and while DARLING_LIBEXEC_PATH is still set, so that the server that
+		// continues inside resolves the same system image. Only the rootless mode is eligible: the
+		// sandbox is a user namespace of the user's own, and the root mode has root's own namespaces
+		// to make. A prefix recorded as assembled by copying, or a DARLING_NOOVERLAYFS that asks for
+		// one, is left alone as well - bubblewrap would mount the same kernel overlay.
+		if (runMode == DarlingServer::RunMode::Mode::Rootless
+			&& !DarlingServer::BwrapSandbox::markerSet()
+			&& DarlingServer::BwrapSandbox::requested(getenv("DARLING_BWRAP"), true)
+			&& !DarlingServer::BwrapSandbox::requested(getenv("DARLING_NOOVERLAYFS"), true)
+			&& !prefixRecordedCopyMode(prefix)) {
+			std::string bubblewrap = DarlingServer::BwrapSandbox::findBubblewrap(
+				"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+
+			if (bubblewrap.empty()) {
+				fprintf(stderr, "DARLING_BWRAP is set, but this host has no bubblewrap: starting the container without a sandbox.\n");
+			} else if (DarlingServer::BwrapSandbox::ensureWorkDirectory(prefix)) {
+				DarlingServer::BwrapSandbox::enter(bubblewrap, prefix,
+					DarlingServer::BwrapSandbox::workDirectoryPath(prefix), libexec, argc, argv);
+				// enter() returns only when bubblewrap could not be run at all; it says so itself, and
+				// the container then starts the way it always does.
+			}
+		}
+
 		unsetenv("DARLING_LIBEXEC_PATH");
 	}
 
@@ -1320,7 +1367,16 @@ int main(int argc, char** argv) {
 	}
 
 	// Failing to assemble the prefix exits with EX_UNAVAILABLE, which lets the darling client offer a different mode.
-	if (fsMode == FsMode::Overlayfs || fsMode == FsMode::FuseOverlayfs) {
+	if (DarlingServer::BwrapSandbox::markerSet()) {
+		// bubblewrap assembled the prefix before this server started: the merged tree is already
+		// mounted over it, so there is no work directory to open here and no overlay to mount. The
+		// descriptor of the prefix is what the rest of the setup expects of the merged tree.
+		mergedFd = fcntl(prefixFd, F_DUPFD_CLOEXEC, 0);
+		if (mergedFd < 0) {
+			fprintf(stderr, "Cannot duplicate the prefix's descriptor: %s\n", strerror(errno));
+			exit(1);
+		}
+	} else if (fsMode == FsMode::Overlayfs || fsMode == FsMode::FuseOverlayfs) {
 		int workFd = openOverlayWorkDir(pinnedPrefix, userUID, userGID);
 		if (workFd < 0) {
 			exit(EX_UNAVAILABLE);
