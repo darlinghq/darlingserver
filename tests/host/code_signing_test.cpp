@@ -38,6 +38,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -323,6 +325,61 @@ static uint32_t readBE32(const uint8_t* p) {
 
 static void writeBE32(uint8_t* p, uint32_t value) {
 	p[0] = value >> 24; p[1] = value >> 16; p[2] = value >> 8; p[3] = value;
+}
+
+static void testDyldCacheSignature() {
+	auto data = readFile(fixtureDir + "/adhoc");
+	dc_cs_image image;
+	char error[256];
+	if (dc_cs_parse(data.data(), data.size(), &image, error, sizeof(error)) != 0) {
+		CHECK(false, "parse the ad-hoc fixture: " + std::string(error));
+		return;
+	}
+
+	const auto verify = [](const std::string& path, uint64_t offset, uint64_t size) {
+		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd < 0) {
+			return -errno;
+		}
+		int result = verifyDyldCache(fd, offset, size);
+		close(fd);
+		return result;
+	};
+	const auto offset = image.signature_offset;
+	const auto size = image.signature_size;
+	CHECK(verify(fixtureDir + "/adhoc", offset, size) == -ENOEXEC, "Mach-O uses the normal signature verifier");
+
+	memset(data.data(), 0, 56);
+	memcpy(data.data(), "dyld_v1   x86_64", 16);
+	for (size_t byte = 0; byte < sizeof(uint64_t); ++byte) {
+		data[40 + byte] = offset >> (8 * byte);
+		data[48 + byte] = static_cast<uint64_t>(size) >> (8 * byte);
+	}
+
+	// Replace the hash of the first page, which contains the new cache header.
+	for (uint32_t i = 0; i < image.codedirectory_count; ++i) {
+		const auto& cd = image.codedirectories[i];
+		const auto hashOffset = readBE32(cd.data + offsetof(CS_CodeDirectory, hashOffset));
+		const size_t pageSize = size_t(1) << cd.data[offsetof(CS_CodeDirectory, pageSize)];
+		const size_t pageLength = std::min<uint64_t>(pageSize, image.code_limit);
+		auto hash = data.data() + (cd.data - data.data()) + hashOffset;
+		size_t digestLength = 0;
+		CHECK(dc_cs_digest(cd.hash_type, data.data(), pageLength, hash, &digestLength) == 0,
+			"sign the dyld cache fixture header");
+	}
+
+	const auto good = writeWork("cache-good", data);
+	CHECK(verify(good, offset, size) == 0, "valid dyld cache signature");
+	CHECK(verify(good, offset + 1, size - 1) == -EINVAL, "supplied cache signature extent must match the header");
+	CHECK(verify(good, offset, size + 1) == -EINVAL, "cache signature must fit the file");
+
+	data[offset - 1] ^= 0x80;
+	CHECK(verify(writeWork("cache-corrupt", data), offset, size) == -EBADMSG,
+		"changed byte inside the signed cache range is rejected");
+	data[offset - 1] ^= 0x80;
+	data[offset] ^= 0x80;
+	CHECK(verify(writeWork("cache-bad-signature", data), offset, size) == -EBADMSG,
+		"malformed cache signature is rejected");
 }
 
 // a signature that cannot be fully parsed: without enforcement, csops must not report anything
@@ -929,6 +986,7 @@ int main(int argc, char** argv) {
 	testReportedFlags();
 	testTampering();
 	testUnparsableSignatures();
+	testDyldCacheSignature();
 	testTrustStore(argc > 4 ? argv[3] : nullptr, argc > 4 ? argv[4] : nullptr);
 	testTaskPortRules();
 	testLibraryValidation();

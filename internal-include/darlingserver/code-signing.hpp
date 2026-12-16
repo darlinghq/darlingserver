@@ -134,6 +134,9 @@ namespace DarlingServer {
 		 */
 		Image verifyImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted);
 
+		// Validate a dyld cache's embedded CodeDirectory and its covered pages.
+		// Returns -ENOEXEC for a non-cache so fcntl can preserve its Mach-O behavior.
+		int verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize);
 		// The receipt for registering a shared-cache file's signature. Cache pages are verified
 		// before reporting a covered range. Non-cache files still go through verifyImage.
 		std::optional<Image> verifySharedCache(int fd, uint64_t imageOffset);
