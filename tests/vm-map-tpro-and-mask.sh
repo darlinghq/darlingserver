@@ -18,6 +18,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 cat >"$work/harness.c" <<'C'
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -49,6 +51,8 @@ cat >"$work/harness.c" <<'C'
 
 #define VM_INHERIT_LAST_VALID 2
 #define IKOT_NAMED_ENTRY 1
+#define LINUX_O_RDONLY O_RDONLY
+#define LINUX_O_CLOEXEC O_CLOEXEC
 
 typedef int kern_return_t, vm_prot_t, boolean_t;
 typedef unsigned int vm_inherit_t;
@@ -59,6 +63,7 @@ typedef enum {
     dtape_memory_flag_none = 0,
     dtape_memory_flag_fixed = 1 << 0,
     dtape_memory_flag_overwrite = 1 << 1,
+    dtape_memory_flag_readonly_backing = 1 << 2,
 } dtape_memory_flags_t;
 
 typedef struct { int memfd; uint64_t size; } dtape_map_shared_descriptor_t;
@@ -86,7 +91,7 @@ static dtape_map_shared_entry_t* dtape_map_shared_entry_create(uint64_t a, uint6
 static void dtape_map_insert_shared_entry_locked(vm_map_t m, dtape_map_shared_entry_t* e) { (void)m; (void)e; }
 static void dtape_mutex_lock(int* m) { (void)m; }
 static void dtape_mutex_unlock(int* m) { (void)m; }
-static int dtape_linux_protection(vm_prot_t p) { (void)p; return PROT_READ | PROT_WRITE; }
+static int dtape_linux_protection(vm_prot_t p) { return p; }
 
 static uintptr_t sim_cursor = 0x100001000ULL;
 static uint64_t sim_alloc_calls = 0;
@@ -97,6 +102,8 @@ static uint64_t sim_net_pages = 0;
 static uintptr_t last_reserved_addr = 0;
 static uint64_t last_reserved_pages = 0;
 static bool sim_fail_next_fixed = false;
+static bool map_real_file;
+static int real_mapping_fd;
 
 static uintptr_t hook_task_allocate_pages(void* ctx, size_t page_count, int prot, uintptr_t hint, dtape_memory_flags_t flags) {
     (void)ctx; (void)prot; (void)hint;
@@ -135,6 +142,12 @@ static uintptr_t hook_task_map_file(void* ctx, int fd, size_t page_count, int pr
     (void)ctx; (void)fd; (void)prot; (void)page_offset;
     const uint64_t ps = (uint64_t)sysconf(_SC_PAGESIZE);
     sim_map_file_calls++;
+    if (map_real_file) {
+        CHECK(flags == dtape_memory_flag_none);
+        real_mapping_fd = fd;
+        void* mapping = mmap(NULL, page_count * ps, prot, MAP_SHARED, fd, page_offset * ps);
+        return mapping == MAP_FAILED ? 0 : (uintptr_t)mapping;
+    }
     if (page_count == 0) {
         return 0;
     }
@@ -162,8 +175,8 @@ static bool hook_task_write_memory(void* ctx, uintptr_t addr, const void* buf, s
     return true;
 }
 
-static bool hook_task_change_protection(void* ctx, uintptr_t addr, size_t pages, int prot) {
-    (void)ctx; (void)addr; (void)pages; (void)prot; return true;
+static int hook_task_change_protection(void* ctx, uintptr_t addr, size_t pages, int prot, bool keep_executable) {
+    (void)ctx; (void)addr; (void)pages; (void)prot; (void)keep_executable; return 0;
 }
 
 static struct {
@@ -171,7 +184,7 @@ static struct {
     int (*task_free_pages)(void*, uintptr_t, size_t);
     uintptr_t (*task_map_file)(void*, int, size_t, int, uintptr_t, size_t, dtape_memory_flags_t);
     bool (*task_write_memory)(void*, uintptr_t, const void*, size_t);
-    bool (*task_change_protection)(void*, uintptr_t, size_t, int);
+    int (*task_change_protection)(void*, uintptr_t, size_t, int, bool);
 } hooks = {
     hook_task_allocate_pages,
     hook_task_free_pages,
@@ -404,8 +417,25 @@ int main(void) {
     CHECK(sim_map_file_calls == 0);
     CHECK(sim_write_calls == 1);
     CHECK(sim_net_pages == 2);
+
+    /* A read-only memory entry still shares the writer's object but cannot acquire write access. */
+    map_real_file = true;
+    named_entry.protection = VM_PROT_READ;
+    addr = 0;
+    kr = mach_vm_map_external(&map, &addr, ps, 0,
+        VM_FLAGS_ANYWHERE, &named_entry, 0, 0,
+        VM_PROT_IS_MASK | rw, VM_PROT_IS_MASK | rw, 1);
+    CHECK(kr == KERN_SUCCESS);
+    CHECK(mprotect((void*)(uintptr_t)addr, ps, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+    CHECK(fcntl(real_mapping_fd, F_GETFD) == -1 && errno == EBADF);
+    CHECK(*(volatile uint32_t*)(uintptr_t)addr == pattern);
+    uint32_t updated = 0x12345678U;
+    CHECK(pwrite(fileno(tmp), &updated, sizeof(updated), 0) == sizeof(updated));
+    CHECK(*(volatile uint32_t*)(uintptr_t)addr == updated);
+    CHECK(munmap((void*)(uintptr_t)addr, ps) == 0);
     fclose(tmp);
 
+    puts("PASS: named read-only memory remains a live alias without write upgrades");
     puts("PASS: mach_vm_map_external accepts VM_FLAGS_TPRO and handles alignment masks safely");
     return 0;
 }

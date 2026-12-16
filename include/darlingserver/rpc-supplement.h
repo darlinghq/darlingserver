@@ -749,7 +749,8 @@ typedef struct dserver_cs_state {
 	uint32_t entitlements_length;
 	uint32_t der_entitlements_length;
 
-	uint32_t reserved;
+	/** The Mach audit token's version for the current task. Zero means unavailable. */
+	uint32_t audit_pidversion;
 
 	/**
 	 * darlingserver's ID for the process; a different value means a different process (or a
