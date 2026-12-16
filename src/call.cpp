@@ -2114,6 +2114,41 @@ void DarlingServer::Call::GetExecutableUuid::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::SetExecutablePlatform::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH);
+		return;
+	}
+
+	process->setExecutablePlatform(_body.platform);
+	_sendReply(0);
+};
+
+void DarlingServer::Call::GetExecutablePlatform::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH);
+		return;
+	}
+
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target) {
+		_sendReply(-ESRCH);
+		return;
+	}
+
+	uint32_t platform = (*target)->executablePlatform();
+	int error;
+	if (!caller->writeMemory((uintptr_t)_body.platform, &platform, sizeof(platform), &error)) {
+		_sendReply(-error);
+		return;
+	}
+	_sendReply(0);
+};
+
 void DarlingServer::Call::GetProcessUniqueIdentifiers::processCall() {
 	auto thread = _thread.lock();
 	auto caller = thread ? thread->process() : nullptr;
