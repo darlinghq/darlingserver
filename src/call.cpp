@@ -23,6 +23,8 @@
 #include <sys/uio.h>
 #include <cstddef>
 #include <atomic>
+#include <array>
+#include <optional>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/duct-tape.h>
@@ -32,6 +34,7 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <darlingserver/mach-sq.h>
+#include <darlingserver/rpc-ring-lane.hpp>
 #include <darlingserver/kernel-control.hpp>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/system-config.hpp>
@@ -47,8 +50,11 @@
 #include <cstdio>
 #include <cstring>
 #include <list>
+#include <optional>
 #include <map>
 #include <mutex>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 
 static DarlingServer::Log callLog("calls");
 
@@ -280,6 +286,18 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	}
 
+	uint32_t rpcRingOffer = 0;
+	if (header->number == dserver_callnum_host_self_trap &&
+		requestMessage.data().size() == sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer) &&
+		requestMessage.descriptors().empty()) {
+		dserver_rpc_ring_offer offer;
+		memcpy(&offer, requestMessage.data().data() + sizeof(dserver_rpc_call_host_self_trap_t), sizeof(offer));
+		if (offer.magic == DSERVER_RPC_RING_MAGIC &&
+			(offer.version == DSERVER_RPC_RING_VERSION || offer.version == DSERVER_RPC_RING_FUTEX_VERSION)) {
+			rpcRingOffer = offer.version;
+		}
+	}
+
 	// finally, let's construct the call class
 
 	#define CALL_CASE(_callName, _className) \
@@ -298,6 +316,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	#undef CALL_CASE
+
+	result->_rpcRingOffer = rpcRingOffer;
 
 	if (thread) {
 		try {
@@ -319,6 +339,42 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		return nullptr;
 	}
 };
+
+bool DarlingServer::Call::submitRingRequest(const std::shared_ptr<Thread>& thread,
+	const std::shared_ptr<RpcRingLane>& lane, dserver_rpc_callhdr_t header)
+{
+	auto process = thread->process();
+	if (!process) {
+		return false;
+	}
+	header.pid = process->nsid();
+	header.tid = thread->nsid();
+	header.architecture = static_cast<dserver_rpc_architecture_t>(process->architecture());
+
+	std::shared_ptr<Call> call;
+	switch (header.number) {
+		case dserver_callnum_host_self_trap: {
+			dserver_rpc_call_host_self_trap_t request{};
+			request.header = header;
+			call = std::make_shared<HostSelfTrap>(thread, &request, Message(0, 0));
+			break;
+		}
+		case dserver_callnum_thread_self_trap: {
+			dserver_rpc_call_thread_self_trap_t request{};
+			request.header = header;
+			call = std::make_shared<ThreadSelfTrap>(thread, &request, Message(0, 0));
+			break;
+		}
+		default:
+			return false;
+	}
+	call->_rpcRingReply = lane;
+	if (!thread->armRingCall(call, lane)) {
+		return false;
+	}
+	Server::sharedInstance().dispatchRingCall(thread);
+	return true;
+}
 
 DarlingServer::Call::Call(std::shared_ptr<Thread> thread, Address replyAddress, dserver_rpc_callhdr_t* callHeader):
 	_thread(thread),
@@ -786,6 +842,42 @@ void DarlingServer::Call::TaskSelfTrap::processCall() {
 
 void DarlingServer::Call::HostSelfTrap::processCall() {
 	const auto hostSelfPort = dtape_host_self_trap();
+	static const uint32_t ringVersion = [] {
+		const char* value = getenv("DSERVER_RPC_RING");
+		if (value && strcmp(value, "2") == 0) {
+			return DSERVER_RPC_RING_FUTEX_VERSION;
+		}
+		return value && strcmp(value, "1") == 0 ? DSERVER_RPC_RING_VERSION : 0U;
+	}();
+	if (_rpcRingOffer && ringVersion) {
+		auto thread = _thread.lock();
+		auto process = thread ? thread->process() : nullptr;
+		if (process) {
+			std::shared_ptr<RpcRingLane> lane;
+			std::optional<Message> extendedReply;
+			try {
+				lane = std::make_shared<RpcRingLane>(thread, process->id(), std::min(ringVersion, _rpcRingOffer));
+				if (thread->attachRpcRingLane(lane)) {
+					extendedReply.emplace(sizeof(dserver_rpc_reply_host_self_trap_t), 2);
+					extendedReply->setAddress(_replyAddress);
+					auto* body = reinterpret_cast<dserver_rpc_reply_host_self_trap_t*>(extendedReply->data().data());
+					body->header.number = dserver_callnum_host_self_trap;
+					body->header.code = 0;
+					body->body.port_name = hostSelfPort;
+					lane->attach(*extendedReply);
+				}
+			} catch (const std::exception&) {
+				if (lane) {
+					thread->dropRpcRingLane(lane.get());
+				}
+				extendedReply.reset();
+			}
+			if (extendedReply) {
+				thread->pushCallReply(shared_from_this(), std::move(*extendedReply));
+				return;
+			}
+		}
+	}
 	_sendReply(0, hostSelfPort);
 };
 
@@ -1218,6 +1310,15 @@ void DarlingServer::Call::FileportMakefd::processCall() {
 
 	// the reply takes ownership of the new descriptor
 	_sendReply(code, fd);
+};
+
+void DarlingServer::Call::WorkIntervalCtl::processCall() {
+	_sendReply(0, dtape_work_interval_ctl(_body.operation, _body.interval, _body.argument, _body.length));
+};
+
+void DarlingServer::Call::WorkIntervalInstance::processCall() {
+	_sendReply(0, dtape_work_interval_instance(_body.phase, _body.interval, _body.start, _body.deadline,
+		_body.finish, _body.complexity));
 };
 
 // one object of a shared message queue region: a sealed memfd the server keeps mapped read-write
@@ -2011,6 +2112,41 @@ void DarlingServer::Call::GetExecutableUuid::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::GetProcessUniqueIdentifiers::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target) {
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+
+	auto& process = **target;
+	std::shared_lock lock(process._rwlock);
+	if (!process._dtapeTask) {
+		lock.unlock();
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+	uint64_t uniqueId, parentUniqueId;
+	int32_t pidVersion;
+	dtape_task_get_proc_identifiers(process._dtapeTask, &uniqueId, &parentUniqueId, &pidVersion);
+	auto uuid = process._executableUuid;
+	lock.unlock();
+
+	int error;
+	if (!caller->writeMemory((uintptr_t)_body.uuid, uuid.data(), uuid.size(), &error)) {
+		_sendReply(-error, 0, 0, 0);
+		return;
+	}
+	_sendReply(0, uniqueId, parentUniqueId, pidVersion);
+}
+
 void DarlingServer::Call::GetExecutablePath::processCall() {
 	int code = 0;
 	uint64_t fullLength;
@@ -2426,6 +2562,71 @@ void DarlingServer::Call::CsGetState::processCall() {
 	_sendReply(code);
 };
 
+// XNU's executable boothash binds the selected CodeDirectory to a boot session.
+static int executableHashes(const dserver_cs_state_t& state, dserver_executable_hashes_t& hashes) {
+	// Permissive signature reporting can mark an image valid before it has a CodeDirectory.
+	if (state.status != dserver_cs_status_valid || state.hash_type == 0) {
+		return -ENOENT;
+	}
+
+	// A darlingserver instance serves one boot of the prefix. Keep a random key
+	// for its lifetime so that the same executable sees a stable value across execs.
+	using BootKey = std::array<unsigned char, 32>;
+	static const auto bootKey = []() -> std::optional<BootKey> {
+		BootKey key;
+		if (RAND_bytes(key.data(), key.size()) != 1) {
+			return std::nullopt;
+		}
+		return key;
+	}();
+
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int digestSize = 0;
+	if (!bootKey || !HMAC(EVP_sha256(), bootKey->data(), bootKey->size(), state.cdhash, sizeof(state.cdhash),
+	          digest, &digestSize) || digestSize < sizeof(hashes.boothash)) {
+		return -EIO;
+	}
+
+	memcpy(hashes.cdhash, state.cdhash, sizeof(hashes.cdhash));
+	memcpy(hashes.boothash, digest, sizeof(hashes.boothash));
+	return 0;
+};
+
+void DarlingServer::Call::CsGetExecutableHashes::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			dserver_executable_hashes_t hashes;
+			code = executableHashes(process->codeSigningState(), hashes);
+			if (code == 0 && !process->writeMemory(_body.hashes, &hashes, sizeof(hashes), &code)) {
+				code = -code;
+			}
+		}
+	}
+
+	_sendReply(code);
+};
+
+static int copyCodeSigningEntitlements(const std::shared_ptr<DarlingServer::Process>& caller,
+		const std::shared_ptr<const DarlingServer::CodeSigning::Image>& image,
+		bool der, uintptr_t buffer, uint64_t size, uint64_t& length) {
+	if (!image) {
+		return 0;
+	}
+
+	const auto& blob = der ? image->derEntitlements : image->entitlements;
+	length = blob.size();
+	if (length > size) {
+		return -ERANGE;
+	}
+	int code = 0;
+	if (length > 0 && !caller->writeMemory(buffer, blob.data(), blob.size(), &code)) {
+		return -code;
+	}
+	return 0;
+};
+
 void DarlingServer::Call::CsCopyEntitlements::processCall() {
 	int code = 0;
 	uint64_t length = 0;
@@ -2435,22 +2636,37 @@ void DarlingServer::Call::CsCopyEntitlements::processCall() {
 			std::shared_ptr<Process> target;
 
 			if ((code = lookUpCodeSigningTarget(process, _body.pid, false, target)) == 0) {
-				if (auto image = target->codeSigningImage()) {
-					const auto& blob = _body.der ? image->derEntitlements : image->entitlements;
-					length = blob.size();
-
-					if (length > _body.buffer_size) {
-						code = -ERANGE;
-					} else if (length > 0 && !process->writeMemory(_body.buffer, blob.data(), blob.size(), &code)) {
-						code = -code;
-					}
-				}
+				code = copyCodeSigningEntitlements(process, target->codeSigningImage(), _body.der,
+					_body.buffer, _body.buffer_size, length);
 			}
 		} else {
 			code = -ESRCH;
 		}
 	} else {
 		code = -ESRCH;
+	}
+
+	_sendReply(code, length);
+};
+
+void DarlingServer::Call::CsCopyEntitlementsByAudit::processCall() {
+	int code = -ESRCH;
+	uint64_t length = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			std::shared_ptr<Process> target;
+			code = lookUpCodeSigningTarget(process, _body.pid, false, target);
+			if (code == 0) {
+				std::shared_ptr<const CodeSigning::Image> image;
+				if (target->codeSigningImageForAuditVersion(_body.pidversion, image)) {
+					code = copyCodeSigningEntitlements(process, image, _body.der,
+						_body.buffer, _body.buffer_size, length);
+				} else {
+					code = -ESRCH;
+				}
+			}
+		}
 	}
 
 	_sendReply(code, length);
@@ -2532,7 +2748,9 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 		if (auto process = thread->process()) {
 			auto state = process->codeSigningState();
 			bool enforced = state.code_signing_policy == dserver_code_signing_policy_enforce;
-			auto library = CodeSigning::verifyImage(_body.image, _body.image_offset, CodeSigning::checksForPolicy(state.code_signing_policy), trustStoreContains);
+			auto sharedCache = CodeSigning::verifySharedCache(_body.image, _body.image_offset);
+			auto library = sharedCache ? std::move(*sharedCache) :
+				CodeSigning::verifyImage(_body.image, _body.image_offset, CodeSigning::checksForPolicy(state.code_signing_policy), trustStoreContains);
 			auto mainImage = process->codeSigningImage();
 			std::string error;
 
@@ -2541,7 +2759,8 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 			codeLimit = library.state.code_limit;
 			pageSizeLog2 = library.pageSizeLog2;
 			// library validation only refuses anything under enforcement
-			libraryValidationOk = !enforced || CodeSigning::libraryValidationAllows(state, mainImage ? *mainImage : CodeSigning::Image(), library, error);
+			libraryValidationOk = !enforced || (!sharedCache &&
+				CodeSigning::libraryValidationAllows(state, mainImage ? *mainImage : CodeSigning::Image(), library, error));
 		} else {
 			code = -ESRCH;
 		}
@@ -2551,6 +2770,20 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 
 	_sendReply(code, status, flags, codeLimit, pageSizeLog2, libraryValidationOk);
 };
+
+void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
+	uint64_t signedEnd = 0;
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, signedEnd);
+		return;
+	}
+
+	int code = CodeSigning::verifySimulatorLoader(_body.image, _body.image_offset, _body.signature_offset,
+		_body.signature_size, signedEnd);
+	_sendReply(code, signedEnd);
+}
 
 //
 // IOSurface service (see "IOSurface service" in rpc-supplement.h)

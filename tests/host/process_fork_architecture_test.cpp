@@ -3,6 +3,7 @@
 // into the file named by PROCESS_CTOR_INC; Process's other members, the registry and duct-tape are stand-ins.
 // The parent is found the way the server finds it: through the PPid line of /proc/<pid>/status.
 // Lifetime descriptor controls use native pipes/pidfds and the production FD owner.
+#include <array>
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -57,6 +58,7 @@ static dtape_task_t* dtape_task_create(dtape_task_t*, int, void*, dserver_rpc_ar
 }
 static dtape_semaphore_t* dtape_semaphore_create(dtape_task_t*, int) { return nullptr; }
 static void dtape_task_inherit_dyld_info(dtape_task_t*, dtape_task_t*) {}
+static void dtape_task_set_executable_uuid(dtape_task_t*, const uint8_t*) {}
 
 struct NullBuf : std::streambuf { int overflow(int c) override { return c; } };
 static NullBuf nullBuf;
@@ -76,6 +78,7 @@ namespace DarlingServer {
 
 		ID _pid;
 		NSID _nspid;
+		bool _spawnBootstrapEligible = false;
 		Architecture _architecture;
 		std::shared_ptr<FD> _pidfd;
 		FD _procDirectory;
@@ -91,6 +94,7 @@ namespace DarlingServer {
 		dserver_cs_state_t _csState {};
 		std::shared_ptr<const CodeSigning::Image> _csImage;
 		bool _csMayRegister = false;
+		std::array<uint8_t, 16> _executableUuid = {};
 		void _resetCodeSigningState() {}
 
 #if PROCESS_OWNS_LIFETIME_FD

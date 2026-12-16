@@ -78,7 +78,7 @@ void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqch
 	__atomic_store_n(&kqchan->context, NULL, __ATOMIC_RELEASE);
 };
 
-bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size) {
+bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size, bool stack_data) {
 	struct kevent_qos_s kev;
 	bool maybe_used_default_buffer = false;
 	thread_t xthread = current_thread();
@@ -86,7 +86,7 @@ bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqcha
 
 	thread->kevent_ctx.kec_data_out = thread->kevent_ctx.kec_data_avail = default_buffer;
 	thread->kevent_ctx.kec_data_size = thread->kevent_ctx.kec_data_resid = default_buffer_size;
-	thread->kevent_ctx.kec_process_flags = 0;
+	thread->kevent_ctx.kec_process_flags = stack_data ? KEVENT_FLAG_STACK_DATA : 0;
 
 	dtape_log_debug("trying to fill kevent for kqchan %p with mqueue %p", kqchan, kqchan->knote.kn_mqueue);
 
