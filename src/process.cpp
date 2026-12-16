@@ -51,6 +51,7 @@ static DarlingServer::Log processLog("process");
 DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
+	_spawnBootstrapEligible(forkChild),
 	_architecture(architecture)
 {
 	FD pidfd(pipe.fd() >= 0 ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
@@ -109,6 +110,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 
 		// inherit groups from parent process
 		_groups = parentProcess->_groups;
+		_materializeDatalessFiles = parentProcess->_materializeDatalessFiles;
 
 		// a forked process runs the same code as its parent, in the same sandbox,
 		// but has not denied attachment itself
@@ -121,6 +123,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 		// different architecture than its parent's task has.
 		if (forkChild) {
 			_architecture = parentProcess->_architecture;
+			_executableUuid = parentProcess->_executableUuid;
 		}
 	} else {
 		_resetCodeSigningState();
@@ -134,6 +137,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 	if (parentProcess && forkChild) {
 		// a fork child's dyld does not run again to report its image information (an exec reports it anew)
 		dtape_task_inherit_dyld_info(_dtapeTask, parentProcess->_dtapeTask);
+		dtape_task_set_executable_uuid(_dtapeTask, _executableUuid.data());
 	}
 	_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
 
@@ -264,6 +268,16 @@ void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
 	_stoppedAtStart = stoppedAtStart;
 };
 
+bool DarlingServer::Process::datalessMaterialization() const {
+	std::shared_lock lock(_rwlock);
+	return _materializeDatalessFiles;
+};
+
+void DarlingServer::Process::setDatalessMaterialization(bool allowed) {
+	std::unique_lock lock(_rwlock);
+	_materializeDatalessFiles = allowed;
+};
+
 bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
 	struct iovec local;
 	struct iovec remote;
@@ -295,8 +309,11 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (func(id(), &local, 1, &remote, 1, 0) < 0) {
-		int code = errno;
+	const ssize_t transferred = func(id(), &local, 1, &remote, 1, 0);
+	// Callers require a complete buffer, including when a guest mapping changes
+	// between a region lookup and the transfer.
+	if (transferred < 0 || static_cast<size_t>(transferred) != length) {
+		int code = transferred < 0 ? errno : EFAULT;
 		processMemoryAccessLog.error()
 			<< "Failed to "
 			<< (isWrite ? "write " : "read ")
@@ -381,7 +398,14 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		if (!mainThread) {
 			throw std::runtime_error("Main thread for process died?");
 		}
+		mainThread->dropRpcRingLane();
 		_threads[mainThread->nsid()] = mainThread;
+
+		dtape_spawn_bootstrap_port_t* oldSpawnBootstrap;
+		{
+			std::unique_lock threadLock(mainThread->_rwlock);
+			oldSpawnBootstrap = mainThread->_takeSpawnBootstrapPortLocked();
+		}
 
 		// update the process architecture
 		_architecture = architecture;
@@ -395,6 +419,12 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		auto oldTask = _dtapeTask;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 		_dtapeTask = newTask;
+
+		// Retire the old signature before exposing the new task identity.
+		auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
+		_resetCodeSigningState();
+		_csState.darling_flags |= kept;
+		_csMayRegister = true;
 
 		// now replace the main thread's duct-taped thread with a new one
 		auto oldThread = mainThread->_dtapeThread;
@@ -430,6 +460,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		// release the old task; destroying it retires its context (Process::_dispose), which takes the lock this
 		// function holds
 		lock.unlock();
+		dtape_spawn_bootstrap_release(oldSpawnBootstrap);
 		dtape_task_release(oldTask);
 		lock.lock();
 
@@ -456,19 +487,10 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			mainThread->_s2cStaleMappings.clear();
 			mainThread->_s2cReusableStaleMappings.clear();
 		}
-
-		// the new image has not been verified yet, and it starts under the policy in effect now;
-		// a denial of attachment and a sandbox survive the exec
-		{
-			auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
-			_resetCodeSigningState();
-			_csState.darling_flags |= kept;
-			_csMayRegister = true;
-		}
 	}
 
 	if (didExec) {
-		_execsInFlight = 0;
+		_completeExecCheckoutLocked();
 	}
 
 	lock.unlock();
@@ -507,20 +529,57 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 	}
 };
 
-void DarlingServer::Process::noteExecCheckout() {
-	std::unique_lock lock(_rwlock);
-
-	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
-
-	++_execsInFlight;
+void DarlingServer::Process::_completeExecCheckoutLocked() {
+	if (_execDatalessMaterialization) {
+		_materializeDatalessFiles = *_execDatalessMaterialization;
+		_execDatalessMaterialization.reset();
+	}
+	_execsInFlight = 0;
+	_nativeExecsInFlight = 0;
+	++_execGeneration;
 };
 
-void DarlingServer::Process::noteExecFailed() {
+std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, std::optional<bool> datalessPolicy) {
 	std::unique_lock lock(_rwlock);
 
-	// the new image may have checked in already (then it was a later exec that succeeded, and the count is 0)
-	if (_execsInFlight > 0) {
-		--_execsInFlight;
+	// Linux closes all exec listener pipes when any competing exec succeeds.
+	// Give an exec carrying process state an unambiguous checkout.
+	if (_execDatalessMaterialization || (datalessPolicy && (_execsInFlight || _nativeExecsInFlight))) {
+		return std::nullopt;
+	}
+	if (datalessPolicy) {
+		++_execGeneration;
+		_execDatalessMaterialization = datalessPolicy;
+	}
+	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
+
+	_spawnBootstrapEligible = false;
+	++(managed ? _execsInFlight : _nativeExecsInFlight);
+	return _execGeneration;
+};
+
+void DarlingServer::Process::noteExecFailed(uint64_t generation, bool managed) {
+	std::unique_lock lock(_rwlock);
+
+	if (generation != _execGeneration) {
+		return;
+	}
+	auto& inFlight = managed ? _execsInFlight : _nativeExecsInFlight;
+	if (inFlight > 0) {
+		--inFlight;
+	}
+	if (_execDatalessMaterialization) {
+		_execDatalessMaterialization.reset();
+		++_execGeneration;
+	}
+};
+
+void DarlingServer::Process::cancelDatalessExec(uint64_t generation) {
+	std::unique_lock lock(_rwlock);
+	if (generation == _execGeneration && _execDatalessMaterialization) {
+		_execDatalessMaterialization.reset();
+		_execsInFlight = 0;
+		++_execGeneration;
 	}
 };
 
@@ -1249,12 +1308,23 @@ uint32_t DarlingServer::Process::guestUID() const {
 
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
 	std::shared_lock lock(_rwlock);
-	return _csState;
+	auto state = _csState;
+	state.audit_pidversion = !_dead && _dtapeTask ? dtape_task_pidversion(_dtapeTask) : 0;
+	return state;
 };
 
 std::shared_ptr<const DarlingServer::CodeSigning::Image> DarlingServer::Process::codeSigningImage() const {
 	std::shared_lock lock(_rwlock);
 	return _csImage;
+};
+
+bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const {
+	std::shared_lock lock(_rwlock);
+	if (version == 0 || _dead || !_dtapeTask || dtape_task_pidversion(_dtapeTask) != version) {
+		return false;
+	}
+	image = _csImage;
+	return true;
 };
 
 bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image) {
@@ -1350,6 +1420,9 @@ std::array<uint8_t, 16> DarlingServer::Process::executableUuid() const {
 void DarlingServer::Process::setExecutableUuid(const std::array<uint8_t, 16>& uuid) {
 	std::unique_lock lock(_rwlock);
 	_executableUuid = uuid;
+	if (_dtapeTask) {
+		dtape_task_set_executable_uuid(_dtapeTask, uuid.data());
+	}
 };
 
 uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {

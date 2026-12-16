@@ -1052,6 +1052,113 @@ calls = [
 	('thread_set_voucher', [
 		('voucher_name', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+	('mach_msg_overwrite_aux', [
+		('msg', 'void*', 'uint64_t'),
+		('option', 'int32_t'),
+		('send_size', 'uint32_t'),
+		('rcv_size', 'uint32_t'),
+		('rcv_name', 'uint32_t'),
+		('timeout', 'uint32_t'),
+		('priority', 'uint32_t'),
+		('rcv_msg', 'void*', 'uint64_t'),
+		('send_auxiliary', 'void*', 'uint64_t'),
+		('send_auxiliary_size', 'uint32_t'),
+		('rcv_auxiliary', 'void*', 'uint64_t'),
+		('rcv_auxiliary_size', 'uint32_t'),
+		('rcv_vector', 'bool'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	('get_process_unique_identifiers', [
+		('pid', 'int32_t'),
+		('uuid', 'void*', 'uint64_t'),
+	], [
+		('unique_id', 'uint64_t'),
+		('parent_unique_id', 'uint64_t'),
+		('pid_version', 'int32_t'),
+	]),
+	# Reads the caller's registered image hashes into a dserver_executable_hashes_t.
+	# Returns -ENOENT if the image has no registered CodeDirectory hash.
+	('cs_get_executable_hashes', [
+		('hashes', 'void*', 'uint64_t'),
+	], []),
+	# The reply payload is a Darwin errno, separate from RPC transport errors.
+	('work_interval_ctl', [
+		('operation', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('argument', 'void*', 'uint64_t'),
+		('length', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
+
+	# Instance reports carry the phase and workload complexity separately
+	# from the fixed ABI of the legacy work_interval_ctl notification.
+	('work_interval_instance', [
+		('phase', 'uint32_t'),
+		('interval', 'uint64_t'),
+		('start', 'uint64_t'),
+		('deadline', 'uint64_t'),
+		('finish', 'uint64_t'),
+		('complexity', 'uint64_t'),
+	], [
+		('darwin_errno', 'int32_t'),
+	]),
+
+	# F_ADDFILESIGS_FOR_DYLD_SIM validates an Apple software signature independently of the
+	# caller's ordinary code-signing policy and returns the signed end within the slice.
+	('cs_verify_simulator_loader', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+		('signature_offset', 'uint64_t'),
+		('signature_size', 'uint64_t'),
+	], [
+		('signed_end', 'uint64_t'),
+	]),
+
+	('dataless_materialization', [
+		('set', 'bool'),
+		('allow', 'bool'),
+	], [
+		('allowed', 'bool'),
+	]),
+
+	('dataless_exec_checkout', [
+		('exec_listener_pipe', '@fd'),
+		('allow', 'bool'),
+	], [
+		('generation', 'uint64_t'),
+	]),
+
+	('dataless_exec_cancel', [
+		('generation', 'uint64_t'),
+	], []),
+
+	('spawn_bootstrap_prepare', [
+		('ports', 'const uint32_t*', 'uint64_t'),
+		('count', 'uint32_t'),
+	], [
+		('ticket', 'uint64_t'),
+	]),
+
+	('spawn_bootstrap_apply', [
+		('parent_tid', 'int32_t'),
+		('ticket', 'uint64_t'),
+	], []),
+
+	('spawn_bootstrap_cancel', [
+		('ticket', 'uint64_t'),
+	], []),
+
+	# Snapshot the signed image only if the PID's current task matches the audit-token version.
+	('cs_copy_entitlements_by_audit', [
+		('pid', 'int32_t'),
+		('pidversion', 'uint32_t'),
+		('der', 'bool'),
+		('buffer', 'void*', 'uint64_t'),
+		('buffer_size', 'uint64_t'),
+	], [
+		('length', 'uint64_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

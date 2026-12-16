@@ -225,6 +225,46 @@ void machine_thread_group_unblocked(void *tg_unblocked, void *tg_unblocking, uin
 	// no-op in Darling
 }
 
+// The bank voucher code (bank/bank.c) keeps a thread group per task and account under
+// CONFIG_THREAD_GROUPS too. Without thread groups, a task has none, and retaining or releasing
+// none does nothing.
+struct thread_group;
+
+struct thread_group* task_coalition_get_thread_group(task_t task) {
+	return NULL;
+}
+
+struct thread_group* thread_group_retain(struct thread_group* tg) {
+	return tg;
+}
+
+void thread_group_release(struct thread_group* tg) {
+	// no-op in Darling
+}
+
+// The work interval code (kern/work_interval.c) groups the threads of an interval under CONFIG_THREAD_GROUPS too.
+// There are no groups: an interval's group is none, whose id is 0, and naming it or putting a thread in it
+// does nothing. task_is_app() is task.c's, for every architecture.
+struct thread_group* thread_group_create_and_retain(void) {
+	return NULL;
+}
+
+void thread_group_set_name(struct thread_group* tg, const char* name) {
+	// no-op in Darling
+}
+
+struct thread_group* thread_group_get_home_group(thread_t t) {
+	return NULL;
+}
+
+uint64_t thread_group_get_id(struct thread_group* tg) {
+	return 0;
+}
+
+void thread_set_work_interval_thread_group(thread_t t, struct thread_group* tg, bool auto_join) {
+	// no-op in Darling
+}
+
 // fls for ARM64
 int
 fls(unsigned int mask)
