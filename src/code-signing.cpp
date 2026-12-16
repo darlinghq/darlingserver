@@ -33,6 +33,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <endian.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -417,6 +418,111 @@ uint32_t DarlingServer::CodeSigning::reportedFlags(uint32_t status, uint32_t fla
 	return flags & ~static_cast<uint32_t>(CS_ENFORCEMENT | CS_KILL);
 };
 
+namespace {
+	std::string codePageProblem(int fd, uint64_t offset, const dc_cs_image& image) {
+		std::vector<uint8_t> page(static_cast<size_t>(1) << image.page_size_log2);
+		uint64_t pageSize = page.size();
+		for (uint32_t slot = 0; slot < image.code_slot_count; ++slot) {
+			size_t length = static_cast<size_t>(dc_cs_page_length(&image, slot));
+			if (!readAt(fd, offset + slot * pageSize, page.data(), length)) {
+				return "cannot read code page " + std::to_string(slot);
+			}
+			if (dc_cs_verify_page(&image, slot, page.data(), length) != 0) {
+				return "code page " + std::to_string(slot) + " does not match its hash";
+			}
+		}
+		return {};
+	}
+}
+
+std::optional<DarlingServer::CodeSigning::Image> DarlingServer::CodeSigning::verifySharedCache(int fd, uint64_t imageOffset) {
+	// Leading fields of Apple's public dyld_cache_header. Each cache or subcache is a separate file.
+	struct CacheHeader {
+		char magic[16];
+		uint32_t mappingOffset;
+		uint32_t mappingCount;
+		uint32_t imagesOffset;
+		uint32_t imagesCount;
+		uint64_t dyldBaseAddress;
+		uint64_t signatureOffset;
+		uint64_t signatureSize;
+	};
+	static_assert(sizeof(CacheHeader) == 56);
+	constexpr uint64_t mappingEntrySize = 32;
+	constexpr uint64_t maxVerifiedCacheSize = 2ull * 1024 * 1024 * 1024;
+	struct stat st;
+	CacheHeader header;
+	if (imageOffset != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
+		|| st.st_size < static_cast<off_t>(sizeof(header))
+		|| !readAt(fd, 0, &header, sizeof(header))
+		|| memcmp(header.magic, "dyld_v1 ", 8) != 0) {
+		return std::nullopt;
+	}
+
+	Image result;
+	result.state.status = dserver_cs_status_invalid;
+	uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+	uint64_t signatureOffset = le64toh(header.signatureOffset);
+	uint64_t signatureSize = le64toh(header.signatureSize);
+	uint64_t mappingOffset = le32toh(header.mappingOffset);
+	uint64_t mappingCount = le32toh(header.mappingCount);
+	if (signatureOffset > fileSize || signatureOffset > maxVerifiedCacheSize
+		|| mappingOffset < sizeof(header) || mappingOffset > signatureOffset
+		|| mappingCount == 0 || mappingCount > (signatureOffset - mappingOffset) / mappingEntrySize) {
+		result.error = "invalid shared-cache header";
+		return result;
+	}
+	if (signatureSize == 0) {
+		signatureSize = fileSize - signatureOffset;
+	}
+	if (signatureSize < 12 || signatureSize > maxSignatureSize || signatureSize != fileSize - signatureOffset) {
+		result.error = "invalid shared-cache signature range";
+		return result;
+	}
+
+	dc_cs_image image{};
+	image.size = fileSize;
+	image.load_commands_end = mappingOffset + mappingCount * mappingEntrySize;
+	image.signature_offset = signatureOffset;
+	image.signature_size = static_cast<uint32_t>(signatureSize);
+	std::vector<uint8_t> signature(image.signature_size);
+	if (!readAt(fd, signatureOffset, signature.data(), signature.size())) {
+		result.error = "cannot read the shared-cache signature";
+		return result;
+	}
+	char error[256] = "";
+	if (dc_cs_parse_signature(signature.data(), signature.size(), &image, error, sizeof(error)) != 0) {
+		result.error = error;
+		return result;
+	}
+	if (image.code_limit != signatureOffset) {
+		result.error = "the signature does not cover the whole shared cache";
+		return result;
+	}
+	result.error = codePageProblem(fd, 0, image);
+	if (!result.error.empty()) {
+		return result;
+	}
+
+	if (image.cms && image.cms_length > 0) {
+		if (verifyCms(image, result.signerKey, result.error) != 0) {
+			return result;
+		}
+		result.state.signer = dserver_cs_signer_certificate;
+	} else if (image.cd_flags & CS_ADHOC) {
+		result.state.signer = dserver_cs_signer_adhoc;
+	} else {
+		result.error = "a non-ad-hoc shared cache has no CMS signature";
+		return result;
+	}
+
+	result.state.status = dserver_cs_status_valid;
+	result.state.flags = CS_SIGNED | CS_VALID;
+	result.state.code_limit = image.code_limit;
+	result.pageSizeLog2 = image.page_size_log2;
+	return result;
+}
+
 DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::verifyImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted) {
 	Image result = readImage(fd, imageOffset, checks, trusted);
 	result.state.flags = reportedFlags(result.state.status, result.state.flags, checks);
@@ -533,17 +639,7 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	}
 
 	if (checkIntegrity) {
-		std::vector<uint8_t> page(static_cast<size_t>(1) << image.page_size_log2);
-		uint64_t pageSize = page.size();
-
-		for (uint32_t i = 0; i < image.code_slot_count && problem.empty(); ++i) {
-			size_t length = static_cast<size_t>(dc_cs_page_length(&image, i));
-			if (!readAt(fd, imageOffset + i * pageSize, page.data(), length)) {
-				problem = "cannot read code page " + std::to_string(i);
-			} else if (dc_cs_verify_page(&image, i, page.data(), length) != 0) {
-				problem = "code page " + std::to_string(i) + " does not match its hash";
-			}
-		}
+		problem = codePageProblem(fd, imageOffset, image);
 	}
 
 	if (image.cms && image.cms_length > 0) {

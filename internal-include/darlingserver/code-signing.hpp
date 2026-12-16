@@ -25,6 +25,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -114,6 +115,10 @@ namespace DarlingServer {
 		 * @param trusted May be empty, in which case nothing is trusted.
 		 */
 		Image verifyImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted);
+
+		// The receipt for registering a shared-cache file's signature. Cache pages are verified
+		// before reporting a covered range. Non-cache files still go through verifyImage.
+		std::optional<Image> verifySharedCache(int fd, uint64_t imageOffset);
 
 		/**
 		 * Like verifyImage, but the flags are exactly what macOS reports, whatever @p checks is.

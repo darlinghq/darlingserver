@@ -2573,7 +2573,9 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 		if (auto process = thread->process()) {
 			auto state = process->codeSigningState();
 			bool enforced = state.code_signing_policy == dserver_code_signing_policy_enforce;
-			auto library = CodeSigning::verifyImage(_body.image, _body.image_offset, CodeSigning::checksForPolicy(state.code_signing_policy), trustStoreContains);
+			auto sharedCache = CodeSigning::verifySharedCache(_body.image, _body.image_offset);
+			auto library = sharedCache ? std::move(*sharedCache) :
+				CodeSigning::verifyImage(_body.image, _body.image_offset, CodeSigning::checksForPolicy(state.code_signing_policy), trustStoreContains);
 			auto mainImage = process->codeSigningImage();
 			std::string error;
 
@@ -2582,7 +2584,8 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 			codeLimit = library.state.code_limit;
 			pageSizeLog2 = library.pageSizeLog2;
 			// library validation only refuses anything under enforcement
-			libraryValidationOk = !enforced || CodeSigning::libraryValidationAllows(state, mainImage ? *mainImage : CodeSigning::Image(), library, error);
+			libraryValidationOk = !enforced || (!sharedCache &&
+				CodeSigning::libraryValidationAllows(state, mainImage ? *mainImage : CodeSigning::Image(), library, error));
 		} else {
 			code = -ESRCH;
 		}
