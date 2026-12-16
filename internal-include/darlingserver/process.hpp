@@ -27,6 +27,7 @@
 #include <vector>
 #include <mutex>
 #include <string>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,6 +59,13 @@ namespace DarlingServer {
 		friend class Registry<Process>;
 
 	public:
+		struct SpawnExecOptions {
+			std::optional<bool> datalessPolicy;
+			dtape_spawn_port_actions_t* portActions = nullptr;
+			// The launch requirement the new image must satisfy; see CodeSigning::checkLaunchRequirement.
+			std::vector<uint8_t> launchRequirement;
+		};
+
 		enum class Architecture {
 			Invalid = dserver_rpc_architecture_invalid,
 			i386 = dserver_rpc_architecture_i386,
@@ -164,13 +172,24 @@ namespace DarlingServer {
 		bool _scanSmaps(uintptr_t startAddress, uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
+		std::weak_ptr<Process> _responsibleProcess;
 		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
 		bool _forkParentGone = false;
+		// Only the checked-in fork image can receive a spawn bootstrap action.
+		bool _spawnPortsEligible = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
+		// Process-scoped I/O policy, inherited at fork and kept across exec.
+		bool _materializeDatalessFiles = true;
 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
 		// or by a failure report (see noteExecCheckout)
 		unsigned int _execsInFlight = 0;
+		unsigned int _nativeExecsInFlight = 0;
+		uint64_t _execGeneration = 0;
+		std::optional<SpawnExecOptions> _execSpawnOptions;
+		std::vector<uint8_t> _imageLaunchRequirement;
+		void _completeExecCheckoutLocked();
+		dtape_spawn_port_actions_t* _discardSpawnExecOptionsLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -178,6 +197,7 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
 		std::array<uint8_t, 16> _executableUuid = {};
+		uint32_t _executablePlatform = 0;
 		bool _dead = false;
 		std::shared_ptr<Process> _selfReference = nullptr;
 		std::vector<uint32_t> _groups;
@@ -258,10 +278,16 @@ namespace DarlingServer {
 
 		std::shared_ptr<Process> parentProcess() const;
 
+		NSID responsibleProcessID() const;
+		bool setResponsibleProcess(const std::shared_ptr<Process>& responsible);
+		bool maySetProcessResponsibility() const;
+
 		bool startSuspended() const;
 		void setStartSuspended(bool startSuspended);
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
+		bool datalessMaterialization() const;
+		void setDatalessMaterialization(bool allowed);
 
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
@@ -273,9 +299,10 @@ namespace DarlingServer {
 		 */
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
 		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
-		void noteExecCheckout();
-		// an execve announced by noteExecCheckout() failed (its exec pipe got the failure byte)
-		void noteExecFailed();
+		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<SpawnExecOptions> options);
+		// An exec announced by noteExecCheckout() failed (its exec pipe got the failure byte).
+		void noteExecFailed(uint64_t generation, bool managed);
+		void cancelSpawnExec(uint64_t generation);
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
@@ -344,6 +371,7 @@ namespace DarlingServer {
 		 * The image the process registered, if a signed one was.
 		 */
 		std::shared_ptr<const CodeSigning::Image> codeSigningImage() const;
+	bool codeSigningImageForAuditVersion(uint32_t version, std::shared_ptr<const CodeSigning::Image>& image) const;
 
 		/**
 		 * Records the image the process starts from.
@@ -351,7 +379,9 @@ namespace DarlingServer {
 		 * @returns `false` if, under the `enforce` policy, the process may not register an image (a
 		 *          forked process, or one that already registered since it started).
 		 */
-		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image);
+		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+			std::optional<uint64_t> launchGeneration = std::nullopt);
+		std::pair<uint64_t, std::vector<uint8_t>> imageLaunchRequirement() const;
 
 		/**
 		 * Sets and clears `CS_*` flags; the caller decides which ones may be changed.
@@ -379,6 +409,8 @@ namespace DarlingServer {
 		 */
 		std::array<uint8_t, 16> executableUuid() const;
 		void setExecutableUuid(const std::array<uint8_t, 16>& uuid);
+		uint32_t executablePlatform() const;
+		void setExecutablePlatform(uint32_t platform);
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);

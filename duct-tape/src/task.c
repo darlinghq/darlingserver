@@ -19,7 +19,11 @@
 #include <kern/sync_sema.h>
 #include <mach/mach_traps.h>
 #include <mach/mach_port.h>
+#include <mach/task_server.h>
+#include <mach/task_special_ports.h>
 #include <ipc/ipc_hash.h>
+#include <ipc/ipc_object.h>
+#include <ipc/ipc_space.h>
 
 #include <sys/proc_internal.h>
 
@@ -30,6 +34,128 @@
 
 #include <stdlib.h>
 #include <string.h>
+
+struct dtape_spawn_port_actions {
+	bool set_bootstrap;
+	ipc_port_t bootstrap;
+	ipc_port_t* registered;
+	uint32_t registered_count;
+};
+
+static bool dtape_spawn_copy_port(uint32_t name, ipc_port_t* port) {
+	*port = IP_NULL;
+	if (name == MACH_PORT_NULL) {
+		return true;
+	}
+	if (name == MACH_PORT_DEAD) {
+		*port = IP_DEAD;
+		return true;
+	}
+
+	ipc_object_t object;
+	if (ipc_object_copyin(current_space(), name, MACH_MSG_TYPE_COPY_SEND, &object, 0, NULL,
+	    IPC_OBJECT_COPYIN_FLAGS_SOFT_FAIL_IMMOVABLE_SEND) != KERN_SUCCESS) {
+		return false;
+	}
+	if (object == IO_DEAD) {
+		/* COPY_SEND on an existing dead name succeeds with this sentinel. */
+		*port = IP_DEAD;
+		return true;
+	}
+	if (!IO_VALID(object)) {
+		return false;
+	}
+
+	ipc_port_t right = ip_object_to_port(object);
+	// Spawn stashes a send right. The receive right retains its own guard.
+	if (right->ip_immovable_send) {
+		ipc_port_release_send(right);
+		return false;
+	}
+	*port = right;
+	return true;
+}
+
+static void dtape_spawn_release_port(ipc_port_t port) {
+	if (IP_VALID(port)) {
+		ipc_port_release_send(port);
+	}
+}
+
+void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions) {
+	if (!actions) {
+		return;
+	}
+	dtape_spawn_release_port(actions->bootstrap);
+	if (actions->registered) {
+		for (uint32_t i = 0; i < actions->registered_count; i++) {
+			dtape_spawn_release_port(actions->registered[i]);
+		}
+		kfree(actions->registered, actions->registered_count * sizeof(ipc_port_t));
+	}
+	free(actions);
+}
+
+int dtape_spawn_port_actions_prepare(const uint32_t* names, uint32_t bootstrap_count,
+		uint32_t registered_count, dtape_spawn_port_actions_t** prepared) {
+	*prepared = NULL;
+	if (registered_count > TASK_PORT_REGISTER_MAX) {
+		return -EINVAL;
+	}
+	dtape_spawn_port_actions_t* actions = calloc(1, sizeof(*actions));
+	if (!actions) {
+		return -ENOMEM;
+	}
+	actions->set_bootstrap = bootstrap_count != 0;
+	if (registered_count) {
+		const size_t bytes = registered_count * sizeof(ipc_port_t);
+		actions->registered = kalloc(bytes);
+		if (!actions->registered) {
+			dtape_spawn_port_actions_destroy(actions);
+			return -ENOMEM;
+		}
+		memset(actions->registered, 0, bytes);
+		actions->registered_count = registered_count;
+	}
+	for (uint32_t i = 0; i < bootstrap_count; i++) {
+		ipc_port_t port;
+		if (!dtape_spawn_copy_port(names[i], &port)) {
+			dtape_spawn_port_actions_destroy(actions);
+			return -EINVAL;
+		}
+		dtape_spawn_release_port(actions->bootstrap);
+		actions->bootstrap = port;
+	}
+	for (uint32_t i = 0; i < registered_count; i++) {
+		if (!dtape_spawn_copy_port(names[bootstrap_count + i], &actions->registered[i])) {
+			dtape_spawn_port_actions_destroy(actions);
+			return -EINVAL;
+		}
+	}
+	*prepared = actions;
+	return 0;
+}
+
+int dtape_spawn_port_actions_apply(dtape_task_t* child, dtape_spawn_port_actions_t* actions) {
+	task_t task = &child->xnu_task;
+	if (actions->set_bootstrap) {
+		kern_return_t result = task_set_special_port(task, TASK_BOOTSTRAP_PORT, actions->bootstrap);
+		if (result != KERN_SUCCESS) {
+			return result == KERN_FAILURE ? -ESRCH : -EINVAL;
+		}
+		actions->bootstrap = IP_NULL;
+	}
+	if (actions->registered_count) {
+		kern_return_t result = mach_ports_register(task, actions->registered, actions->registered_count);
+		if (result != KERN_SUCCESS) {
+			return -EINVAL;
+		}
+		// The kernel consumed the send rights and the kalloc'd array.
+		actions->registered = NULL;
+		actions->registered_count = 0;
+	}
+	return 0;
+}
 
 struct dtape_proc {
 	struct proc proc;
@@ -350,6 +476,18 @@ uint64_t proc_uniqueid(proc_t proc) {
 	return proc->p_uniqueid;
 }
 
+void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
+	uint64_t* parent_unique_id, int32_t* pid_version) {
+	proc_t proc = task->bsd_proc;
+	*unique_id = proc_uniqueid(proc);
+	*parent_unique_id = proc->p_puniqueid;
+	*pid_version = proc_pidversion(proc);
+}
+
+uint32_t dtape_task_pidversion(dtape_task_t* task) {
+	return proc_pidversion(task->bsd_proc);
+}
+
 uint32_t proc_persona_id(proc_t proc) {
 	return persona_id_from_proc(proc);
 }
@@ -534,6 +672,33 @@ int pid_from_task(task_t xtask) {
 	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
 	return task->saved_pid;
 };
+
+uint64_t get_task_uniqueid(task_t task) {
+	const struct proc* proc = task->bsd_info;
+	return proc ? proc->p_uniqueid : UINT64_MAX;
+}
+
+int get_task_version(task_t task) {
+	const struct proc* proc = task->bsd_info;
+	return proc ? proc->p_idversion : INT_MAX;
+}
+
+boolean_t task_is_app(task_t task) {
+	unsigned int type = task->requested_policy.trp_apptype;
+	return type == TASK_APPTYPE_APP_DEFAULT || type == TASK_APPTYPE_APP_TAL;
+}
+
+bool task_set_ca_client_wi(task_t task, boolean_t set) {
+	task_lock(task);
+	bool available = !(task->t_flags & TF_CA_CLIENT_WI);
+	if (set) {
+		task->t_flags |= TF_CA_CLIENT_WI;
+	} else {
+		task->t_flags &= ~TF_CA_CLIENT_WI;
+	}
+	task_unlock(task);
+	return !set || available;
+}
 
 int proc_get_effective_task_policy(task_t task, int flavor) {
 	dtape_stub();

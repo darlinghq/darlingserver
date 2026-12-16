@@ -103,11 +103,24 @@
 
 #ifdef __DARLING__
 #include <darlingserver/duct-tape/mach_sq.h>
+#include <darlingserver/duct-tape/thread.h>
 #endif /* __DARLING__ */
 
 extern char     *proc_name_address(void *p);
 
 int ipc_mqueue_full;            /* address is event for queue space */
+
+static boolean_t
+ipc_mqueue_message_too_large(ipc_kmsg_t kmsg, thread_t state, mach_msg_size_t message_size,
+    mach_msg_size_t trailer_size, mach_msg_size_t capacity)
+{
+#ifdef __DARLING__
+	return dtape_receive_message_too_large(dtape_thread_for_xnu_thread(state), kmsg->ikm_auxiliary_size,
+	    message_size, trailer_size, capacity);
+#else
+	return (uint64_t)message_size + trailer_size > capacity;
+#endif
+}
 int ipc_mqueue_rcv;             /* address is event for message arrival */
 
 /* forward declarations */
@@ -381,8 +394,8 @@ ipc_mqueue_add(
 			 * just move onto the next.
 			 */
 			msize = ipc_kmsg_copyout_size(kmsg, th->map);
-			if (th->ith_rsize <
-			    (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(th), th->ith_option))) {
+			if (ipc_mqueue_message_too_large(kmsg, th, msize,
+			    REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(th), th->ith_option), th->ith_rsize)) {
 				th->ith_state = MACH_RCV_TOO_LARGE;
 				th->ith_msize = msize;
 				if (th->ith_option & MACH_RCV_LARGE) {
@@ -867,8 +880,8 @@ ipc_mqueue_post(
 		 * the thread we wake up will get that as its status.
 		 */
 		msize = ipc_kmsg_copyout_size(kmsg, receiver->map);
-		if (receiver->ith_rsize <
-		    (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(receiver), receiver->ith_option))) {
+		if (ipc_mqueue_message_too_large(kmsg, receiver, msize,
+			    REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(receiver), receiver->ith_option), receiver->ith_rsize)) {
 			receiver->ith_msize = msize;
 			receiver->ith_state = MACH_RCV_TOO_LARGE;
 		} else {
@@ -982,8 +995,8 @@ ipc_mqueue_post_queued(ipc_mqueue_t mqueue)
 		}
 
 		msize = ipc_kmsg_copyout_size(kmsg, receiver->map);
-		if (receiver->ith_rsize <
-		    (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(receiver), receiver->ith_option))) {
+		if (ipc_mqueue_message_too_large(kmsg, receiver, msize,
+			    REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(receiver), receiver->ith_option), receiver->ith_rsize)) {
 			receiver->ith_msize = msize;
 			receiver->ith_state = MACH_RCV_TOO_LARGE;
 		} else {
@@ -1187,6 +1200,9 @@ mqueue_process_prepost_receive(void *ctx, struct waitq *waitq,
  *		Returns with mqueue unlocked.
  *		May have assert-waited. Caller must block in those cases.
  */
+static void ipc_mqueue_select_for_receiver(ipc_mqueue_t port_mq, ipc_mqueue_t set_mq,
+    mach_msg_option_t option, mach_msg_size_t max_size, thread_t thread, thread_t receiver);
+
 wait_result_t
 ipc_mqueue_receive_on_thread(
 	ipc_mqueue_t            mqueue,
@@ -1195,6 +1211,20 @@ ipc_mqueue_receive_on_thread(
 	mach_msg_timeout_t      rcv_timeout,
 	int                     interruptible,
 	thread_t                thread)
+{
+	return ipc_mqueue_receive_for_receiver(mqueue, option, max_size, rcv_timeout,
+	    interruptible, thread, thread);
+}
+
+wait_result_t
+ipc_mqueue_receive_for_receiver(
+	ipc_mqueue_t            mqueue,
+	mach_msg_option_t       option,
+	mach_msg_size_t         max_size,
+	mach_msg_timeout_t      rcv_timeout,
+	int                     interruptible,
+	thread_t                thread,
+	thread_t                receiver)
 {
 	wait_result_t           wresult;
 	uint64_t                deadline;
@@ -1241,8 +1271,8 @@ ipc_mqueue_receive_on_thread(
 			if (option & MACH_PEEK_MSG) {
 				ipc_mqueue_peek_on_thread(port_mq, option, thread);
 			} else {
-				ipc_mqueue_select_on_thread(port_mq, mqueue, option,
-				    max_size, thread);
+				ipc_mqueue_select_for_receiver(port_mq, mqueue, option,
+				    max_size, thread, receiver);
 			}
 
 			imq_unlock(port_mq);
@@ -1259,8 +1289,8 @@ ipc_mqueue_receive_on_thread(
 			if (option & MACH_PEEK_MSG) {
 				ipc_mqueue_peek_on_thread(mqueue, option, thread);
 			} else {
-				ipc_mqueue_select_on_thread(mqueue, IMQ_NULL, option,
-				    max_size, thread);
+				ipc_mqueue_select_for_receiver(mqueue, IMQ_NULL, option,
+				    max_size, thread, receiver);
 			}
 			imq_unlock(mqueue);
 			return THREAD_NOT_WAITING;
@@ -1409,6 +1439,18 @@ ipc_mqueue_select_on_thread(
 	mach_msg_size_t         max_size,
 	thread_t                thread)
 {
+	ipc_mqueue_select_for_receiver(port_mq, set_mq, option, max_size, thread, thread);
+}
+
+static void
+ipc_mqueue_select_for_receiver(
+	ipc_mqueue_t            port_mq,
+	ipc_mqueue_t            set_mq,
+	mach_msg_option_t       option,
+	mach_msg_size_t         max_size,
+	thread_t                thread,
+	thread_t                receiver)
+{
 	ipc_kmsg_t kmsg;
 	mach_msg_return_t mr = MACH_MSG_SUCCESS;
 	mach_msg_size_t msize;
@@ -1426,8 +1468,9 @@ ipc_mqueue_select_on_thread(
 	 * the queue, instead return the appropriate error
 	 * (and size needed).
 	 */
-	msize = ipc_kmsg_copyout_size(kmsg, thread->map);
-	if (msize + REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(thread), option) > max_size) {
+	msize = ipc_kmsg_copyout_size(kmsg, receiver->map);
+	if (ipc_mqueue_message_too_large(kmsg, thread, msize,
+	    REQUESTED_TRAILER_SIZE(thread_is_64bit_addr(receiver), option), max_size)) {
 		mr = MACH_RCV_TOO_LARGE;
 		if (option & MACH_RCV_LARGE) {
 			thread->ith_receiver_name = port_mq->imq_receiver_name;
@@ -1450,7 +1493,7 @@ ipc_mqueue_select_on_thread(
 	thread->ith_kmsg = kmsg;
 	thread->ith_state = mr;
 
-	current_task()->messages_received++;
+	receiver->task->messages_received++;
 	return;
 }
 

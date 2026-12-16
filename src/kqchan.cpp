@@ -411,14 +411,16 @@ void DarlingServer::Kqchan::MachPort::_processMessages() {
 				_modify(modify->receive_buffer, modify->receive_buffer_size, modify->saved_filter_flags, modify->header.tid);
 			} break;
 
-			case dserver_kqchan_msgnum_mach_port_read: {
+			case dserver_kqchan_msgnum_mach_port_read:
+			case dserver_kqchan_msgnum_mach_port_read_stack: {
 				if (msg->data().size() < sizeof(dserver_kqchan_call_mach_port_read_t)) {
 					throw std::invalid_argument("Message buffer was too small for dserver_kqchan_call_mach_port_read");
 				}
 
 				auto read = reinterpret_cast<dserver_kqchan_call_mach_port_read_t*>(callhdr);
 
-				_read(read->default_buffer, read->default_buffer_size, read->header.tid);
+				_read(read->default_buffer, read->default_buffer_size, read->header.tid,
+					callhdr->number == dserver_kqchan_msgnum_mach_port_read_stack);
 			} break;
 
 			case dserver_kqchan_msgnum_mach_port_arm: {
@@ -476,13 +478,14 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 // the kevent flag for the final event of a knote whose port went away
 static constexpr uint16_t kqchanEventVanished = 0x0200; // EV_VANISHED
 
-void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid) {
+void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid, bool stackData) {
 	kqchanMachPortLog.debug() << *this << ": received read request with {defaultBuffer=" << defaultBuffer << ",defaultBufferSize=" << defaultBufferSize << "}" << kqchanMachPortLog.endLog;
 
 	auto maybeThread = threadRegistry().lookupEntryByNSID(nstid);
 
-	if (!maybeThread) {
-		throw std::runtime_error("No thread for Mach port kqchan read?");
+	auto process = _process.lock();
+	if (!process || !maybeThread || (*maybeThread)->process() != process) {
+		throw std::runtime_error("Unknown Mach port channel reader");
 	}
 
 	auto thread = *maybeThread;
@@ -501,7 +504,7 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 	}
 
 	auto self = shared_from_this();
-	Thread::kernelAsync([self, thread, defaultBuffer, defaultBufferSize, armed]() {
+	Thread::kernelAsync([self, thread, defaultBuffer, defaultBufferSize, armed, stackData]() {
 		Message msg(sizeof(dserver_kqchan_reply_mach_port_read_t), 0);
 
 		kqchanMachPortLog.debug() << *self << ": handling read request in microthread" << kqchanMachPortLog.endLog;
@@ -509,13 +512,12 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_read_t*>(msg.data().data());
 
 		reply->header.code = 0;
-		reply->header.number = dserver_kqchan_msgnum_mach_port_read;
+		reply->header.number = stackData ? dserver_kqchan_msgnum_mach_port_read_stack : dserver_kqchan_msgnum_mach_port_read;
 
 		bool reopen = false;
 		bool awaitRead = false;
 
-		Thread::currentThread()->impersonate(thread);
-		if (!dtape_kqchan_mach_port_fill(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize)) {
+		if (!thread->fillMachPortChannel(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize, stackData)) {
 			kqchanMachPortLog.debug() << *self << ": no events to read" << kqchanMachPortLog.endLog;
 			reply->header.code = 0xdead;
 			reopen = true;
@@ -528,7 +530,6 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 				reopen = true;
 			}
 		}
-		Thread::currentThread()->impersonate(nullptr);
 
 		self->_outbox.push(std::move(msg));
 
@@ -754,8 +755,7 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 				dserver_kqchan_reply_mach_port_read_t reply;
 				memset(&reply, 0, sizeof(reply));
 
-				Thread::currentThread()->impersonate(thread);
-				bool processed = dtape_kqchan_mach_port_fill(_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize);
+				bool processed = thread->fillMachPortChannel(_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize, false);
 				if (processed) {
 					event->kind = dserver_kqchan_mach_port_event_processed;
 					static_assert(sizeof(event->kev) == sizeof(reply.kev), "kevent layouts must match");
@@ -775,7 +775,6 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 					event->kind = dserver_kqchan_mach_port_event_none;
 					reopen = true;
 				}
-				Thread::currentThread()->impersonate(nullptr);
 			}
 		}
 	}
@@ -1006,7 +1005,7 @@ void DarlingServer::Kqchan::Process::_read() {
 					} catch (...) {
 						kqchanProcLog.error() << *this << ": failed to setup new kqchan for child process" << kqchanProcLog.endLog;
 						reply->fflags |= NOTE_TRACKERR;
-					}
+			}
 				} else if (event.events & NOTE_FORK) {
 					kqchanProcLog.error() << *this << ": read NOTE_FORK event and user has requested NOTE_TRACK, but no new kqchan was associated with event" << kqchanProcLog.endLog;
 					reply->fflags |= NOTE_TRACKERR;
