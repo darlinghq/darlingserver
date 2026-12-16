@@ -34,6 +34,10 @@
 #include <openssl/x509v3.h>
 
 #include <endian.h>
+
+#include <darlingserver/launch-requirement.h>
+
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -135,10 +139,10 @@ namespace {
 		return store;
 	}
 
-	bool hasCommonName(X509* certificate, const char* name) {
+	bool subjectFieldEquals(X509* certificate, int field, const char* name) {
 		const X509_NAME* subject = X509_get_subject_name(certificate);
-		int index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
-		if (index < 0 || X509_NAME_get_index_by_NID(subject, NID_commonName, index) >= 0) {
+		int index = X509_NAME_get_index_by_NID(subject, field, -1);
+		if (index < 0 || X509_NAME_get_index_by_NID(subject, field, index) >= 0) {
 			return false;
 		}
 		const ASN1_STRING* value = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, index));
@@ -155,8 +159,9 @@ namespace {
 
 	// Policy documented by SecPolicyCreateAppleSoftwareSigning in Security's SecPolicyPriv.h.
 	// Apple uses Basic X.509 with its production roots, a three-certificate chain and this leaf marker.
-	bool verifyAppleSoftwareSigner(CMS_ContentInfo* cms, X509* signer) {
-		ObjectPointer marker(OBJ_txt2obj("1.2.840.113635.100.6.22", 1));
+	bool verifyAppleSigner(CMS_ContentInfo* cms, X509* signer, bool software) {
+		// TN3127 identifies the Mac App Store leaf certificate marker.
+		ObjectPointer marker(OBJ_txt2obj(software ? "1.2.840.113635.100.6.22" : "1.2.840.113635.100.6.1.9", 1));
 		uint32_t usage = X509_get_extended_key_usage(signer);
 		if (!marker || X509_get_ext_by_OBJ(signer, marker.get(), -1) < 0 ||
 				usage == UINT32_MAX || (usage & XKU_CODE_SIGN) == 0) {
@@ -172,13 +177,13 @@ namespace {
 		}
 
 		// Apple Software Signing does not check the certificates' validity dates.
-		if (X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(context.get()), X509_V_FLAG_NO_CHECK_TIME) != 1 ||
+		if ((software && X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(context.get()), X509_V_FLAG_NO_CHECK_TIME) != 1) ||
 				X509_verify_cert(context.get()) != 1) {
 			return false;
 		}
 		STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(context.get());
 		if (sk_X509_num(chain) != 3 ||
-				!hasCommonName(sk_X509_value(chain, 1), "Apple Code Signing Certification Authority")) {
+				(software && !subjectFieldEquals(sk_X509_value(chain, 1), NID_commonName, "Apple Code Signing Certification Authority"))) {
 			return false;
 		}
 		for (int i = 0; i < sk_X509_num(chain); ++i) {
@@ -272,7 +277,7 @@ namespace {
 };
 
 int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
-		bool requireAppleSoftwareSignature, bool* appleSoftwareSigned) {
+		bool requireAppleSoftwareSignature, bool* appleSoftwareSigned, LaunchIdentity* launchIdentity) {
 	if (appleSoftwareSigned) {
 		*appleSoftwareSigned = false;
 	}
@@ -338,14 +343,15 @@ int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::
 	}
 
 	X509* signer = sk_X509_value(certificates.get(), 0);
-	if (requireAppleSoftwareSignature || appleSoftwareSigned) {
-		bool satisfiesPolicy = verifyAppleSoftwareSigner(cms.get(), signer);
-		if (requireAppleSoftwareSignature && !satisfiesPolicy) {
+	bool appleSoftware = false;
+	if (requireAppleSoftwareSignature || appleSoftwareSigned || launchIdentity) {
+		appleSoftware = verifyAppleSigner(cms.get(), signer, true);
+		if (requireAppleSoftwareSignature && !appleSoftware) {
 			error = "the CMS signer does not satisfy the Apple Software Signing policy";
 			return -1;
 		}
 		if (appleSoftwareSigned) {
-			*appleSoftwareSigned = satisfiesPolicy;
+			*appleSoftwareSigned = appleSoftware;
 		}
 	}
 
@@ -358,6 +364,16 @@ int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::
 	if (!hashed) {
 		error = "cannot hash the signing certificate's public key";
 		return -1;
+	}
+
+	if (launchIdentity) {
+		if (appleSoftware) {
+			launchIdentity->category = LaunchCategory::platform;
+		} else if (verifyAppleSigner(cms.get(), signer, false)) {
+			launchIdentity->category = LaunchCategory::appStore;
+		}
+		launchIdentity->teamVerified = launchIdentity->category != LaunchCategory::unknown &&
+			image.team_id[0] != '\0' && subjectFieldEquals(signer, NID_organizationalUnitName, image.team_id);
 	}
 
 	return 0;
@@ -548,7 +564,8 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	struct dc_cs_image image;
 	bool checkIntegrity = (checks != Checks::Signature);
 	bool requireAppleSoftwareSignature = (checks == Checks::SimulatorLoader);
-	bool enforce = (checks == Checks::Enforce || requireAppleSoftwareSignature);
+	bool launch = (checks == Checks::LaunchRequirement);
+	bool enforce = (checks == Checks::Enforce || requireAppleSoftwareSignature || launch);
 
 	result.state.status = dserver_cs_status_invalid;
 	result.state.image_offset = imageOffset;
@@ -678,7 +695,8 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 		std::string cmsProblem;
 		bool appleSoftwareSigned = false;
 		if (checkIntegrity && verifyCms(image, result.signerKey, cmsProblem, requireAppleSoftwareSignature,
-				requestsProcessResponsibility ? &appleSoftwareSigned : nullptr) != 0) {
+				requestsProcessResponsibility ? &appleSoftwareSigned : nullptr,
+				launch ? &result.launchIdentity : nullptr) != 0) {
 			result.signerKey = {};
 			if (problem.empty()) {
 				problem = cmsProblem;
@@ -708,6 +726,9 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	}
 
 	bool isTrusted = trusted && trusted(image.cdhash);
+	if (launch && isTrusted) {
+		result.launchIdentity.category = LaunchCategory::platform;
+	}
 
 	result.state.status = dserver_cs_status_valid;
 	result.state.flags = statusFlags(image, getTaskAllow, isTrusted);
@@ -730,6 +751,85 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 
 	return result;
 };
+
+int DarlingServer::CodeSigning::checkLaunchRequirement(const Image& image, LaunchRequirementBytes bytes) {
+	if (bytes.size() < 2 || bytes.size() > DSERVER_LAUNCH_REQUIREMENT_MAX ||
+			bytes[0] != DSERVER_LAUNCH_REQUIREMENT_VERSION ||
+			(bytes[1] != DSERVER_LAUNCH_REQUIREMENT_ALL && bytes[1] != DSERVER_LAUNCH_REQUIREMENT_ANY)) {
+		return -EINVAL;
+	}
+
+	const bool all = bytes[1] == DSERVER_LAUNCH_REQUIREMENT_ALL;
+	bool matched = all;
+	unsigned seen = 0;
+	bytes.remove_prefix(2);
+
+	auto take = [](LaunchRequirementBytes& input, LaunchRequirementBytes& value) {
+		if (input.size() < 2) {
+			return false;
+		}
+		size_t length = (size_t(input[0]) << 8) | input[1];
+		input.remove_prefix(2);
+		if (length > input.size()) {
+			return false;
+		}
+		value = input.substr(0, length);
+		input.remove_prefix(length);
+		return true;
+	};
+
+	while (!bytes.empty()) {
+		uint8_t kind = bytes.front();
+		bytes.remove_prefix(1);
+		if (kind < DSERVER_LAUNCH_FACT_IDENTIFIER || kind > DSERVER_LAUNCH_FACT_CATEGORY || (seen & (1u << kind))) {
+			return -EINVAL;
+		}
+		seen |= 1u << kind;
+
+		LaunchRequirementBytes values;
+		if (!take(bytes, values)) {
+			return -EINVAL;
+		}
+		bool factMatched = false;
+		while (!values.empty()) {
+			LaunchRequirementBytes value;
+			if (!take(values, value)) {
+				return -EINVAL;
+			}
+			if (kind == DSERVER_LAUNCH_FACT_CATEGORY) {
+				if (value.size() != 1 || value[0] > 10) {
+					return -EINVAL;
+				}
+				factMatched |= image.launchIdentity.category != LaunchCategory::unknown &&
+					value[0] == static_cast<uint8_t>(image.launchIdentity.category);
+			} else {
+				std::string_view expected(kind == DSERVER_LAUNCH_FACT_IDENTIFIER ? image.state.identifier : image.state.team_id);
+				bool authenticated = kind == DSERVER_LAUNCH_FACT_IDENTIFIER || image.launchIdentity.teamVerified;
+				factMatched |= authenticated && !expected.empty() && expected.size() == value.size() &&
+					std::memcmp(expected.data(), value.data(), value.size()) == 0;
+			}
+		}
+		matched = all ? (matched && factMatched) : (matched || factMatched);
+	}
+
+	return matched && seen && image.state.status == dserver_cs_status_valid ? 0 : -EPERM;
+}
+
+int DarlingServer::CodeSigning::verifyLaunchImage(int fd, uint64_t imageOffset, LaunchRequirementBytes bytes,
+		const TrustCheck& trusted, Image& image) {
+	// The loader must verify and map the same immutable bytes.
+	constexpr int requiredSeals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW;
+	int seals = fcntl(fd, F_GET_SEALS);
+	if (seals < 0 || (seals & requiredSeals) != requiredSeals) {
+		return -EPERM;
+	}
+
+	image = readImage(fd, imageOffset, Checks::LaunchRequirement, trusted);
+	if (image.state.code_limit != image.signatureOffset) {
+		return -EPERM;
+	}
+	return checkLaunchRequirement(image, bytes);
+}
 
 int DarlingServer::CodeSigning::verifySimulatorLoader(int fd, uint64_t imageOffset, uint64_t signatureOffset,
 		uint64_t signatureSize, uint64_t& signedEnd) {

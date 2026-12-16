@@ -589,7 +589,9 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 };
 
 void DarlingServer::Process::_completeExecCheckoutLocked() {
+	_imageLaunchRequirement.clear();
 	if (_execSpawnOptions) {
+		_imageLaunchRequirement = std::move(_execSpawnOptions->launchRequirement);
 		if (_execSpawnOptions->datalessPolicy) {
 			_materializeDatalessFiles = *_execSpawnOptions->datalessPolicy;
 		}
@@ -1408,8 +1410,22 @@ bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version, s
 	return true;
 };
 
-bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image) {
+std::pair<uint64_t, std::vector<uint8_t>> DarlingServer::Process::imageLaunchRequirement() const {
+	std::shared_lock lock(_rwlock);
+	return {_csState.generation, _imageLaunchRequirement};
+}
+
+bool DarlingServer::Process::registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+		std::optional<uint64_t> launchGeneration) {
 	std::unique_lock lock(_rwlock);
+
+	if (launchGeneration) {
+		if (_imageLaunchRequirement.empty() || !_csMayRegister || *launchGeneration != _csState.generation) {
+			return false;
+		}
+	} else if (!_imageLaunchRequirement.empty()) {
+		return false;
+	}
 
 	// registering once per exec only matters when a code signing policy is in effect
 	if (!image || (!_csMayRegister && (_csState.code_signing_policy == dserver_code_signing_policy_enforce ||

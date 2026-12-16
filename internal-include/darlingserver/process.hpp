@@ -62,6 +62,8 @@ namespace DarlingServer {
 		struct SpawnExecOptions {
 			std::optional<bool> datalessPolicy;
 			dtape_spawn_port_actions_t* portActions = nullptr;
+			// The launch requirement the new image must satisfy; see CodeSigning::checkLaunchRequirement.
+			std::vector<uint8_t> launchRequirement;
 		};
 
 		enum class Architecture {
@@ -185,6 +187,7 @@ namespace DarlingServer {
 		unsigned int _nativeExecsInFlight = 0;
 		uint64_t _execGeneration = 0;
 		std::optional<SpawnExecOptions> _execSpawnOptions;
+		std::vector<uint8_t> _imageLaunchRequirement;
 		void _completeExecCheckoutLocked();
 		dtape_spawn_port_actions_t* _discardSpawnExecOptionsLocked();
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
@@ -376,7 +379,9 @@ namespace DarlingServer {
 		 * @returns `false` if, under the `enforce` policy, the process may not register an image (a
 		 *          forked process, or one that already registered since it started).
 		 */
-		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image);
+		bool registerCodeSigningImage(std::shared_ptr<const CodeSigning::Image> image,
+			std::optional<uint64_t> launchGeneration = std::nullopt);
+		std::pair<uint64_t, std::vector<uint8_t>> imageLaunchRequirement() const;
 
 		/**
 		 * Sets and clears `CS_*` flags; the caller decides which ones may be changed.

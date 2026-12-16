@@ -22,6 +22,7 @@
 // signed by `codesign` on macOS, and malformed variants of them.
 // Usage: code_signing_test <fixture directory> <work directory> [<tool trust store> <tool public key>]
 #include <darlingserver/code-signing.hpp>
+#include <darlingserver/launch-requirement.h>
 #include <darlingserver/trust-store.hpp>
 #include <darlingserver/dc_codesign.h>
 #include <darlingserver/duct-tape/csr.h>
@@ -34,6 +35,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -917,6 +919,60 @@ static void testSimulatorLoaderSignature() {
 	close(fd);
 }
 
+static void testLaunchRequirement() {
+	const auto adHoc = verifyFixture("adhoc");
+	std::string id(adHoc.state.identifier);
+	std::vector<uint8_t> identifier{DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL,
+		DSERVER_LAUNCH_FACT_IDENTIFIER, 0, static_cast<uint8_t>(id.size() + 2), 0, static_cast<uint8_t>(id.size())};
+	identifier.insert(identifier.end(), id.begin(), id.end());
+	auto category = identifier;
+	category.insert(category.end(), {DSERVER_LAUNCH_FACT_CATEGORY, 0, 6, 0, 1, 1, 0, 1, 4});
+	CHECK(checkLaunchRequirement(adHoc, {identifier.data(), identifier.size()}) == 0, "launch: exact ad-hoc signing identifier");
+	CHECK(checkLaunchRequirement(adHoc, {category.data(), category.size()}) == -EPERM, "launch: a matching identifier cannot satisfy the category fact");
+	auto any = category;
+	any[1] = DSERVER_LAUNCH_REQUIREMENT_ANY;
+	CHECK(checkLaunchRequirement(adHoc, {any.data(), any.size()}) == 0, "launch: disjunction accepts the identifier fact");
+	any.push_back(DSERVER_LAUNCH_FACT_TEAM);
+	CHECK(checkLaunchRequirement(adHoc, {any.data(), any.size()}) == -EINVAL, "launch: malformed trailing fact after a match");
+	std::array<uint8_t, 2> empty{DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL};
+	CHECK(checkLaunchRequirement(adHoc, {empty.data(), empty.size()}) == -EPERM, "launch: empty conjunction denies");
+	auto altered = identifier;
+	altered.back() ^= 1;
+	CHECK(checkLaunchRequirement(adHoc, {altered.data(), altered.size()}) == -EPERM, "launch: identifier bytes must match exactly");
+
+	auto assertedTeam = adHoc;
+	std::strcpy(assertedTeam.state.team_id, "TEAM");
+	std::array<uint8_t, 11> team{1, 1, DSERVER_LAUNCH_FACT_TEAM, 0, 6, 0, 4, 'T', 'E', 'A', 'M'};
+	CHECK(checkLaunchRequirement(assertedTeam, {team.data(), team.size()}) == -EPERM,
+		"launch: a CodeDirectory cannot assert a team identity without its authenticated signer");
+
+	auto binary = readFile(fixtureDir + "/adhoc");
+	int fd = memfd_create("launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+	CHECK(fd >= 0, "launch: create image snapshot");
+	if (fd < 0)
+		return;
+	CHECK(write(fd, binary.data(), binary.size()) == static_cast<ssize_t>(binary.size()), "launch: write image snapshot");
+	Image image;
+	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == -EPERM, "launch: reject a writable snapshot");
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0, "launch: seal image snapshot");
+	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == 0, "launch: verify an immutable signed snapshot");
+	CHECK(verifyLaunchImage(fd, 0, {category.data(), category.size()}, {}, image) == -EPERM, "launch: reject a valid signature outside the required categories");
+	CHECK(verifyLaunchImage(fd, 0, {category.data(), category.size()}, [&](const uint8_t* hash) {
+		return std::memcmp(hash, adHoc.state.cdhash, sizeof(adHoc.state.cdhash)) == 0;
+	}, image) == 0, "launch: the platform trust store authenticates this exact image hash");
+	close(fd);
+
+	binary.at(static_cast<size_t>(adHoc.signatureOffset - 1)) ^= 1;
+	fd = memfd_create("tampered-launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+	CHECK(fd >= 0, "launch: create modified snapshot");
+	if (fd < 0)
+		return;
+	CHECK(write(fd, binary.data(), binary.size()) == static_cast<ssize_t>(binary.size()), "launch: write modified snapshot");
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0, "launch: seal modified snapshot");
+	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == -EPERM, "launch: reject a modified page with a matching identifier");
+	close(fd);
+}
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: %s <fixture directory> <work directory> [<tool store> <tool public key>]\n", argv[0]);
@@ -939,6 +995,7 @@ int main(int argc, char** argv) {
 	testSharedCacheSignature();
 	testDarlingFlagLifetime();
 	testSimulatorLoaderSignature();
+	testLaunchRequirement();
 
 	printf("%d failure(s)\n", fails);
 	return fails ? 1 : 0;

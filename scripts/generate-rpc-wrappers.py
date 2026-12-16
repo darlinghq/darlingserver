@@ -1155,6 +1155,9 @@ calls = [
 		('exec_listener_pipe', '@fd'),
 		('dataless_policy', 'int32_t'),
 		('ports_ticket', 'uint64_t'),
+		# A launch requirement for the new image (see launch-requirement.h), or size zero for none.
+		('requirement', 'void*', 'uint64_t'),
+		('requirement_size', 'uint64_t'),
 	], [
 		('generation', 'uint64_t'),
 	]),
@@ -1184,6 +1187,18 @@ calls = [
 		('buffer_size', 'uint64_t'),
 	], [
 		('length', 'uint64_t'),
+	]),
+
+	('cs_has_launch_requirement', [], [
+		('required', 'bool'),
+	]),
+
+	# Register the sealed executable snapshot after checking the requirement from checkout.
+	('cs_register_launch_image', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+	], [
+		('flags', 'uint32_t'),
 	]),
 
 	# Checks a dyld cache signature without registering a Mach-O image.

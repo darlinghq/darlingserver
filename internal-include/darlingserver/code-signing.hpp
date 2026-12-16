@@ -27,15 +27,27 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct dc_cs_image;
 
 namespace DarlingServer {
 	namespace CodeSigning {
-		/**
-		 * The result of verifying an image.
-		 */
+		enum class LaunchCategory : uint8_t {
+			unknown = 0,
+			platform = 1,
+			appStore = 4,
+		};
+
+		struct LaunchIdentity {
+			LaunchCategory category = LaunchCategory::unknown;
+			bool teamVerified = false;
+		};
+
+		using LaunchRequirementBytes = std::basic_string_view<uint8_t>;
+
+		/** The result of verifying an image. */
 		struct Image {
 			/**
 			 * Everything about the image itself: status, signer, flags, the `DSERVER_CS_TRUST_STORE`
@@ -68,6 +80,7 @@ namespace DarlingServer {
 			// for a certificate signature whose integrity was checked: the SHA-256 digest of the
 			// signing certificate's public key (otherwise all zero)
 			std::array<uint8_t, 32> signerKey{};
+			LaunchIdentity launchIdentity;
 
 			// why the status is not valid; or, for a valid image, the problem that was tolerated
 			// (see `Checks`); empty otherwise
@@ -102,6 +115,8 @@ namespace DarlingServer {
 			Enforce,
 			// The simulator loader must pass integrity and Apple Software Signing checks.
 			SimulatorLoader,
+			// Strict integrity verification plus classification for a launch requirement.
+			LaunchRequirement,
 		};
 
 		/**
@@ -136,6 +151,12 @@ namespace DarlingServer {
 		// Returns zero or a negative Linux errno.
 		int verifySimulatorLoader(int fd, uint64_t imageOffset, uint64_t signatureOffset, uint64_t signatureSize, uint64_t& signedEnd);
 
+		// Returns zero for a match, -EPERM for a mismatch, or -EINVAL for malformed input.
+		int checkLaunchRequirement(const Image& image, LaunchRequirementBytes bytes);
+		// Verify and evaluate a sealed executable snapshot before any of its code is mapped.
+		int verifyLaunchImage(int fd, uint64_t imageOffset, LaunchRequirementBytes bytes,
+			const TrustCheck& trusted, Image& image);
+
 		/**
 		 * The flags reported for an image with @p status and the macOS @p flags, under the policy
 		 * that asks for @p checks. Under `enforce` they are macOS's. Without enforcement, an image
@@ -154,7 +175,8 @@ namespace DarlingServer {
 		 * @returns 0, or -1 with @p error set.
 		 */
 		int verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
-			bool requireAppleSoftwareSignature = false, bool* appleSoftwareSigned = nullptr);
+			bool requireAppleSoftwareSignature = false, bool* appleSoftwareSigned = nullptr,
+			LaunchIdentity* launchIdentity = nullptr);
 
 		/**
 		 * The `CS_*` flags that `csops(CS_OPS_STATUS)` reports for a process started from a valid image.

@@ -18,6 +18,8 @@
  */
 
 #define _GNU_SOURCE 1
+#include <darlingserver/launch-requirement.h>
+#include <signal.h>
 #include <darlingserver/call.hpp>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
@@ -529,7 +531,11 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 	uint64_t generation = 0;
 	auto checkout = [&]() -> int {
 		if (_body.dataless_policy < -1 || _body.dataless_policy > 1 ||
-				(_body.dataless_policy == -1 && !_body.ports_ticket)) {
+				(_body.dataless_policy == -1 && !_body.ports_ticket && !_body.requirement_size)) {
+			return -EINVAL;
+		}
+		if (_body.requirement_size &&
+				(_body.requirement_size < 2 || _body.requirement_size > DSERVER_LAUNCH_REQUIREMENT_MAX)) {
 			return -EINVAL;
 		}
 		auto thread = _thread.lock();
@@ -539,6 +545,16 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 		}
 
 		Process::SpawnExecOptions options;
+		if (_body.requirement_size) {
+			std::vector<uint8_t> bytes(_body.requirement_size);
+			iovec destination{bytes.data(), bytes.size()};
+			iovec source{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.requirement)), bytes.size()};
+			ssize_t copied = process_vm_readv(process->id(), &destination, 1, &source, 1, 0);
+			if (copied < 0 || static_cast<size_t>(copied) != bytes.size()) {
+				return copied < 0 ? -errno : -EFAULT;
+			}
+			options.launchRequirement = std::move(bytes);
+		}
 		if (_body.dataless_policy != -1) {
 			options.datalessPolicy = _body.dataless_policy == 1;
 		}
@@ -2591,6 +2607,12 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
+			if (!process->imageLaunchRequirement().second.empty()) {
+				// An older loader cannot enforce a requirement. Stop it before it can enter the image.
+				thread->sendSignal(SIGKILL);
+				_sendReply(-EPERM, 0);
+				return;
+			}
 			// read before anything is recorded; the descriptor stays ours (and is closed with the call).
 			// pages and the CMS signature are only checked when the process's policy asks for it.
 			auto policy = process->codeSigningState().code_signing_policy;
@@ -2615,6 +2637,34 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 
 	_sendReply(code, flags);
 };
+
+void DarlingServer::Call::CsHasLaunchRequirement::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	_sendReply(process ? 0 : -ESRCH, process && !process->imageLaunchRequirement().second.empty());
+}
+
+void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	auto [generation, bytes] = process->imageLaunchRequirement();
+	if (bytes.empty()) {
+		_sendReply(-EINVAL, 0);
+		return;
+	}
+
+	auto image = std::make_shared<CodeSigning::Image>();
+	int code = CodeSigning::verifyLaunchImage(_body.image, _body.image_offset,
+		{bytes.data(), bytes.size()}, trustStoreContains, *image);
+	if (code == 0 && !process->registerCodeSigningImage(image, generation)) {
+		code = -EPERM;
+	}
+	_sendReply(code, code == 0 ? image->state.flags : 0);
+}
 
 void DarlingServer::Call::CsGetState::processCall() {
 	int code = 0;
