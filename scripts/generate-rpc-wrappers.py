@@ -1185,6 +1185,13 @@ calls = [
 	], [
 		('length', 'uint64_t'),
 	]),
+
+	# Checks a dyld cache signature without registering a Mach-O image.
+	('cs_verify_dyld_cache', [
+		('file', '@fd'),
+		('signature_offset', 'uint64_t'),
+		('signature_size', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
