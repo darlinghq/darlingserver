@@ -35,6 +35,22 @@ int main(int, char**) {
 	CHECK(!threw(msg(dserver_callnum_dummy, self)) && procs.m.count(300), "a managed call from the server's uid is accepted");
 	CHECK(!threw(msg(dserver_callnum_dbg, self)), "an unmanaged call from the server's uid is accepted");
 
+	auto offered = msg(dserver_callnum_host_self_trap, self);
+	offered.bytes.resize(sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer));
+	dserver_rpc_ring_offer offer{DSERVER_RPC_RING_MAGIC, DSERVER_RPC_RING_VERSION};
+	memcpy(offered.bytes.data() + sizeof(dserver_rpc_call_host_self_trap_t), &offer, sizeof(offer));
+	CHECK(Call::callFromMessage(std::move(offered))->_rpcRingOffer, "an authenticated versioned offer is recognized");
+
+	auto legacy = msg(dserver_callnum_host_self_trap, self);
+	legacy.bytes.resize(sizeof(dserver_rpc_call_host_self_trap_t));
+	CHECK(!Call::callFromMessage(std::move(legacy))->_rpcRingOffer, "a legacy caller receives a legacy reply");
+
+	auto future = msg(dserver_callnum_host_self_trap, self);
+	future.bytes.resize(sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer));
+	offer.version = DSERVER_RPC_RING_FUTEX_VERSION + 1;
+	memcpy(future.bytes.data() + sizeof(dserver_rpc_call_host_self_trap_t), &offer, sizeof(offer));
+	CHECK(!Call::callFromMessage(std::move(future))->_rpcRingOffer, "a mismatched version retains the socket");
+
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
 }
