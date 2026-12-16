@@ -427,9 +427,10 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		_csMayRegister = true;
 
 		// now replace the main thread's duct-taped thread with a new one
-		auto oldThread = mainThread->_dtapeThread;
 		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
-		mainThread->_dtapeThread = newThread;
+		std::unique_lock threadLock(mainThread->_rwlock);
+		auto oldThread = std::exchange(mainThread->_dtapeThread, newThread);
+		threadLock.unlock();
 
 		// the cancel flag's TSD slot belonged to the old image;
 		// the new image registers its own when its libpthread initializes
@@ -1400,8 +1401,12 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(vo
 	}
 
 	// if we're the process for the current thread (i.e. we're the current process), use the current thread
+	auto worker = Thread::currentThread();
 	if (currentProcess().get() == this) {
-		return Thread::currentThread();
+		return worker;
+	}
+	if (worker && worker->_channelMemoryTarget && worker->_channelMemoryTarget->process().get() == this) {
+		return worker->_channelMemoryTarget;
 	}
 
 	// otherwise, pick any thread to perform the call

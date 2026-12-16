@@ -292,6 +292,16 @@ extern wait_result_t ipc_mqueue_receive_on_thread(
 	int                     interruptible,
 	thread_t                thread);
 
+/* Receive into a worker's scratch state using the recipient's ABI and task. */
+extern wait_result_t ipc_mqueue_receive_for_receiver(
+	ipc_mqueue_t            mqueue,
+	mach_msg_option_t       option,
+	mach_msg_size_t         max_size,
+	mach_msg_timeout_t      rcv_timeout,
+	int                     interruptible,
+	thread_t                thread,
+	thread_t                receiver);
+
 /* Continuation routine for message receive */
 extern void ipc_mqueue_receive_continue(
 	void                    *param,
@@ -304,6 +314,13 @@ extern void ipc_mqueue_select_on_thread(
 	mach_msg_option_t       option,
 	mach_msg_size_t         max_size,
 	thread_t                thread);
+
+/* Copy out the worker's receive state into the named recipient. */
+extern mach_msg_return_t mach_msg_receive_results_for_receiver(
+	mach_msg_size_t         *sizep,
+	mach_msg_size_t         *linear_auxiliary_size,
+	thread_t                state,
+	thread_t                receiver);
 
 /* Peek into a messaqe queue to see if there are messages */
 extern unsigned ipc_mqueue_peek(
