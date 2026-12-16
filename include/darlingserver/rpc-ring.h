@@ -32,6 +32,19 @@ enum {
 	DSERVER_RPC_RING_BYTES = DSERVER_RPC_RING_WORDS * sizeof(uint32_t),
 };
 
+// A client appends this record to a normal host_self_trap call to offer
+// the transport. Old servers read the normal request prefix and reply with
+// the normal port name. An accepting server appends the same record to the
+// normal reply and sends the memfd and the doorbell socket, in that order.
+#define DSERVER_RPC_RING_MAGIC UINT32_C(0x474e5244)
+#define DSERVER_RPC_RING_VERSION UINT32_C(1)
+#define DSERVER_RPC_RING_WAKE UINT8_C(1)
+
+struct dserver_rpc_ring_offer {
+	uint32_t magic;
+	uint32_t version;
+};
+
 struct dserver_rpc_ring_slot {
 	uint32_t size;
 	uint32_t words[DSERVER_RPC_RING_WORDS];
@@ -45,10 +58,34 @@ struct dserver_rpc_ring {
 	struct dserver_rpc_ring_slot slots[DSERVER_RPC_RING_SLOTS];
 };
 
+enum dserver_rpc_ring_completion {
+	DSERVER_RPC_RING_RUNNING,
+	DSERVER_RPC_RING_WAITING,
+	DSERVER_RPC_RING_READY,
+};
+
 struct dserver_rpc_ring_pair {
+	uint32_t completion;
+	uint32_t completion_padding[15];
 	struct dserver_rpc_ring requests;
 	struct dserver_rpc_ring replies;
 };
+
+// Reset only after collecting the previous completion. The exchange publishes
+// the reply and tells the server whether the client committed to a socket read.
+static inline int dserver_rpc_ring_complete(struct dserver_rpc_ring_pair* pair)
+{
+	return __atomic_exchange_n(&pair->completion, DSERVER_RPC_RING_READY, __ATOMIC_ACQ_REL) == DSERVER_RPC_RING_WAITING;
+}
+
+// Return true once the client is committed to reading a wake. If the exchange
+// loses to the server's publication, no wake is owed and the reply is ready.
+static inline int dserver_rpc_ring_arm_wait(struct dserver_rpc_ring_pair* pair)
+{
+	uint32_t expected = DSERVER_RPC_RING_RUNNING;
+	return __atomic_compare_exchange_n(&pair->completion, &expected, DSERVER_RPC_RING_WAITING,
+		0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 
 #ifdef __cplusplus
 extern "C" {

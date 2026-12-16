@@ -398,6 +398,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		if (!mainThread) {
 			throw std::runtime_error("Main thread for process died?");
 		}
+		mainThread->dropRpcRingLane();
 		_threads[mainThread->nsid()] = mainThread;
 
 		dtape_spawn_bootstrap_port_t* oldSpawnBootstrap;
