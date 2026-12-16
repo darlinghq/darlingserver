@@ -54,7 +54,15 @@ static bool dtape_spawn_copy_port(uint32_t name, ipc_port_t* port) {
 
 	ipc_object_t object;
 	if (ipc_object_copyin(current_space(), name, MACH_MSG_TYPE_COPY_SEND, &object, 0, NULL,
-	    IPC_OBJECT_COPYIN_FLAGS_SOFT_FAIL_IMMOVABLE_SEND) != KERN_SUCCESS || !IO_VALID(object)) {
+	    IPC_OBJECT_COPYIN_FLAGS_SOFT_FAIL_IMMOVABLE_SEND) != KERN_SUCCESS) {
+		return false;
+	}
+	if (object == IO_DEAD) {
+		/* COPY_SEND on an existing dead name succeeds with this sentinel. */
+		*port = IP_DEAD;
+		return true;
+	}
+	if (!IO_VALID(object)) {
 		return false;
 	}
 
