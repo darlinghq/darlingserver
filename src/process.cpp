@@ -1422,7 +1422,11 @@ bool DarlingServer::Process::bindStartupExecutable(int fd, uint64_t imageOffset,
 	if (executable.fd() < 0) {
 		return false;
 	}
-	_imageLaunchRequirement = requirement;
+	auto checkedRequirement = requirement;
+	if (!dtape_task_restrict_host_port(_dtapeTask)) {
+		return false;
+	}
+	_imageLaunchRequirement = std::move(checkedRequirement);
 	_startupSliceOffset = imageOffset;
 	_startupExecutable = std::move(executable);
 	return true;

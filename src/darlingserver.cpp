@@ -1313,7 +1313,11 @@ static int startContainerEnrollment(const char* name) {
 				do {
 					result = waitpid(pid, &status, 0);
 				} while (result < 0 && errno == EINTR);
-				exit(result != pid ? 1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+				// The reaped child was PID 1 of the guest namespace. The kernel
+				// releases our descriptors and private mounts when the supervisor
+				// exits. Keep process-wide C++ state intact until then: kernel
+				// workers can still be processing the guest's death notifications.
+				_exit(result != pid ? 1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
 			});
 		server->addMonitor(monitor);
 		if (!server->releaseStartupChild(*child, error)) {
