@@ -88,6 +88,7 @@ namespace DarlingServer {
 		bool acceptsStartupMessage(Message& message) const;
 		bool acceptsStartupProcess(const Process& process) const;
 		bool bindStartupCheckin(Process& process);
+		int lookupStartupContainerData(const Process& process, uintptr_t identifier, uint32_t length, uint32_t& guestUid) const;
 		~Server();
 
 		Server(const Server&) = delete;

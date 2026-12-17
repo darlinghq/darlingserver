@@ -134,6 +134,22 @@ namespace DarlingServer::ContainerEnrollment {
 		return peerPid == _pid && live() && (!_boundProcess || *_boundProcess == processIdentity);
 	}
 
+	int FirstCheckin::lookupData(pid_t peerPid, uint64_t processIdentity, std::string_view identifier,
+			uid_t& guestUid) const {
+		std::lock_guard lock(_mutex);
+		if (peerPid != _pid || !_boundProcess || *_boundProcess != processIdentity || !live()) {
+			return -EPERM;
+		}
+		if (identifier != _startup._identifier) {
+			return -ENOENT;
+		}
+		if (!exposesApprovedData(_guestRoot.get(), _startup._data.get())) {
+			return -EACCES;
+		}
+		guestUid = _startup._guestUid;
+		return 0;
+	}
+
 	bool FirstCheckin::bind(pid_t peerPid, uint64_t processIdentity, const std::function<bool(const StartupImage&)>& install) {
 		std::lock_guard lock(_mutex);
 		if (peerPid != _pid || !live()) {

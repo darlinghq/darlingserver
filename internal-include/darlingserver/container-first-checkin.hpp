@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 namespace DarlingServer::ContainerEnrollment {
 	class FirstCheckin {
@@ -33,6 +34,7 @@ namespace DarlingServer::ContainerEnrollment {
 			pid_t guestPid, pid_t guestTid, uint32_t architecture) const;
 
 		bool acceptsProcess(pid_t peerPid, uint64_t processIdentity) const;
+		int lookupData(pid_t peerPid, uint64_t processIdentity, std::string_view identifier, uid_t& guestUid) const;
 		bool bind(pid_t peerPid, uint64_t processIdentity, const std::function<bool(const StartupImage&)>& install);
 	};
 }

@@ -1411,7 +1411,20 @@ bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version, s
 	return true;
 };
 
-bool DarlingServer::Process::bindStartupExecutable(int fd, uint64_t imageOffset, const std::vector<uint8_t>& requirement) {
+bool DarlingServer::Process::hasVerifiedStartupExecutable() const {
+	std::shared_lock lock(_rwlock);
+	return !_dead && _startupExecutable.fd() >= 0 && !_imageLaunchRequirement.empty()
+		&& _execGeneration == 0 && !_execsInFlight && !_nativeExecsInFlight && !_csMayRegister
+		&& _csImage && _csState.status == dserver_cs_status_valid;
+}
+
+bool DarlingServer::Process::hasFixedStartupCredentials() const {
+	std::shared_lock lock(_rwlock);
+	return _startupExecutable.fd() >= 0;
+}
+
+bool DarlingServer::Process::bindStartupExecutable(int fd, uint64_t imageOffset,
+		const std::vector<uint8_t>& requirement, uid_t guestUid, gid_t guestGid) {
 	std::unique_lock lock(_rwlock);
 	if (_dead || _nspid != 1 || !_csMayRegister || _csState.status != dserver_cs_status_unregistered
 			|| _execGeneration != 0 || _execsInFlight || _nativeExecsInFlight || _startupExecutable.fd() >= 0
@@ -1429,6 +1442,7 @@ bool DarlingServer::Process::bindStartupExecutable(int fd, uint64_t imageOffset,
 	_imageLaunchRequirement = std::move(checkedRequirement);
 	_startupSliceOffset = imageOffset;
 	_startupExecutable = std::move(executable);
+	dtape_task_uidgid(_dtapeTask, static_cast<int>(guestUid), static_cast<int>(guestGid), nullptr, nullptr);
 	return true;
 }
 

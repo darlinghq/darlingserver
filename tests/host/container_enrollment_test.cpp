@@ -167,6 +167,8 @@ static void checkFirstCheckin(const fs::path& guestRoot, ContainerEnrollment::St
 	struct stat approved;
 	check(fstat(receipt.executable(), &approved) == 0, "capture supervisor's exact sealed descriptor");
 	auto requirement = receipt.launchRequirement();
+	const auto identifier = receipt.identifier();
+	const auto guestUid = receipt.guestUid();
 	auto gate = FirstCheckin::arm(std::move(receipt), pid, architecture, root.get(), error);
 	check(gate != nullptr, "arm one live child inside the actual enrolled guest root");
 	check(!gate->accepts(actual.pid, actual.uid, actual.gid, false, 1, 1, architecture),
@@ -177,6 +179,9 @@ static void checkFirstCheckin(const fs::path& guestRoot, ContainerEnrollment::St
 		"reject substituted kernel PID, guest main thread or loader architecture");
 	check(gate->accepts(actual.pid, actual.uid, actual.gid, true, 1, 1, architecture),
 		"accept the credentialed first main-thread check-in");
+	uid_t receivedUid = 0;
+	check(gate->lookupData(actual.pid, 17, identifier, receivedUid) == -EPERM && receivedUid == 0,
+		"deny data lookup before installing the sealed executable binding");
 	unsigned installs = 0;
 	auto install = [&](const StartupImage& initial) {
 		++installs;
@@ -190,12 +195,23 @@ static void checkFirstCheckin(const fs::path& guestRoot, ContainerEnrollment::St
 	check(gate->acceptsProcess(actual.pid, 17) && !gate->acceptsProcess(actual.pid, 18)
 		&& !gate->bind(actual.pid, 18, install) && installs == 1,
 		"refuse a replacement process registry identity for the same kernel peer");
+	check(gate->lookupData(getpid(), 17, identifier, receivedUid) == -EPERM && receivedUid == 0,
+		"deny lookup from a substituted Linux peer");
+	check(gate->lookupData(actual.pid, 18, identifier, receivedUid) == -EPERM && receivedUid == 0,
+		"deny lookup from a substituted registered process");
+	check(gate->lookupData(actual.pid, 17, "org.darling.other", receivedUid) == -ENOENT && receivedUid == 0,
+		"deny mismatched identifier without supplying an owner");
+	check(gate->lookupData(actual.pid, 17, identifier, receivedUid) == 0 && receivedUid == guestUid,
+		"return the canonical guest owner from the unchanged, live private Data mount");
 	check(write(server.get(), "q", 1) == 1, "release the owned test worker");
 	int status;
 	check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
 		"wait for the owned test worker");
 	check(!gate->accepts(actual.pid, actual.uid, actual.gid, true, 1, 1, architecture),
 		"refuse stale identity after the pidfd reports exit");
+	receivedUid = 0;
+	check(gate->lookupData(actual.pid, 17, identifier, receivedUid) == -EPERM && receivedUid == 0,
+		"deny lookup after the pidfd reports exit");
 }
 
 static void checkStartupMount(const fs::path& root, const std::string& identifier) {

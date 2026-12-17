@@ -767,8 +767,31 @@ bool DarlingServer::Server::acceptsStartupProcess(const Process& process) const 
 
 bool DarlingServer::Server::bindStartupCheckin(Process& process) {
 	return !_startupCheckin || _startupCheckin->bind(process.id(), process.eternalID(), [&process](const auto& startup) {
-		return process.bindStartupExecutable(startup.executable(), startup.sliceOffset(), startup.launchRequirement());
+		return process.bindStartupExecutable(startup.executable(), startup.sliceOffset(), startup.launchRequirement(),
+			startup.guestUid(), startup.hostGid());
 	});
+}
+
+int DarlingServer::Server::lookupStartupContainerData(const Process& process, uintptr_t identifier,
+		uint32_t length, uint32_t& guestUid) const {
+	if (!_startupCheckin || !process.hasVerifiedStartupExecutable()) {
+		return -EPERM;
+	}
+	char name[sizeof(dserver_cs_state_t::identifier)];
+	if (!identifier || length == 0 || length >= sizeof(name)) {
+		return -EINVAL;
+	}
+	int error = 0;
+	if (!process.readMemory(identifier, name, length, &error)) {
+		return error ? -error : -EFAULT;
+	}
+	uid_t uid = 0;
+	const int result = _startupCheckin->lookupData(process.id(), process.eternalID(),
+		std::string_view(name, length), uid);
+	if (result == 0) {
+		guestUid = uid;
+	}
+	return result;
 }
 
 DarlingServer::Server::~Server() {

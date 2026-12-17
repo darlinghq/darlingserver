@@ -1084,7 +1084,11 @@ void DarlingServer::Call::Uidgid::processCall() {
 		if (auto process = thread->process()) {
 			// HACK
 			// we shouldn't need to access _dtapeTask; Process should provide a method for this (but it doesn't yet because i'm not sure how to make that API feel at-home in C++)
-			dtape_task_uidgid(process->_dtapeTask, _body.new_uid, _body.new_gid, &uid, &gid);
+			if ((_body.new_uid != -1 || _body.new_gid != -1) && process->hasFixedStartupCredentials()) {
+				code = -EPERM;
+			} else {
+				dtape_task_uidgid(process->_dtapeTask, _body.new_uid, _body.new_gid, &uid, &gid);
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -2681,6 +2685,15 @@ void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
 		code = -EPERM;
 	}
 	_sendReply(code, code == 0 ? image->state.flags : 0);
+}
+
+void DarlingServer::Call::ContainerLookupStartupData::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t guestUid = 0;
+	int code = process ? Server::sharedInstance().lookupStartupContainerData(
+		*process, _body.identifier, _body.length, guestUid) : -ESRCH;
+	_sendReply(code, guestUid);
 }
 
 void DarlingServer::Call::CsGetState::processCall() {

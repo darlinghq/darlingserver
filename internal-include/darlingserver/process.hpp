@@ -208,7 +208,10 @@ namespace DarlingServer {
 		bool _csMayRegister = false;
 		FD _startupExecutable;
 		uint64_t _startupSliceOffset = 0;
-		bool bindStartupExecutable(int fd, uint64_t imageOffset, const std::vector<uint8_t>& requirement);
+		bool hasVerifiedStartupExecutable() const;
+		bool hasFixedStartupCredentials() const;
+		bool bindStartupExecutable(int fd, uint64_t imageOffset, const std::vector<uint8_t>& requirement,
+			uid_t guestUid, gid_t guestGid);
 		bool acceptsStartupExecutable(int fd, uint64_t imageOffset) const;
 		void _resetCodeSigningState();
 
