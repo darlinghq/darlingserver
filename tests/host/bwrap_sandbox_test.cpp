@@ -10,8 +10,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <sched.h>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -38,6 +41,69 @@ static void testMarker() {
 	setenv(MarkerName, "1", 1);
 	CHECK(markerSet(), "the marker is read from the environment the server set");
 	unsetenv(MarkerName);
+}
+
+// Runs the checks that only hold inside the user namespace the launcher's rootless mode makes, in a
+// child that makes one: there, a host file owned by root appears as an id that is not mapped (65534),
+// while a file of the user's own appears as id 0, the id the process runs as. Returns 0 when both
+// hold, 77 when this host does not allow a user namespace here, 1 when a check failed.
+static int checkInRootlessNamespace(const std::string& mine) {
+	// Read the ids before the child changes them: inside the namespace, and before its map is written,
+	// they are not the user's any more.
+	uid_t uid = getuid();
+	gid_t gid = getgid();
+	pid_t pid = fork();
+	int status = 0;
+
+	if (pid < 0) {
+		return 77;
+	}
+
+	if (pid == 0) {
+		char map[64];
+		int fd;
+
+		if (unshare(CLONE_NEWUSER) != 0) {
+			_exit(77);
+		}
+		fd = open("/proc/self/setgroups", O_WRONLY);
+		if (fd >= 0) {
+			(void) write(fd, "deny", 4);
+			close(fd);
+		}
+
+		// this user mapped to id 0 and nothing else, as the launcher's rootless child does
+		snprintf(map, sizeof(map), "0 %u 1\n", (unsigned) uid);
+		fd = open("/proc/self/uid_map", O_WRONLY);
+		if (fd < 0 || write(fd, map, strlen(map)) != (ssize_t) strlen(map)) {
+			std::fprintf(stderr, "SKIP cannot write this user's uid map: %s\n", strerror(errno));
+			_exit(77);
+		}
+		close(fd);
+		snprintf(map, sizeof(map), "0 %u 1\n", (unsigned) gid);
+		fd = open("/proc/self/gid_map", O_WRONLY);
+		if (fd < 0 || write(fd, map, strlen(map)) != (ssize_t) strlen(map)) {
+			std::fprintf(stderr, "SKIP cannot write this user's gid map: %s\n", strerror(errno));
+			_exit(77);
+		}
+		close(fd);
+
+		// The host's own bubblewrap is found even though its owner is not mapped here.
+		if (access("/usr/bin/bwrap", X_OK) == 0 && findBubblewrap("/usr/bin") != "/usr/bin/bwrap") {
+			_exit(1);
+		}
+		// A bwrap of the user's own is not: here it is owned by the id we run as.
+		if (!findBubblewrap(mine.c_str()).empty()) {
+			_exit(1);
+		}
+
+		_exit(0);
+	}
+
+	if (waitpid(pid, &status, 0) != pid) {
+		return 77;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
 static void testFindBubblewrap(const char* temp) {
@@ -71,6 +137,22 @@ static void testFindBubblewrap(const char* temp) {
 		CHECK(findBubblewrap("/nonexistent:/usr/bin") == "/usr/bin/bwrap", "the first directory with one wins");
 	} else {
 		CHECK(findBubblewrap("/usr/bin") == "", "without a bwrap installed there is none to find");
+	}
+
+	// A directory anyone can write to is not searched, so a program put there by another user is not
+	// run. (/tmp holds no bwrap, so this only says the search ends there.)
+	CHECK(findBubblewrap("/tmp") == "", "a directory group or others can write is not searched");
+
+	// The case the rootless mode is in, and the one that has to work: in that namespace the host's
+	// bubblewrap is not owned by the id we run as, and the user's own program is.
+	{
+		int result = checkInRootlessNamespace(mine);
+
+		if (result == 77) {
+			std::printf("SKIP this host does not allow a user namespace here\n");
+		} else {
+			CHECK(result == 0, "in the rootless namespace the host's bwrap is found and the user's own is refused");
+		}
 	}
 }
 

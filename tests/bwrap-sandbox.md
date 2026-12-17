@@ -15,7 +15,13 @@ user in a private temporary directory. It checks:
   environment the server sets;
 - where bubblewrap is looked for: a directory with none, no PATH at all, an empty one, a relative
   component (skipped), a `bwrap` of the user's own (never used), a root-owned file that is not
-  executable (never used), and the host's own `/usr/bin/bwrap` when it is installed;
+  executable (never used), a directory group or others can write (never searched), and the host's own
+  `/usr/bin/bwrap` when it is installed;
+- the same search *inside a user namespace*, in a child that makes one the way the launcher's rootless
+  mode does: there the host's bubblewrap is owned by an id that is not mapped (65534, "nobody") while
+  a file of the user's own is owned by the id the process runs as - so the host's has to be found and
+  the user's own has to be refused. That is the case the first version of this got wrong, and the
+  reason the rule is about whose file it is rather than about root;
 - the work directory the sandbox's overlay needs: `<prefix>.workdir/private` next to the prefix
   (trailing slashes ignored), made with mode 0700 when it is missing, made again without complaint,
   and refused when group or others can write it or when a file is in its place;
@@ -57,3 +63,21 @@ before the option was added to `commandLine()`.
 The merged prefix holds both files, the process is uid 0 in a namespace that maps one id, and the
 mounts the server still makes itself (its private `/dev/shm`, the guest's procfs, launchd's PID
 namespace) work because the sandbox keeps `CAP_SYS_ADMIN` in that namespace.
+
+## What the search trusts, and why
+
+bubblewrap runs as root of the sandbox's user namespace, which in the rootless mode is the user, so the
+program that is run has to be one the user could not have put there themselves:
+
+- it is looked for on a fixed list of directories (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`),
+  never on the user's PATH;
+- the directory has to be one only its owner can write, and the file one that group and others cannot
+  write, so nobody but that owner could have replaced it;
+- the file's owner must not be the id this process runs as. In the rootless mode that id is 0 *inside*
+  the namespace, which is what a file of the user's own looks like there, while a file owned by root on
+  the host is owned by an id the namespace does not map and appears as 65534 - so "not our own" is what
+  says root put it there. (`unshare -U --map-root-user stat -c %u /usr/bin/bwrap` prints 65534, which is
+  how the first version of this test missed it.)
+
+An empty component of the list names the working directory and is skipped, so a `PATH` of `:` does not
+mean anything here.

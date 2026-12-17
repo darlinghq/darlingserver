@@ -67,7 +67,7 @@ std::string findBubblewrap(const char* path) {
 	while (start <= list.size()) {
 		size_t end = list.find(':', start);
 		std::string directory = list.substr(start, end == std::string::npos ? std::string::npos : end - start);
-		struct stat st;
+		struct stat directorySt, fileSt;
 
 		start = (end == std::string::npos) ? list.size() + 1 : end + 1;
 
@@ -77,13 +77,28 @@ std::string findBubblewrap(const char* path) {
 			continue;
 		}
 
-		std::string candidate = directory + "/bwrap";
-
-		if (lstat(candidate.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+		// Only the directory's owner may write it: that is what says the program could not have been
+		// put there by anyone else.
+		if (stat(directory.c_str(), &directorySt) != 0 || !S_ISDIR(directorySt.st_mode) ||
+			(directorySt.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
 			continue;
 		}
-		// Root's own, and one that group or others cannot replace.
-		if (st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+
+		std::string candidate = directory + "/bwrap";
+
+		if (lstat(candidate.c_str(), &fileSt) != 0 || !S_ISREG(fileSt.st_mode)) {
+			continue;
+		}
+		if ((fileSt.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+			continue;
+		}
+		// The file must not be this user's own. The rootless mode is the only one that enters the
+		// sandbox, and there this process *is* the user: uid 0 of the namespace the launcher made. A
+		// host file owned by root appears there as an id that is not mapped (65534, "nobody"), so a
+		// file whose owner is the id we run as is one the user put there themselves - which is exactly
+		// the program that must not be run. (The same test as root would refuse root's own program;
+		// the sandbox is never entered as root.)
+		if (fileSt.st_uid == geteuid()) {
 			continue;
 		}
 		if (access(candidate.c_str(), X_OK) != 0) {

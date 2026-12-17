@@ -36,8 +36,12 @@ namespace DarlingServer::BwrapSandbox {
 	// bubblewrap is not a dependency of this server. No header, library or build option of it is used,
 	// the sandbox is one exec of a program found on the host, and nothing changes when it is absent:
 	// the setting is then ignored, with one line on standard error, and the container starts the way
-	// it always does. It is looked for on a fixed list of root-owned directories and never on the
-	// user's PATH, and only a regular file owned by root that group and others cannot write is used.
+	// it always does. It is looked for on a fixed list of directories - never on the user's PATH - and
+	// only a program this user could not have put there is used: a regular file that group and others
+	// cannot write, in a directory only its owner can write, and whose owner is not the id this
+	// process runs as. (In the rootless mode this process is the user - uid 0 of the namespace the
+	// launcher made - while root's own files appear as an id that is not mapped there, so that last
+	// rule is what keeps the user's own program from being run.)
 
 	// The marker this server sets for the child it starts inside the sandbox, so that the child knows
 	// not to enter it again and to leave the overlay to bubblewrap. It is set by this server; what a
@@ -54,9 +58,11 @@ namespace DarlingServer::BwrapSandbox {
 	bool markerSet();
 
 	// The bubblewrap to use: the first `bwrap` on `path` (a colon-separated list of directories) that
-	// is a regular file owned by root, executable, and writable by neither group nor others. An empty
-	// string when there is none, which means the settings are ignored. An empty component names the
-	// working directory and is skipped, so a PATH of ":" does not mean anything here.
+	// is a regular file this user could not have put there - executable, writable by neither group nor
+	// others, in a directory writable by its owner only, and not owned by the id this process runs as
+	// (see the note above). An empty string when there is none, which means the settings are ignored.
+	// An empty component names the working directory and is skipped, so a PATH of ":" does not mean
+	// anything here.
 	std::string findBubblewrap(const char* path);
 
 	// The command line for the sandbox: bubblewrap's own options, then `--`, then the command to run -
