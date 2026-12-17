@@ -24,6 +24,10 @@ temporary directory. It checks:
   tree now has a directory is replaced by it; any other link, whatever its time, is kept and not followed;
 - the fill mode used for the user template: only missing entries are created, existing files, links
   and changes are never replaced, and links are not followed;
+- an ordinary copy fills new nested read-only directories before applying their final
+  permissions. Unreadable directories retain their lower mode even when copied empty;
+- a repeated ordinary copy skips unreadable source directories and copies readable siblings,
+  while an inaccessible destination still fails when its source is readable;
 - reading the user's directories from an xdg-user-dirs `user-dirs.dirs` file: `$HOME` expansion,
   absolute paths, escapes, comments, the last line winning, and lines that are not a plain quoted
   value being ignored; and xdg-user-dir's fallback when the file or the entry is missing
