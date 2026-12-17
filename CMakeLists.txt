@@ -145,6 +145,7 @@ add_executable(darlingserver
 	src/trust-store.cpp
 	src/prefix-setup.cpp
 	src/run-mode.cpp
+	src/bwrap-sandbox.cpp
 )
 
 add_dependencies(darlingserver
