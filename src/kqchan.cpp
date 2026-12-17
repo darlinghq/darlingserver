@@ -988,6 +988,11 @@ void DarlingServer::Kqchan::Process::_read() {
 
 			reply->data = event.data;
 			reply->fflags = event.events & savedFlags;
+			// x86Sim: as XNU's filt_procevent(), an exit's data is its wait status for a listener that asked for
+			// NOTE_EXITSTATUS, and 0 otherwise
+			if ((event.events & NOTE_EXIT) && !(reply->fflags & NOTE_EXITSTATUS)) {
+				reply->data = 0;
+			}
 
 			if (reply->fflags == 0) {
 				// if this event contains no events that the user is interested in, drop it
@@ -1047,7 +1052,7 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
 	// NOTE_TRACK (the child is followed even if the listener did not ask for NOTE_FORK).
 	{
 		std::unique_lock lock(_mutex);
-		bool wanted = (event & _flags) != 0 || event == NOTE_EXIT ||
+		bool wanted = (event & _flags) != 0 || (event & NOTE_EXIT) != 0 ||
 			((event & (NOTE_FORK | NOTE_CHILD)) != 0 && (_flags & NOTE_TRACK) != 0);
 		if (!wanted) {
 			kqchanProcLog.debug() << *this << ": listener is not interested in this event; ignoring it" << kqchanProcLog.endLog;
