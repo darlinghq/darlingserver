@@ -781,7 +781,7 @@ int DarlingServer::CodeSigning::checkLaunchRequirement(const Image& image, Launc
 	while (!bytes.empty()) {
 		uint8_t kind = bytes.front();
 		bytes.remove_prefix(1);
-		if (kind < DSERVER_LAUNCH_FACT_IDENTIFIER || kind > DSERVER_LAUNCH_FACT_CATEGORY || (seen & (1u << kind))) {
+		if (kind < DSERVER_LAUNCH_FACT_IDENTIFIER || kind > DSERVER_LAUNCH_FACT_CDHASH || (seen & (1u << kind))) {
 			return -EINVAL;
 		}
 		seen |= 1u << kind;
@@ -802,6 +802,11 @@ int DarlingServer::CodeSigning::checkLaunchRequirement(const Image& image, Launc
 				}
 				factMatched |= image.launchIdentity.category != LaunchCategory::unknown &&
 					value[0] == static_cast<uint8_t>(image.launchIdentity.category);
+			} else if (kind == DSERVER_LAUNCH_FACT_CDHASH) {
+				if (value.size() != sizeof(image.state.cdhash)) {
+					return -EINVAL;
+				}
+				factMatched |= std::memcmp(image.state.cdhash, value.data(), value.size()) == 0;
 			} else {
 				std::string_view expected(kind == DSERVER_LAUNCH_FACT_IDENTIFIER ? image.state.identifier : image.state.team_id);
 				bool authenticated = kind == DSERVER_LAUNCH_FACT_IDENTIFIER || image.launchIdentity.teamVerified;

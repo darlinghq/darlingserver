@@ -1207,6 +1207,12 @@ calls = [
 		('signature_offset', 'uint64_t'),
 		('signature_size', 'uint64_t'),
 	], []),
+
+	# Resolve only the authenticated isolated process's enrolled private Data view.
+	('container_lookup_startup_data', [
+		('identifier', 'const char*', 'uint64_t'),
+		('length', 'uint32_t'),
+	], [('guest_uid', 'uint32_t')]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

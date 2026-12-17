@@ -89,6 +89,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		throw std::runtime_error("System-reported message UID != darlingserver UID");
 	}
 
+	if (!Server::sharedInstance().acceptsStartupMessage(requestMessage)) {
+		return nullptr;
+	}
+
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
 		// now let's lookup (and possibly create) the process and thread making this call
 		process = processRegistry().registerIfAbsent(header->pid, [&]() {
@@ -130,6 +134,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		// checked before thread registration so a rejected message cannot change a thread's reply address
 		if (process->id() != requestMessage.pid()) {
 			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
+		}
+
+		if (!Server::sharedInstance().acceptsStartupProcess(*process)) {
+			return nullptr;
 		}
 
 		thread = threadRegistry().registerIfAbsent(header->tid, [&]() {
@@ -453,6 +461,10 @@ void DarlingServer::Call::Checkin::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
+			if (!Server::sharedInstance().bindStartupCheckin(*process)) {
+				_sendReply(-EPERM);
+				return;
+			}
 			// the process needs to know when the checkin occurs, in case it has a pending replacement
 			// and also to notify its parent about when the fork is complete
 			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
@@ -1072,7 +1084,11 @@ void DarlingServer::Call::Uidgid::processCall() {
 		if (auto process = thread->process()) {
 			// HACK
 			// we shouldn't need to access _dtapeTask; Process should provide a method for this (but it doesn't yet because i'm not sure how to make that API feel at-home in C++)
-			dtape_task_uidgid(process->_dtapeTask, _body.new_uid, _body.new_gid, &uid, &gid);
+			if ((_body.new_uid != -1 || _body.new_gid != -1) && process->hasFixedStartupCredentials()) {
+				code = -EPERM;
+			} else {
+				dtape_task_uidgid(process->_dtapeTask, _body.new_uid, _body.new_gid, &uid, &gid);
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -2657,6 +2673,11 @@ void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
 		return;
 	}
 
+	if (!process->acceptsStartupExecutable(_body.image, _body.image_offset)) {
+		_sendReply(-EPERM, 0);
+		return;
+	}
+
 	auto image = std::make_shared<CodeSigning::Image>();
 	int code = CodeSigning::verifyLaunchImage(_body.image, _body.image_offset,
 		{bytes.data(), bytes.size()}, trustStoreContains, *image);
@@ -2664,6 +2685,15 @@ void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
 		code = -EPERM;
 	}
 	_sendReply(code, code == 0 ? image->state.flags : 0);
+}
+
+void DarlingServer::Call::ContainerLookupStartupData::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t guestUid = 0;
+	int code = process ? Server::sharedInstance().lookupStartupContainerData(
+		*process, _body.identifier, _body.length, guestUid) : -ESRCH;
+	_sendReply(code, guestUid);
 }
 
 void DarlingServer::Call::CsGetState::processCall() {

@@ -222,6 +222,16 @@ namespace {
 	}
 }
 
+Descriptor DarlingServer::ContainerEnrollment::openRuntime(const std::string& path, const std::string& identifier) {
+	if (getuid() != 0 || geteuid() != 0 || path.size() < 2 || path.front() != '/' || path.back() == '/'
+			|| path.find('\0') != path.npos || !identifierIsValid(identifier)) {
+		return Descriptor();
+	}
+	Descriptor host(open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	auto root = directoryBelow(host.get(), std::string_view(path).substr(1));
+	return directoryBelow(root.get(), "runtime/" + identifier);
+}
+
 std::optional<Record> DarlingServer::ContainerEnrollment::read(const std::string& path, const std::string& identifier,
 		std::string& error) {
 	error.clear();
@@ -279,5 +289,5 @@ std::optional<Record> DarlingServer::ContainerEnrollment::read(const std::string
 		return {};
 	}
 	return Record{identifier, input->uid, input->gid, input->guestUid, input->sliceOffset, input->cdhash,
-		std::move(bundle), std::move(executable), std::move(data)};
+		std::move(bundle), std::move(executable), std::move(data), std::move(input->executable)};
 }

@@ -28,6 +28,7 @@
 #include <sys/proc_internal.h>
 
 #include <kern/clock.h>
+#include <kern/host.h>
 #include <kern/ledger.h>
 #include <bank/bank_internal.h>
 #include <sys/persona.h>
@@ -450,6 +451,18 @@ void dtape_task_set_executable_path(dtape_task_t* task, const char* path) {
 	memcpy(proc->p_name, base, namelen);
 	proc->p_name[namelen] = '\0';
 };
+
+bool dtape_task_restrict_host_port(dtape_task_t* task) {
+	ipc_port_t port = IP_NULL;
+	if (!task || host_get_host_port(host_priv_self(), &port) != KERN_SUCCESS || !IP_VALID(port)) {
+		return false;
+	}
+	if (task_set_special_port_internal(&task->xnu_task, TASK_HOST_PORT, port) != KERN_SUCCESS) {
+		ipc_port_release_send(port);
+		return false;
+	}
+	return true;
+}
 
 void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]) {
 	task_lock(&task->xnu_task);

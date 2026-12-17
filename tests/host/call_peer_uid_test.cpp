@@ -32,6 +32,11 @@ int main(int, char**) {
 	CHECK(threw(msg(dserver_callnum_s2c, other)), "an S2C reply from another uid is rejected");
 	CHECK(threw(msg(dserver_callnum_dummy, (uid_t)-1)), "a message without credentials (uid -1) is rejected");
 
+	Server::startupMessageAllowed = false;
+	CHECK(!Call::callFromMessage(msg(dserver_callnum_checkin, self)) &&
+		!procs.m.count(300) && !threads.m.count(301), "unsolicited startup check-in cannot register a process or thread");
+	Server::startupMessageAllowed = true;
+
 	CHECK(!threw(msg(dserver_callnum_dummy, self)) && procs.m.count(300), "a managed call from the server's uid is accepted");
 	CHECK(!threw(msg(dserver_callnum_dbg, self)), "an unmanaged call from the server's uid is accepted");
 

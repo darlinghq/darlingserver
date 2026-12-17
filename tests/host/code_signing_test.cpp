@@ -973,6 +973,45 @@ static void testLaunchRequirement() {
 	close(fd);
 }
 
+static void testPinnedLaunchImage() {
+	constexpr uint64_t ownerOffset = 16384;
+	constexpr uint64_t alternateOffset = 32768;
+	const auto owner = verifyFixture("fat-adhoc", ownerOffset);
+	const auto alternate = verifyFixture("fat-adhoc", alternateOffset);
+	CHECK(owner.state.status == dserver_cs_status_valid && alternate.state.status == dserver_cs_status_valid,
+		"pinned launch: both slices have valid signatures");
+	CHECK(std::strcmp(owner.state.identifier, alternate.state.identifier) == 0 &&
+		std::memcmp(owner.state.cdhash, alternate.state.cdhash, DSERVER_CS_CDHASH_LEN) != 0,
+		"pinned launch: different valid code advertises the same signing identifier");
+
+	std::vector<uint8_t> rule{DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL,
+		DSERVER_LAUNCH_FACT_CDHASH, 0, DSERVER_CS_CDHASH_LEN + 2, 0, DSERVER_CS_CDHASH_LEN};
+	rule.insert(rule.end(), owner.state.cdhash, owner.state.cdhash + DSERVER_CS_CDHASH_LEN);
+
+	const auto binary = readFile(fixtureDir + "/fat-adhoc");
+	int fd = memfd_create("pinned-launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+	CHECK(fd >= 0, "pinned launch: create snapshot");
+	if (fd < 0)
+		return;
+	CHECK(write(fd, binary.data(), binary.size()) == static_cast<ssize_t>(binary.size()), "pinned launch: write snapshot");
+	Image image;
+	CHECK(verifyLaunchImage(fd, ownerOffset, {rule.data(), rule.size()}, {}, image) == -EPERM,
+		"pinned launch: reject the pinned image before its bytes are immutable");
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0, "pinned launch: seal snapshot");
+	CHECK(verifyLaunchImage(fd, ownerOffset, {rule.data(), rule.size()}, {}, image) == 0 &&
+		!(image.state.darling_flags & DSERVER_CS_TRUST_STORE),
+		"pinned launch: admit matching immutable code without promoting its platform trust");
+	CHECK(verifyLaunchImage(fd, alternateOffset, {rule.data(), rule.size()}, {}, image) == -EPERM,
+		"pinned launch: deny a matching identifier with different valid code");
+
+	std::vector<uint8_t> shortHash{DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL,
+		DSERVER_LAUNCH_FACT_CDHASH, 0, DSERVER_CS_CDHASH_LEN + 1, 0, DSERVER_CS_CDHASH_LEN - 1};
+	shortHash.insert(shortHash.end(), owner.state.cdhash, owner.state.cdhash + DSERVER_CS_CDHASH_LEN - 1);
+	CHECK(verifyLaunchImage(fd, ownerOffset, {shortHash.data(), shortHash.size()}, {}, image) == -EINVAL,
+		"pinned launch: reject a malformed hash value");
+	close(fd);
+}
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: %s <fixture directory> <work directory> [<tool store> <tool public key>]\n", argv[0]);
@@ -996,6 +1035,7 @@ int main(int argc, char** argv) {
 	testDarlingFlagLifetime();
 	testSimulatorLoaderSignature();
 	testLaunchRequirement();
+	testPinnedLaunchImage();
 
 	printf("%d failure(s)\n", fails);
 	return fails ? 1 : 0;

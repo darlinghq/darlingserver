@@ -206,6 +206,13 @@ namespace DarlingServer {
 		dserver_cs_state_t _csState;
 		std::shared_ptr<const CodeSigning::Image> _csImage;
 		bool _csMayRegister = false;
+		FD _startupExecutable;
+		uint64_t _startupSliceOffset = 0;
+		bool hasVerifiedStartupExecutable() const;
+		bool hasFixedStartupCredentials() const;
+		bool bindStartupExecutable(int fd, uint64_t imageOffset, const std::vector<uint8_t>& requirement,
+			uid_t guestUid, gid_t guestGid);
+		bool acceptsStartupExecutable(int fd, uint64_t imageOffset) const;
 		void _resetCodeSigningState();
 
 #if DSERVER_EXTENDED_DEBUG

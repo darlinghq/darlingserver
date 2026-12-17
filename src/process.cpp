@@ -37,6 +37,7 @@
 
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <atomic>
@@ -621,7 +622,7 @@ std::optional<uint64_t> DarlingServer::Process::noteExecCheckout(bool managed, s
 
 	// Linux closes all exec listener pipes when any competing exec succeeds.
 	// Give an exec carrying process state an unambiguous checkout.
-	if (_dead || _execSpawnOptions || (options && (!managed || _execsInFlight || _nativeExecsInFlight))) {
+	if (_startupExecutable.fd() >= 0 || _dead || _execSpawnOptions || (options && (!managed || _execsInFlight || _nativeExecsInFlight))) {
 		return std::nullopt;
 	}
 	if (options) {
@@ -1409,6 +1410,51 @@ bool DarlingServer::Process::codeSigningImageForAuditVersion(uint32_t version, s
 	image = _csImage;
 	return true;
 };
+
+bool DarlingServer::Process::hasVerifiedStartupExecutable() const {
+	std::shared_lock lock(_rwlock);
+	return !_dead && _startupExecutable.fd() >= 0 && !_imageLaunchRequirement.empty()
+		&& _execGeneration == 0 && !_execsInFlight && !_nativeExecsInFlight && !_csMayRegister
+		&& _csImage && _csState.status == dserver_cs_status_valid;
+}
+
+bool DarlingServer::Process::hasFixedStartupCredentials() const {
+	std::shared_lock lock(_rwlock);
+	return _startupExecutable.fd() >= 0;
+}
+
+bool DarlingServer::Process::bindStartupExecutable(int fd, uint64_t imageOffset,
+		const std::vector<uint8_t>& requirement, uid_t guestUid, gid_t guestGid) {
+	std::unique_lock lock(_rwlock);
+	if (_dead || _nspid != 1 || !_csMayRegister || _csState.status != dserver_cs_status_unregistered
+			|| _execGeneration != 0 || _execsInFlight || _nativeExecsInFlight || _startupExecutable.fd() >= 0
+			|| !_imageLaunchRequirement.empty() || requirement.empty()) {
+		return false;
+	}
+	FD executable(fcntl(fd, F_DUPFD_CLOEXEC, 3));
+	if (executable.fd() < 0) {
+		return false;
+	}
+	auto checkedRequirement = requirement;
+	if (!dtape_task_restrict_host_port(_dtapeTask)) {
+		return false;
+	}
+	_imageLaunchRequirement = std::move(checkedRequirement);
+	_startupSliceOffset = imageOffset;
+	_startupExecutable = std::move(executable);
+	dtape_task_uidgid(_dtapeTask, static_cast<int>(guestUid), static_cast<int>(guestGid), nullptr, nullptr);
+	return true;
+}
+
+bool DarlingServer::Process::acceptsStartupExecutable(int fd, uint64_t imageOffset) const {
+	std::shared_lock lock(_rwlock);
+	if (_startupExecutable.fd() < 0) {
+		return true;
+	}
+	struct stat expected, submitted;
+	return imageOffset == _startupSliceOffset && fstat(_startupExecutable.fd(), &expected) == 0
+		&& fstat(fd, &submitted) == 0 && expected.st_dev == submitted.st_dev && expected.st_ino == submitted.st_ino;
+}
 
 std::pair<uint64_t, std::vector<uint8_t>> DarlingServer::Process::imageLaunchRequirement() const {
 	std::shared_lock lock(_rwlock);
