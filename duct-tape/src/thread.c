@@ -2528,6 +2528,16 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
 			if (*count < THREAD_TIME_CONSTRAINT_POLICY_COUNT) {
 				return KERN_INVALID_ARGUMENT;
 			}
+			if (!*get_default && thread->sched_mode == TH_MODE_REALTIME) {
+				// a real-time thread reports the policy it was given (thread_policy_set)
+				thread_time_constraint_policy_t info = (thread_time_constraint_policy_t)policy_info;
+				info->period = thread->realtime.period;
+				info->computation = thread->realtime.computation;
+				info->constraint = thread->realtime.constraint;
+				info->preemptible = thread->realtime.preemptible;
+				*count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+				return KERN_SUCCESS;
+			}
 			// QUIRK: a thread that is not real-time reports period 0, computation 5 ms, constraint
 			// 10 ms (both in absolute time units) and preemptible TRUE, and get_default is set to TRUE.
 			// Not documented. Evidence: black-box observation on macOS 27, arm64 and x86_64 under
@@ -2637,8 +2647,43 @@ int dtape_thread_set_requested_qos(int32_t qos_tier, int32_t tier_importance) {
 }
 
 kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t count) {
-	dtape_stub_safe();
-	return KERN_SUCCESS;
+	// The policies are not applied (Linux schedules the thread), but a thread's scheduling mode is recorded as XNU's
+	// thread_policy_set_internal() sets it: XNU lets only a real-time thread join a COREAUDIO work interval
+	// (work_interval.c, thread_set_work_interval()), which os_workgroup_join of an AudioWorkIntervalCreate workgroup does
+	// after making its thread real-time. XNU's min/max real-time quantum checks are left out (no sched_prim here).
+	if (thread == THREAD_NULL || !policy_info) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	switch (flavor) {
+		case THREAD_TIME_CONSTRAINT_POLICY: {
+			if (count < THREAD_TIME_CONSTRAINT_POLICY_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			thread_time_constraint_policy_t info = (thread_time_constraint_policy_t)policy_info;
+			if (info->computation == 0 || info->constraint < info->computation) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			thread_lock(thread);
+			thread->realtime.period = info->period;
+			thread->realtime.computation = info->computation;
+			thread->realtime.constraint = info->constraint;
+			thread->realtime.preemptible = info->preemptible;
+			thread->sched_mode = TH_MODE_REALTIME;
+			thread_unlock(thread);
+			return KERN_SUCCESS;
+		}
+		case THREAD_EXTENDED_POLICY: // == THREAD_STANDARD_POLICY
+			// back to time sharing, as XNU's thread_set_mode_and_absolute_pri() for these
+			thread_lock(thread);
+			if (thread->sched_mode == TH_MODE_REALTIME) {
+				thread->sched_mode = TH_MODE_TIMESHARE;
+			}
+			thread_unlock(thread);
+			return KERN_SUCCESS;
+		default:
+			dtape_stub_safe();
+			return KERN_SUCCESS;
+	}
 };
 
 // Takes ownership of the new voucher reference. `ledger` is that voucher's.
