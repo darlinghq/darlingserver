@@ -1213,6 +1213,22 @@ calls = [
 		('identifier', 'const char*', 'uint64_t'),
 		('length', 'uint32_t'),
 	], [('guest_uid', 'uint32_t')]),
+
+	# Exports a held IOSurface whose registered backing matches memory.
+	# The registry keeps a use for the lifetime of the resulting Mach port.
+	('iosurface_create_port', [
+		('surface_id', 'uint32_t'),
+		('memory', '@fd'),
+	], [
+		('port_name', 'uint32_t'),
+	]),
+
+	# Counts the live independently created export ports for a surface the caller holds.
+	('iosurface_port_use_count', [
+		('surface_id', 'uint32_t'),
+	], [
+		('count', 'uint32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

@@ -39,16 +39,26 @@ int dup(int fd);
  */
 struct dtape_fileport {
 	int fd;
+	void (*release)(void*);
+	void* context;
 };
 
 void fileport_releasefg(struct fileglob* fg) {
 	struct dtape_fileport* fileport = (struct dtape_fileport*)fg;
 
 	close(fileport->fd);
+	if (fileport->release) {
+		fileport->release(fileport->context);
+	}
 	free(fileport);
 };
 
 dtape_fileport_result_t dtape_fileport_makeport(dtape_task_t* task, int fd, uint32_t* out_port_name) {
+	return dtape_fileport_makeport_with_release(task, fd, out_port_name, NULL, NULL);
+};
+
+dtape_fileport_result_t dtape_fileport_makeport_with_release(dtape_task_t* task, int fd, uint32_t* out_port_name,
+    void (*release)(void*), void* context) {
 	struct dtape_fileport* fileport;
 	ipc_port_t port;
 	mach_port_name_t name;
@@ -56,9 +66,14 @@ dtape_fileport_result_t dtape_fileport_makeport(dtape_task_t* task, int fd, uint
 	fileport = malloc(sizeof(*fileport));
 	if (!fileport) {
 		close(fd);
+		if (release) {
+			release(context);
+		}
 		return dtape_fileport_result_no_resources;
 	}
 	fileport->fd = fd;
+	fileport->release = release;
+	fileport->context = context;
 
 	port = fileport_alloc((struct fileglob*)fileport);
 	if (!IP_VALID(port)) {

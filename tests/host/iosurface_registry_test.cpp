@@ -67,7 +67,65 @@ static dserver_iosurface_gpu_buffer_t bufferInfo(uint64_t modifier) {
 	return info;
 }
 
+static void testExportedPorts() {
+	const pid_t producer = 701, consumer = 702, stranger = 703;
+	const int baseline = openDescriptors();
+	IOSurfaceRegistry registry;
+	int memory = newMemory();
+	int wrong = newMemory();
+	uint32_t id = 0, wrongID = 0, importedID = 0, count = 0;
+	CHECK(registry.retain(producer, memory, 0, 0, counterOffset, &id) == 0, "producer registers surface for export");
+	CHECK(registry.retain(producer, wrong, 0, 0, counterOffset, &wrongID) == 0, "producer also owns an unrelated backing");
+
+	int port1 = -1, port2 = -1, rejected = -1;
+	CHECK(registry.exportPort(stranger, id, memory, &rejected) == -ENOENT, "nonholder cannot mint a surface export");
+	CHECK(registry.portUseCount(stranger, id, &count) == -ENOENT, "nonholder cannot query live export uses");
+	CHECK(registry.exportPort(producer, 0, memory, &rejected) == -ENOENT, "zero surface ID cannot be exported");
+	CHECK(registry.exportPort(producer, id, wrong, &rejected) == -EINVAL && rejected < 0, "export cannot substitute another registered backing");
+	CHECK(registry.exportPort(producer, wrongID, memory, &rejected) == -EINVAL && rejected < 0, "export cannot substitute another held ID");
+	CHECK(registry.exportPort(producer, id, -1, &rejected) == -EBADF && rejected < 0, "export refuses an invalid descriptor");
+	int pipeFDs[2];
+	CHECK(pipe(pipeFDs) == 0, "non-file descriptor control");
+	CHECK(registry.exportPort(producer, id, pipeFDs[0], &rejected) == -EINVAL && rejected < 0, "export refuses a pipe");
+	close(pipeFDs[0]);
+	close(pipeFDs[1]);
+	CHECK(registry.portUseCount(producer, id, &count) == 0 && count == 0, "rejected exports add no use");
+
+	CHECK(registry.exportPort(producer, id, memory, &port1) == 0, "first port takes a separate use and FD");
+	CHECK(registry.exportPort(producer, id, memory, &port2) == 0 && port1 != port2, "second port takes its own use and FD");
+	int descriptorFlags = fcntl(port1, F_GETFD);
+	CHECK(descriptorFlags >= 0 && (descriptorFlags & FD_CLOEXEC),
+	      "exported backing descriptor is close-on-exec");
+	CHECK(registry.portUseCount(producer, id, &count) == 0 && count == 2, "both export uses are visible to the holder");
+
+	registry.forgetProcess(producer);
+	CHECK(registry.surfaceCount() == 1 && counter(memory) == 0, "exit drops process holds and keeps only the exported backing");
+	CHECK(registry.lookup(stranger, id, &rejected) == -ENOENT, "a live export does not make a nonglobal surface globally visible");
+	CHECK(registry.portUseCount(producer, id, &count) == -ENOENT, "the exporter no longer has a process hold");
+	CHECK(registry.retain(consumer, port2, 0, 0, counterOffset, &importedID) == 0 && importedID == id, "import after exporter exit reacquires the exact registered identity");
+	CHECK(registry.portUseCount(consumer, id, &count) == 0 && count == 2, "import does not consume any port use");
+
+	close(port1);
+	CHECK(registry.releasePort(id) == 0, "first final port release");
+	CHECK(registry.portUseCount(consumer, id, &count) == 0 && count == 1, "the surviving Mach port still holds use");
+	close(port2);
+	CHECK(registry.releasePort(id) == 0, "second final port release");
+	CHECK(registry.portUseCount(consumer, id, &count) == 0 && count == 0, "mapped importer remains after the final port use goes away");
+	CHECK(registry.releasePort(id) == -ENOENT, "an unmatched release cannot underflow the use count");
+	CHECK(registry.release(consumer, id) == 0 && registry.surfaceCount() == 0, "the final importer hold retires the surface");
+
+	CHECK(registry.retain(producer, memory, id, 0, counterOffset, &id) == 0, "ordinary release control registers another lifetime");
+	CHECK(registry.exportPort(producer, id, memory, &port1) == 0, "ordinary release control exports a port");
+	CHECK(registry.release(producer, id) == 0 && registry.surfaceCount() == 1, "ordinary release also leaves outgoing ports alive");
+	close(port1);
+	CHECK(registry.releasePort(id) == 0 && registry.surfaceCount() == 0, "port no-senders alone retires a surface with no importers");
+	close(memory);
+	close(wrong);
+	CHECK(openDescriptors() == baseline, "export, import and close leave no registry descriptors");
+}
+
 int main() {
+	testExportedPorts();
 	// the many-surfaces check holds about two descriptors per surface, more than a soft limit of 1024 allows
 	struct rlimit limit;
 	if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
