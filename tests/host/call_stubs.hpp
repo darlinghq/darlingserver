@@ -180,6 +180,9 @@ namespace DarlingServer {
 	static Registry<Thread>& threadRegistry() { return threads; }
 
 	struct Server {
+		inline static bool startupMessageAllowed = true;
+		bool acceptsStartupMessage(Message&) const { return startupMessageAllowed; }
+		bool acceptsStartupProcess(Process&) const { return true; }
 		inline static bool failMonitoring = false;
 		inline static bool monitoringFailureObserved = false;
 		static Server& sharedInstance() { static Server s; return s; }

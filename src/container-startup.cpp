@@ -77,6 +77,13 @@ namespace DarlingServer::ContainerEnrollment {
 		return true;
 	}
 
+	StartupImage::StartupImage(Descriptor executable, Descriptor data, Descriptor mountNamespace,
+			std::vector<uint8_t> launchRequirement, uint64_t sliceOffset, std::string identifier,
+			uid_t uid, gid_t gid, uid_t guestUid):
+		_executable(std::move(executable)), _data(std::move(data)), _mountNamespace(std::move(mountNamespace)),
+		_launchRequirement(std::move(launchRequirement)), _sliceOffset(sliceOffset), _identifier(std::move(identifier)),
+		_uid(uid), _gid(gid), _guestUid(guestUid) {}
+
 	Startup::Startup(Record enrollment, PrivateMountNamespace mounts, Descriptor sealedExecutable,
 			std::vector<uint8_t> requirement):
 		_enrollment(std::move(enrollment)), _mounts(std::move(mounts)), _sealedExecutable(std::move(sealedExecutable)),
@@ -111,7 +118,12 @@ namespace DarlingServer::ContainerEnrollment {
 			error = "mounted Data does not match the protected enrollment";
 			return {};
 		}
-		return StartupImage{std::move(_sealedExecutable), std::move(visible), std::move(_requirement),
+		Descriptor mountNamespace(open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC));
+		if (!mountNamespace) {
+			error = "cannot pin the enrolled mount namespace";
+			return {};
+		}
+		return StartupImage{std::move(_sealedExecutable), std::move(visible), std::move(mountNamespace), std::move(_requirement),
 			_enrollment.sliceOffset, std::move(_enrollment.identifier), _enrollment.uid, _enrollment.gid,
 			_enrollment.guestUid};
 	}

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <darlingserver/server.hpp>
+#include <darlingserver/container-first-checkin.hpp>
 #include <sys/socket.h>
 #include <stdexcept>
 #include <errno.h>
@@ -638,9 +639,13 @@ struct DTapeHooks {
 // set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
 static thread_local bool runningInline = false;
 
-DarlingServer::Server::Server(std::string prefix):
+DarlingServer::Server::Server(std::string prefix): Server(std::move(prefix), nullptr) {}
+
+DarlingServer::Server::Server(std::string prefix,
+		std::unique_ptr<ContainerEnrollment::FirstCheckin> startupCheckin):
 	_prefix(prefix),
 	_socketPath(_prefix + "/.darlingserver.sock"),
+	_startupCheckin(std::move(startupCheckin)),
 	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
 {
 	sharedInstancePointer = this;
@@ -721,6 +726,39 @@ DarlingServer::Server::Server(std::string prefix):
 		throw std::system_error(errno, std::generic_category(), "Failed to add timer descriptor to epoll context");
 	}
 };
+
+bool DarlingServer::Server::acceptsStartupMessage(Message& message) const {
+	if (!_startupCheckin) {
+		return true;
+	}
+	if (message.data().size() < sizeof(dserver_rpc_callhdr_t)) {
+		return false;
+	}
+	const auto* header = reinterpret_cast<const dserver_rpc_callhdr_t*>(message.data().data());
+	bool initial = false;
+	if (header->number == dserver_callnum_checkin) {
+		if (message.data().size() != sizeof(dserver_rpc_call_checkin_t) || !message.descriptors().empty()) {
+			return false;
+		}
+		const auto& body = reinterpret_cast<const dserver_rpc_call_checkin_t*>(header)->body;
+		if (body.lifetime_listener_pipe != -1) {
+			return false;
+		}
+		initial = *reinterpret_cast<const unsigned char*>(&body.is_fork) == 0 && body.parent_pid == 0;
+	}
+	return _startupCheckin->accepts(message.pid(), message.uid(), message.gid(), initial,
+		header->pid, header->tid, header->architecture);
+}
+
+bool DarlingServer::Server::acceptsStartupProcess(const Process& process) const {
+	return !_startupCheckin || _startupCheckin->acceptsProcess(process.id(), process.eternalID());
+}
+
+bool DarlingServer::Server::bindStartupCheckin(Process& process) {
+	return !_startupCheckin || _startupCheckin->bind(process.id(), process.eternalID(), [&process](const auto& startup) {
+		return process.bindStartupExecutable(startup.executable(), startup.sliceOffset(), startup.launchRequirement());
+	});
+}
 
 DarlingServer::Server::~Server() {
 	close(_epollFD);

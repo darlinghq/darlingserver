@@ -89,6 +89,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		throw std::runtime_error("System-reported message UID != darlingserver UID");
 	}
 
+	if (!Server::sharedInstance().acceptsStartupMessage(requestMessage)) {
+		return nullptr;
+	}
+
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
 		// now let's lookup (and possibly create) the process and thread making this call
 		process = processRegistry().registerIfAbsent(header->pid, [&]() {
@@ -130,6 +134,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		// checked before thread registration so a rejected message cannot change a thread's reply address
 		if (process->id() != requestMessage.pid()) {
 			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
+		}
+
+		if (!Server::sharedInstance().acceptsStartupProcess(*process)) {
+			return nullptr;
 		}
 
 		thread = threadRegistry().registerIfAbsent(header->tid, [&]() {
@@ -453,6 +461,10 @@ void DarlingServer::Call::Checkin::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
+			if (!Server::sharedInstance().bindStartupCheckin(*process)) {
+				_sendReply(-EPERM);
+				return;
+			}
 			// the process needs to know when the checkin occurs, in case it has a pending replacement
 			// and also to notify its parent about when the fork is complete
 			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
@@ -2654,6 +2666,11 @@ void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
 	auto [generation, bytes] = process->imageLaunchRequirement();
 	if (bytes.empty()) {
 		_sendReply(-EINVAL, 0);
+		return;
+	}
+
+	if (!process->acceptsStartupExecutable(_body.image, _body.image_offset)) {
+		_sendReply(-EPERM, 0);
 		return;
 	}
 

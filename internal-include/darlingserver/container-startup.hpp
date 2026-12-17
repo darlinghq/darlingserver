@@ -7,15 +7,33 @@
 #include <vector>
 
 namespace DarlingServer::ContainerEnrollment {
-	struct StartupImage {
-		Descriptor executable;
-		Descriptor data;
-		std::vector<uint8_t> launchRequirement;
-		uint64_t sliceOffset;
-		std::string identifier;
-		uid_t uid;
-		gid_t gid;
-		uid_t guestUid;
+	class StartupImage {
+		friend class Startup;
+		friend class FirstCheckin;
+
+		Descriptor _executable;
+		Descriptor _data;
+		Descriptor _mountNamespace;
+		std::vector<uint8_t> _launchRequirement;
+		uint64_t _sliceOffset;
+		std::string _identifier;
+		uid_t _uid;
+		gid_t _gid;
+		uid_t _guestUid;
+
+		StartupImage(Descriptor executable, Descriptor data, Descriptor mountNamespace,
+			std::vector<uint8_t> launchRequirement, uint64_t sliceOffset, std::string identifier,
+			uid_t uid, gid_t gid, uid_t guestUid);
+
+	public:
+		int executable() const { return _executable.get(); }
+		int data() const { return _data.get(); }
+		const std::vector<uint8_t>& launchRequirement() const { return _launchRequirement; }
+		uint64_t sliceOffset() const { return _sliceOffset; }
+		const std::string& identifier() const { return _identifier; }
+		uid_t hostUid() const { return _uid; }
+		gid_t hostGid() const { return _gid; }
+		uid_t guestUid() const { return _guestUid; }
 	};
 
 	class Startup {

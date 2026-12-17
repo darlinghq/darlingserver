@@ -2,10 +2,16 @@
 #include <darlingserver/code-signing.hpp>
 #include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/container-startup.hpp>
+#include <darlingserver/container-first-checkin.hpp>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
+#include <grp.h>
+#include <sched.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -82,9 +88,118 @@ static void checkLaunchImage(const CodeSigning::Image& signature, int authorized
 		"protect the original executable snapshot independently of reject paths");
 }
 
+struct ParkedChild {
+	const char* guestRoot;
+	int supervisor;
+	int worker;
+	uid_t uid;
+	gid_t gid;
+};
+
+static int parkBootstrap(void* pointer) {
+	auto& child = *static_cast<ParkedChild*>(pointer);
+	close(child.supervisor);
+	char start = 0;
+	if (read(child.worker, &start, 1) != 1 || start != 'b' || chroot(child.guestRoot) != 0
+			|| chdir("/") != 0 || setgroups(0, nullptr) != 0 || setresgid(child.gid, child.gid, child.gid) != 0
+			|| setresuid(child.uid, child.uid, child.uid) != 0 || prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0) {
+		return 1;
+	}
+	char ready = 'r';
+	if (write(child.worker, &ready, 1) != 1 || read(child.worker, &start, 1) != 1) {
+		return 1;
+	}
+	return start == 'q' ? 0 : 1;
+}
+
+static void checkFirstCheckin(const fs::path& guestRoot, ContainerEnrollment::StartupImage& receipt) {
+	using namespace ContainerEnrollment;
+	int sockets[2];
+	int on = 1;
+	timeval limit{5, 0};
+	check(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sockets) == 0
+		&& setsockopt(sockets[0], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0
+		&& setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0,
+		"open kernel credential socket");
+	Descriptor server(sockets[0]), worker(sockets[1]);
+	Descriptor root(open(guestRoot.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+	ParkedChild child{guestRoot.c_str(), server.get(), worker.get(), receipt.hostUid(), receipt.hostGid()};
+	std::vector<char> stack(1024 * 1024);
+	pid_t pid = clone(parkBootstrap, stack.data() + stack.size(), CLONE_NEWPID | SIGCHLD, &child);
+	check(pid > 0, "park the exact supervisor child in a new PID namespace");
+	worker = Descriptor();
+
+	// The production loader selects the architecture before release. This
+	// kernel-credential fixture exchanges a single byte and runs no Mach-O.
+	constexpr uint32_t architecture = 2;
+	std::string error;
+	check(!FirstCheckin::arm(std::move(receipt), pid, architecture, root.get(), error),
+		"reject a parked child still inheriting the host kernel root");
+	check(write(server.get(), "b", 1) == 1, "allow the worker to enter its restricted root");
+
+	char payload;
+	iovec iov{&payload, sizeof(payload)};
+	alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))] = {};
+	msghdr packet = {};
+	packet.msg_iov = &iov;
+	packet.msg_iovlen = 1;
+	packet.msg_control = control;
+	packet.msg_controllen = sizeof(control);
+	check(recvmsg(server.get(), &packet, 0) == 1 && payload == 'r', "receive bootstrap ready from the switched child");
+	auto* message = CMSG_FIRSTHDR(&packet);
+	check(message && message->cmsg_level == SOL_SOCKET && message->cmsg_type == SCM_CREDENTIALS
+		&& message->cmsg_len == CMSG_LEN(sizeof(ucred)), "authenticate exact Linux socket credentials");
+	ucred actual;
+	std::memcpy(&actual, CMSG_DATA(message), sizeof(actual));
+	check(actual.pid == pid && actual.uid == receipt.hostUid() && actual.gid == receipt.hostGid(),
+		"live bootstrap credentials match its distinct assigned ownership");
+
+	fs::create_directories(guestRoot / "Volumes" / "SystemRoot");
+	check(!FirstCheckin::arm(std::move(receipt), pid, architecture, root.get(), error), "reject an inherited SystemRoot entry");
+	fs::remove_all(guestRoot / "Volumes");
+	fs::create_directories(guestRoot / "usr" / "libexec");
+	std::ofstream(guestRoot / "usr" / "libexec" / "shellspawn") << "test marker";
+	check(!FirstCheckin::arm(std::move(receipt), pid, architecture, root.get(), error), "reject inherited unrestricted shellspawn");
+	fs::remove_all(guestRoot / "usr");
+
+	struct stat approved;
+	check(fstat(receipt.executable(), &approved) == 0, "capture supervisor's exact sealed descriptor");
+	auto requirement = receipt.launchRequirement();
+	auto gate = FirstCheckin::arm(std::move(receipt), pid, architecture, root.get(), error);
+	check(gate != nullptr, "arm one live child inside the actual enrolled guest root");
+	check(!gate->accepts(actual.pid, actual.uid, actual.gid, false, 1, 1, architecture),
+		"reject ordinary or descriptor-bearing check-in before binding");
+	check(!gate->accepts(getpid(), actual.uid, actual.gid, true, 1, 1, architecture)
+		&& !gate->accepts(actual.pid, actual.uid, actual.gid, true, 1, 2, architecture)
+		&& !gate->accepts(actual.pid, actual.uid, actual.gid, true, 1, 1, architecture + 1),
+		"reject substituted kernel PID, guest main thread or loader architecture");
+	check(gate->accepts(actual.pid, actual.uid, actual.gid, true, 1, 1, architecture),
+		"accept the credentialed first main-thread check-in");
+	unsigned installs = 0;
+	auto install = [&](const StartupImage& initial) {
+		++installs;
+		struct stat fixed;
+		return fstat(initial.executable(), &fixed) == 0
+			&& approved.st_dev == fixed.st_dev && approved.st_ino == fixed.st_ino
+			&& initial.launchRequirement() == requirement;
+	};
+	check(gate->bind(actual.pid, 17, install) && gate->bind(actual.pid, 17, install) && installs == 1,
+		"bind only once to the fixed, sealed supervised executable descriptor");
+	check(gate->acceptsProcess(actual.pid, 17) && !gate->acceptsProcess(actual.pid, 18)
+		&& !gate->bind(actual.pid, 18, install) && installs == 1,
+		"refuse a replacement process registry identity for the same kernel peer");
+	check(write(server.get(), "q", 1) == 1, "release the owned test worker");
+	int status;
+	check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"wait for the owned test worker");
+	check(!gate->accepts(actual.pid, actual.uid, actual.gid, true, 1, 1, architecture),
+		"refuse stale identity after the pidfd reports exit");
+}
+
 static void checkStartupMount(const fs::path& root, const std::string& identifier) {
 	using namespace ContainerEnrollment;
-	auto anchor = root / "startup";
+	auto guestRoot = root / "startup";
+	auto anchor = guestRoot / "private/var/db/darling/container-data";
 	fs::create_directories(anchor / "Data");
 	check(chmod((anchor / "Data").c_str(), 0700) == 0, "protect startup mount placeholder");
 	pid_t child = fork();
@@ -103,13 +218,14 @@ static void checkStartupMount(const fs::path& root, const std::string& identifie
 		if (!receipt) {
 			std::cerr << error << '\n';
 		}
-		check(receipt && receipt->executable && receipt->data && receipt->uid == 61010 && receipt->guestUid == 501,
+		check(receipt && receipt->executable() >= 0 && receipt->data() >= 0 && receipt->hostUid() == 61010 && receipt->guestUid() == 501,
 			"produce verified startup receipt only after the actual Data mount");
 		CodeSigning::Image exact;
-		check(CodeSigning::verifyLaunchImage(receipt->executable.get(), receipt->sliceOffset,
-			{receipt->launchRequirement.data(), receipt->launchRequirement.size()}, {}, exact) == 0,
+		check(CodeSigning::verifyLaunchImage(receipt->executable(), receipt->sliceOffset(),
+			{receipt->launchRequirement().data(), receipt->launchRequirement().size()}, {}, exact) == 0,
 			"the receipt retains the exact executable and real process launch requirement");
 		check(!startup->complete(anchorFd.get(), error), "consume startup receipt only once");
+		checkFirstCheckin(guestRoot, *receipt);
 		std::cout.flush();
 		_exit(0);
 	}
