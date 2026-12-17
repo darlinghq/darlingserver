@@ -14,6 +14,8 @@ namespace DarlingServer::ContainerEnrollment {
 		Descriptor _executable;
 		Descriptor _data;
 		Descriptor _mountNamespace;
+		Descriptor _bundle;
+		std::string _executablePath;
 		std::vector<uint8_t> _launchRequirement;
 		uint64_t _sliceOffset;
 		std::string _identifier;
@@ -21,13 +23,16 @@ namespace DarlingServer::ContainerEnrollment {
 		gid_t _gid;
 		uid_t _guestUid;
 
-		StartupImage(Descriptor executable, Descriptor data, Descriptor mountNamespace,
+		StartupImage(Descriptor executable, Descriptor data, Descriptor mountNamespace, Descriptor bundle,
+			std::string executablePath,
 			std::vector<uint8_t> launchRequirement, uint64_t sliceOffset, std::string identifier,
 			uid_t uid, gid_t gid, uid_t guestUid);
 
 	public:
 		int executable() const { return _executable.get(); }
 		int data() const { return _data.get(); }
+		int bundle() const { return _bundle.get(); }
+		const std::string& executablePath() const { return _executablePath; }
 		const std::vector<uint8_t>& launchRequirement() const { return _launchRequirement; }
 		uint64_t sliceOffset() const { return _sliceOffset; }
 		const std::string& identifier() const { return _identifier; }

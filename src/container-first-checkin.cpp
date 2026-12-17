@@ -113,6 +113,11 @@ namespace DarlingServer::ContainerEnrollment {
 		return std::unique_ptr<FirstCheckin>(new FirstCheckin(std::move(startup), pid, architecture, std::move(pidfd), std::move(root)));
 	}
 
+	bool FirstCheckin::readyFor(pid_t peerPid) const {
+		std::lock_guard lock(_mutex);
+		return peerPid == _pid && !_boundProcess && live();
+	}
+
 	bool FirstCheckin::accepts(pid_t peerPid, uid_t peerUid, gid_t peerGid, bool initialCheckin,
 			pid_t guestPid, pid_t guestTid, uint32_t architecture) const {
 		std::lock_guard lock(_mutex);

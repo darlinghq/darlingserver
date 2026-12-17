@@ -33,10 +33,14 @@ namespace DarlingServer::ContainerEnrollment {
 		Descriptor bundle;
 		Descriptor executable;
 		Descriptor data;
+		std::string executablePath = {};
 	};
 
 	// Only call this from the host authority. Paths below the registry are opened
 	// by descriptor. The returned descriptors confer no launch or broker grant.
+	// Opens a deliberately assembled runtime under the same protected root
+	// as the enrollment. It has no application-controlled path parameters.
+	Descriptor openRuntime(const std::string& root, const std::string& identifier);
 	std::optional<Record> read(const std::string& root, const std::string& identifier, std::string& error);
 }
 

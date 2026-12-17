@@ -56,6 +56,10 @@
 #include <darlingserver/run-mode.hpp>
 #include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/container-startup.hpp>
+#include <darlingserver/container-bootstrap-child.hpp>
+#include <darlingserver/container-first-checkin.hpp>
+#include <linux/openat2.h>
+#include <sys/file.h>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -1190,7 +1194,146 @@ static int prepareContainerStartup(const char* name) {
 	return 0;
 }
 
+// Only used in a kernel root composed by the host administrator. No
+// guest-controlled path is accepted during the privileged mount phase.
+static DarlingServer::ContainerEnrollment::Descriptor openIsolatedDirectory(int root, const char* path) {
+	using DarlingServer::ContainerEnrollment::Descriptor;
+	struct open_how how = {};
+	how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+	Descriptor fd(static_cast<int>(syscall(SYS_openat2, root, path, &how, sizeof(how))));
+	struct stat st;
+	if (!fd || fstat(fd.get(), &st) != 0 || st.st_uid != 0 || (st.st_mode & 0022)) {
+		return Descriptor();
+	}
+	return fd;
+}
+
+static int startContainerEnrollment(const char* name) {
+	using namespace DarlingServer;
+	using namespace DarlingServer::ContainerEnrollment;
+	if (getuid() != 0 || geteuid() != 0 || getgid() != 0 || getegid() != 0) {
+		fputs("container startup requires the host administrator\n", stderr);
+		return 1;
+	}
+
+	sanitizeProcessState(-1);
+	clearenv();
+	std::string error;
+	auto fail = [](const std::string& reason) {
+		fprintf(stderr, "container startup refused: %s\n", reason.c_str());
+		return 1;
+	};
+	const char* registry = "/etc/darling/container-enrollments";
+	auto enrollment = read(registry, name, error);
+	if (!enrollment) {
+		return fail(error);
+	}
+	const uid_t uid = enrollment->uid;
+	const gid_t gid = enrollment->gid;
+	runMode = RunMode::detect(uid, gid);
+	std::string libexec;
+	if (runMode != RunMode::Mode::Root || !RunMode::resolveLibexecPath(runMode, nullptr, libexec, error)) {
+		return fail("isolated startup requires the host root mode and installed system image");
+	}
+	Config::setLibexecPath(libexec);
+
+	// Serialize runs of the same installed runtime. Different records have
+	// disjoint credentials checked by the root-owned enrollment reader.
+	auto runtimeLock = openRuntime(registry, name);
+	if (!runtimeLock || flock(runtimeLock.get(), LOCK_EX | LOCK_NB) != 0) {
+		return fail("the administrator's restricted runtime is unavailable or already in use");
+	}
+	auto startup = Startup::prepare(std::move(*enrollment), error);
+	if (!startup) {
+		return fail(error);
+	}
+	auto root = openRuntime(registry, name);
+	struct stat oldRoot, currentRoot;
+	if (!root || fstat(runtimeLock.get(), &oldRoot) != 0 || fstat(root.get(), &currentRoot) != 0
+			|| oldRoot.st_dev != currentRoot.st_dev || oldRoot.st_ino != currentRoot.st_ino) {
+		return fail("the restricted runtime changed during startup");
+	}
+	auto dataAnchor = openIsolatedDirectory(root.get(), "private/var/db/darling/container-data");
+	const char* runtimePath = "private/var/run/darling-container";
+	auto socketAnchor = openIsolatedDirectory(root.get(), runtimePath);
+	if (!dataAnchor || !socketAnchor) {
+		return fail("the restricted runtime needs protected Data and socket mountpoints");
+	}
+	auto receipt = startup->complete(dataAnchor.get(), error);
+	if (!receipt) {
+		return fail(error);
+	}
+	const std::string options = "mode=0700,uid=" + std::to_string(uid) + ",gid=" + std::to_string(gid) + ",size=64k";
+	if (mount("tmpfs", procFdPath(socketAnchor.get()).c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+			options.c_str()) != 0) {
+		return fail("cannot mount the private bootstrap socket directory");
+	}
+	FD socketDirectory(openat(root.get(), runtimePath, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	struct stat socketStat;
+	if (!socketDirectory || fstat(socketDirectory.fd(), &socketStat) != 0
+			|| socketStat.st_uid != uid || socketStat.st_gid != gid || (socketStat.st_mode & 07777) != 0700) {
+		return fail("the bootstrap socket directory is not private to the assigned host identity");
+	}
+
+	auto child = BootstrapChild::park(*receipt, root.get(), error);
+	if (!child) {
+		return fail(error);
+	}
+#if defined(__x86_64__)
+	const auto native = dserver_rpc_architecture_x86_64;
+#elif defined(__aarch64__)
+	const auto native = dserver_rpc_architecture_arm64;
+#else
+	return fail("isolated startup requires a native 64-bit loader");
+#endif
+	auto gate = FirstCheckin::arm(std::move(*receipt), child->pid(), native, root.get(), error);
+	if (!gate) {
+		return fail(error);
+	}
+	auto watched = std::make_shared<FD>(static_cast<int>(syscall(SYS_pidfd_open, child->pid(), 0)));
+	if (!(*watched)) {
+		return fail("cannot monitor the enrolled bootstrap child");
+	}
+
+	if (setgroups(0, nullptr) != 0) {
+		return fail("cannot clear the supervisor's supplementary groups");
+	}
+	perma_drop_privileges(uid, gid);
+	DarlingServer::Message::initializeServerCredentials();
+	signal(SIGPIPE, SIG_IGN);
+	auto prefix = std::string(registry) + "/runtime/" + name;
+	try {
+		auto server = std::make_unique<Server>(prefix, std::move(gate), std::move(socketDirectory));
+		const pid_t pid = child->pid();
+		auto monitor = std::make_shared<Monitor>(watched, Monitor::Event::Readable | Monitor::Event::HangUp,
+			false, false, [pid](std::shared_ptr<Monitor>, Monitor::Event) {
+				int status;
+				pid_t result;
+				do {
+					result = waitpid(pid, &status, 0);
+				} while (result < 0 && errno == EINTR);
+				exit(result != pid ? 1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+			});
+		server->addMonitor(monitor);
+		if (!server->releaseStartupChild(*child, error)) {
+			return fail(error);
+		}
+		server->start();
+	} catch (const std::exception&) {
+		return fail("could not initialize the enrolled container server");
+	}
+	return 1;
+}
+
 int main(int argc, char** argv) {
+	if (argc >= 2 && strcmp(argv[1], "--start-container-enrollment") == 0) {
+		if (argc != 3) {
+			fputs("usage: darlingserver --start-container-enrollment RECORD\n", stderr);
+			return 1;
+		}
+		return startContainerEnrollment(argv[2]);
+	}
 	if (argc >= 2 && strcmp(argv[1], "--prepare-container-enrollment") == 0) {
 		if (argc != 3) {
 			fputs("usage: darlingserver --prepare-container-enrollment RECORD\n", stderr);

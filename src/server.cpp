@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <darlingserver/server.hpp>
 #include <darlingserver/container-first-checkin.hpp>
+#include <darlingserver/container-bootstrap-child.hpp>
 #include <sys/socket.h>
 #include <stdexcept>
 #include <errno.h>
@@ -639,12 +640,14 @@ struct DTapeHooks {
 // set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
 static thread_local bool runningInline = false;
 
-DarlingServer::Server::Server(std::string prefix): Server(std::move(prefix), nullptr) {}
+DarlingServer::Server::Server(std::string prefix): Server(std::move(prefix), nullptr, FD()) {}
 
 DarlingServer::Server::Server(std::string prefix,
-		std::unique_ptr<ContainerEnrollment::FirstCheckin> startupCheckin):
+		std::unique_ptr<ContainerEnrollment::FirstCheckin> startupCheckin, FD privateSocketDirectory):
 	_prefix(prefix),
-	_socketPath(_prefix + "/.darlingserver.sock"),
+	_privateSocketDirectory(std::move(privateSocketDirectory)),
+	_socketPath(_privateSocketDirectory ? "/proc/self/fd/" + std::to_string(_privateSocketDirectory.fd()) + "/server.sock"
+		: _prefix + "/.darlingserver.sock"),
 	_startupCheckin(std::move(startupCheckin)),
 	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
 {
@@ -726,6 +729,14 @@ DarlingServer::Server::Server(std::string prefix,
 		throw std::system_error(errno, std::generic_category(), "Failed to add timer descriptor to epoll context");
 	}
 };
+
+bool DarlingServer::Server::releaseStartupChild(ContainerEnrollment::BootstrapChild& child, std::string& error) {
+	if (!_startupCheckin || !_privateSocketDirectory) {
+		error = "the server has no authority for an isolated bootstrap";
+		return false;
+	}
+	return child.release(*_startupCheckin, error);
+}
 
 bool DarlingServer::Server::acceptsStartupMessage(Message& message) const {
 	if (!_startupCheckin) {

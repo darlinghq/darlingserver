@@ -27,6 +27,8 @@ namespace DarlingServer::ContainerEnrollment {
 		static std::unique_ptr<FirstCheckin> arm(StartupImage&& startup, pid_t pid, uint32_t architecture,
 			int guestRoot, std::string& error);
 
+		bool readyFor(pid_t peerPid) const;
+
 		bool accepts(pid_t peerPid, uid_t peerUid, gid_t peerGid, bool initialCheckin,
 			pid_t guestPid, pid_t guestTid, uint32_t architecture) const;
 

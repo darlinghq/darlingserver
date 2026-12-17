@@ -3,6 +3,7 @@
 #include <darlingserver/container-enrollment.hpp>
 #include <darlingserver/container-startup.hpp>
 #include <darlingserver/container-first-checkin.hpp>
+#include <darlingserver/container-bootstrap-child.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include <grp.h>
 #include <sched.h>
 #include <sys/prctl.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <filesystem>
 #include <fstream>
@@ -237,9 +239,61 @@ static void checkStartupMount(const fs::path& root, const std::string& identifie
 		"private startup mount did not propagate to the supervisor");
 }
 
+static void checkBootstrapWorker(const fs::path& root, const std::string& identifier, const char* fixture) {
+	using namespace ContainerEnrollment;
+	auto guest = root / "boot-runtime";
+	auto anchor = guest / "private/var/db/darling/container-data";
+	auto app = guest / "Applications/Enrolled.app";
+	auto loader = guest / "usr/libexec/darling/mldr";
+	auto marker = root / "data" / identifier / "marker";
+	fs::create_directories(anchor / "Data");
+	fs::create_directories(app);
+	fs::create_directories(loader.parent_path());
+	fs::create_directories(guest / "proc");
+	check(chmod((anchor / "Data").c_str(), 0700) == 0, "protect owned bootstrap Data placeholder");
+	fs::copy_file(fixture, loader);
+	check(chmod(loader.c_str(), 0755) == 0, "install the owned bootstrap ELF fixture");
+	write(marker, "owned-data");
+	check(chown(marker.c_str(), 61010, 61011) == 0 && chmod(marker.c_str(), 0600) == 0,
+		"put a real marker in the enrolled Data");
+	pid_t child = fork();
+	check(child >= 0, "fork the administrator bootstrap supervisor fixture");
+	if (child == 0) {
+		std::string error;
+		auto enrollment = read(root, identifier, error);
+		check(enrollment.has_value(), "read the bootstrap enrollment");
+		auto start = Startup::prepare(std::move(*enrollment), error);
+		check(start.has_value(), "prepare the sealed bootstrap image");
+		Descriptor anchorFd(open(anchor.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+		auto receipt = start->complete(anchorFd.get(), error);
+		check(receipt.has_value(), "attach private Data before real loader handoff");
+		Descriptor guestFd(open(guest.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+		check(!BootstrapChild::park(*receipt, guestFd.get(), error), "reject an unrelated bundled application inode");
+		auto bundle = root / "apps" / (identifier + ".app");
+		check(mount(bundle.c_str(), app.c_str(), nullptr, MS_BIND, nullptr) == 0,
+			"put the approved bundle in the fixture runtime");
+		auto bootstrap = BootstrapChild::park(*receipt, guestFd.get(), error);
+		if (!bootstrap) {
+			std::cerr << error << '\n';
+		}
+		check(bootstrap.has_value(), "park the restricted real bootstrap child");
+		auto gate = FirstCheckin::arm(std::move(*receipt), bootstrap->pid(), 2, guestFd.get(), error);
+		check(gate != nullptr, "arm bootstrap child before its ELF exec");
+		check(bootstrap->release(*gate, error), "release only the armed restricted bootstrap");
+		int status;
+		check(waitpid(bootstrap->pid(), &status, 0) == bootstrap->pid() && WIFEXITED(status) && WEXITSTATUS(status) == 37,
+			"ELF bootstrap observed only the fixed verified fd, protected Data, and scoped procfs");
+		std::cout.flush();
+		_exit(0);
+	}
+	int status;
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"administrator bootstrap supervisor completed");
+}
+
 int main(int argc, char** argv) {
 	if (argc != 4 && argc != 5) {
-		std::cerr << "usage: container-enrollment-test ROOT SIGNED-OWNER SIGNED-ALTERNATE [single-mapped-uid]\n";
+		std::cerr << "usage: container-enrollment-test ROOT SIGNED-OWNER SIGNED-ALTERNATE [single-mapped-uid|OWNED-LOADER-FIXTURE]\n";
 		return 2;
 	}
 	fs::path root(argv[1]);
@@ -383,6 +437,9 @@ int main(int argc, char** argv) {
 		&& held.st_ino == expected.st_ino && held.st_dev == expected.st_dev, "return same verified executable descriptor");
 	check(fstat(result->data.get(), &held) == 0 && held.st_uid == result->uid, "return exact owned Data descriptor");
 	checkStartupMount(root, identifier);
+	if (argc == 5) {
+		checkBootstrapWorker(root, identifier, argv[4]);
+	}
 	fs::rename(executable, root / "old-image");
 	fs::copy_file(argv[3], executable);
 	check(chmod(executable.c_str(), 0755) == 0, "protect alternate Mach-O");

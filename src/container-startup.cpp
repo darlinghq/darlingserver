@@ -77,10 +77,12 @@ namespace DarlingServer::ContainerEnrollment {
 		return true;
 	}
 
-	StartupImage::StartupImage(Descriptor executable, Descriptor data, Descriptor mountNamespace,
+	StartupImage::StartupImage(Descriptor executable, Descriptor data, Descriptor mountNamespace, Descriptor bundle,
+			std::string executablePath,
 			std::vector<uint8_t> launchRequirement, uint64_t sliceOffset, std::string identifier,
 			uid_t uid, gid_t gid, uid_t guestUid):
 		_executable(std::move(executable)), _data(std::move(data)), _mountNamespace(std::move(mountNamespace)),
+		_bundle(std::move(bundle)), _executablePath(std::move(executablePath)),
 		_launchRequirement(std::move(launchRequirement)), _sliceOffset(sliceOffset), _identifier(std::move(identifier)),
 		_uid(uid), _gid(gid), _guestUid(guestUid) {}
 
@@ -123,7 +125,7 @@ namespace DarlingServer::ContainerEnrollment {
 			error = "cannot pin the enrolled mount namespace";
 			return {};
 		}
-		return StartupImage{std::move(_sealedExecutable), std::move(visible), std::move(mountNamespace), std::move(_requirement),
+		return StartupImage{std::move(_sealedExecutable), std::move(visible), std::move(mountNamespace), std::move(_enrollment.bundle), std::move(_enrollment.executablePath), std::move(_requirement),
 			_enrollment.sliceOffset, std::move(_enrollment.identifier), _enrollment.uid, _enrollment.gid,
 			_enrollment.guestUid};
 	}

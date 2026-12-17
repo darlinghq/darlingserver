@@ -147,6 +147,7 @@ add_executable(darlingserver
 	src/container-data-mount.cpp
 	src/container-startup.cpp
 	src/container-first-checkin.cpp
+	src/container-bootstrap-child.cpp
 	src/prefix-setup.cpp
 	src/run-mode.cpp
 )

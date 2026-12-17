@@ -21,7 +21,7 @@ done
 "$cxx" -std=c++17 -Wall -Wextra -Werror "${common[@]}" "${inc[@]}" -I"$src/internal-include" \
     "$src/tests/host/container_enrollment_test.cpp" "$src/src/container-enrollment.cpp" "$src/src/code-signing.cpp" \
     "$src/src/container-startup.cpp" "$src/src/container-data-mount.cpp" "$src/src/container-first-checkin.cpp" \
-    "$work/"*.o -lcrypto "${xml_libs[@]}" -o "$work/test"
+    "$src/src/container-bootstrap-child.cpp" "$work/"*.o -lcrypto "${xml_libs[@]}" -o "$work/test"
 
 case "$mode" in
     unprivileged)
@@ -32,14 +32,15 @@ case "$mode" in
         ASAN_OPTIONS=detect_leaks=0 unshare --user --map-root-user --mount             "$work/test" "$work/registry" "$owner" "$alternate" single-mapped-uid
         ;;
     privileged)
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -static "$src/tests/host/container_bootstrap_fixture.c" -o "$work/loader"
         # One fresh host-root directory, removed after the isolated test. The
         # fixture uses numeric ownership and does not create host accounts.
         sudo -n unshare --mount --pid --fork --mount-proc --propagation private             timeout --kill-after=5s 30s bash -c '
                 set -e
                 registry=$(mktemp -d /run/darling-enrollment.XXXXXX)
                 trap '\''rm -rf -- "$registry"'\'' EXIT
-                "$1" "$registry" "$2" "$3"
-            ' bash "$work/test" "$owner" "$alternate"
+                "$1" "$registry" "$2" "$3" "$4"
+            ' bash "$work/test" "$owner" "$alternate" "$work/loader"
         ;;
     *)
         exit 2

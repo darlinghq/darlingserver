@@ -32,7 +32,7 @@
 #include <darlingserver/monitor.hpp>
 
 namespace DarlingServer {
-	namespace ContainerEnrollment { class FirstCheckin; }
+	namespace ContainerEnrollment { class FirstCheckin; class BootstrapChild; }
 
 	// NOTE: server instances MUST be created with `new` rather than as a normal local/stack variable
 	class Server {
@@ -41,6 +41,7 @@ namespace DarlingServer {
 	private:
 		int _listenerSocket;
 		std::string _prefix;
+		FD _privateSocketDirectory;
 		std::string _socketPath;
 		std::unique_ptr<ContainerEnrollment::FirstCheckin> _startupCheckin;
 		int _epollFD;
@@ -81,7 +82,9 @@ namespace DarlingServer {
 
 	public:
 		Server(std::string prefix);
-		Server(std::string prefix, std::unique_ptr<ContainerEnrollment::FirstCheckin> startupCheckin);
+		Server(std::string prefix, std::unique_ptr<ContainerEnrollment::FirstCheckin> startupCheckin,
+			FD privateSocketDirectory);
+		bool releaseStartupChild(ContainerEnrollment::BootstrapChild& child, std::string& error);
 		bool acceptsStartupMessage(Message& message) const;
 		bool acceptsStartupProcess(const Process& process) const;
 		bool bindStartupCheckin(Process& process);
