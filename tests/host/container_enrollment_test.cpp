@@ -1,7 +1,9 @@
 /* Copyright (C) 2026 Lubos Dolezel */
 #include <darlingserver/code-signing.hpp>
 #include <darlingserver/container-enrollment.hpp>
+#include <darlingserver/container-startup.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <filesystem>
@@ -10,6 +12,7 @@
 #include <iostream>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -54,6 +57,70 @@ static void reject(const fs::path& root, const std::string& identifier, const ch
 	check(!result && error == expected, expected);
 }
 
+static void checkLaunchImage(const CodeSigning::Image& signature, int authorized, const char* replacement) {
+	using namespace ContainerEnrollment;
+	Record identity{signature.state.identifier, 61010, 61011, 501, 0, {}, Descriptor(), Descriptor(), Descriptor()};
+	std::copy_n(signature.state.cdhash, identity.cdhash.size(), identity.cdhash.begin());
+	std::string error;
+	std::vector<uint8_t> rule;
+	check(!verifyStartupExecutable(identity, authorized, rule, error) && rule.empty(),
+		"reject an unsealed input when constructing the launch requirement");
+	auto snapshot = sealStartupExecutable(authorized, error);
+	check(snapshot && write(snapshot.get(), "x", 1) == -1 && errno == EPERM, "capture immutable executable bytes");
+	check(verifyStartupExecutable(identity, snapshot.get(), rule, error) && !rule.empty(),
+		"accept exact enrolled identifier and CDHash in the existing launch verifier");
+	auto originalRule = rule;
+	identity.identifier += ".different";
+	check(!verifyStartupExecutable(identity, snapshot.get(), rule, error) && rule.empty(),
+		"reject a different signing identifier despite identical bytes");
+	identity.identifier = signature.state.identifier;
+	Descriptor alternate(open(replacement, O_RDONLY | O_CLOEXEC));
+	auto alternateSnapshot = sealStartupExecutable(alternate.get(), error);
+	check(alternateSnapshot && !verifyStartupExecutable(identity, alternateSnapshot.get(), rule, error) && rule.empty(),
+		"deny a sealed different signature with the same signing identifier");
+	check(verifyStartupExecutable(identity, snapshot.get(), rule, error) && rule == originalRule,
+		"protect the original executable snapshot independently of reject paths");
+}
+
+static void checkStartupMount(const fs::path& root, const std::string& identifier) {
+	using namespace ContainerEnrollment;
+	auto anchor = root / "startup";
+	fs::create_directories(anchor / "Data");
+	check(chmod((anchor / "Data").c_str(), 0700) == 0, "protect startup mount placeholder");
+	pid_t child = fork();
+	check(child >= 0, "fork dedicated startup supervisor fixture");
+	if (child == 0) {
+		std::string error;
+		auto enrollment = read(root, identifier, error);
+		check(enrollment.has_value(), "read root enrollment in startup worker");
+		auto startup = Startup::prepare(std::move(*enrollment), error);
+		if (!startup) {
+			std::cerr << error << '\n';
+		}
+		check(startup.has_value(), "seal exact launch image and enter private mount namespace");
+		Descriptor anchorFd(open(anchor.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		auto receipt = startup->complete(anchorFd.get(), error);
+		if (!receipt) {
+			std::cerr << error << '\n';
+		}
+		check(receipt && receipt->executable && receipt->data && receipt->uid == 61010 && receipt->guestUid == 501,
+			"produce verified startup receipt only after the actual Data mount");
+		CodeSigning::Image exact;
+		check(CodeSigning::verifyLaunchImage(receipt->executable.get(), receipt->sliceOffset,
+			{receipt->launchRequirement.data(), receipt->launchRequirement.size()}, {}, exact) == 0,
+			"the receipt retains the exact executable and real process launch requirement");
+		check(!startup->complete(anchorFd.get(), error), "consume startup receipt only once");
+		std::cout.flush();
+		_exit(0);
+	}
+	int status;
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"isolated startup supervisor test completed");
+	struct stat placeholder;
+	check(stat((anchor / "Data").c_str(), &placeholder) == 0 && placeholder.st_uid == 0,
+		"private startup mount did not propagate to the supervisor");
+}
+
 int main(int argc, char** argv) {
 	if (argc != 4 && argc != 5) {
 		std::cerr << "usage: container-enrollment-test ROOT SIGNED-OWNER SIGNED-ALTERNATE [single-mapped-uid]\n";
@@ -66,6 +133,7 @@ int main(int argc, char** argv) {
 	check(owner.state.status == dserver_cs_status_valid, "verify signed source image with real checker");
 	std::string identifier(owner.state.identifier);
 	std::string hash = hexHash(owner.state.cdhash);
+	checkLaunchImage(owner, source.get(), argv[3]);
 
 	if (getuid() != 0) {
 		reject(root, identifier, "enrollment requires the host administrator and a valid record name");
@@ -198,6 +266,7 @@ int main(int argc, char** argv) {
 	check(fstat(result->executable.get(), &held) == 0 && stat(executable.c_str(), &expected) == 0
 		&& held.st_ino == expected.st_ino && held.st_dev == expected.st_dev, "return same verified executable descriptor");
 	check(fstat(result->data.get(), &held) == 0 && held.st_uid == result->uid, "return exact owned Data descriptor");
+	checkStartupMount(root, identifier);
 	fs::rename(executable, root / "old-image");
 	fs::copy_file(argv[3], executable);
 	check(chmod(executable.c_str(), 0755) == 0, "protect alternate Mach-O");

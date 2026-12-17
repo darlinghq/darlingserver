@@ -55,6 +55,7 @@
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
 #include <darlingserver/container-enrollment.hpp>
+#include <darlingserver/container-startup.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -1127,7 +1128,76 @@ static void handle_sigusr1(int signum) {
 };
 #endif
 
+// Runs in a one-shot administrator process. Ordinary startup does not
+// consume these preparations or accept an inherited launch receipt.
+static int prepareContainerStartup(const char* name) {
+	using namespace DarlingServer::ContainerEnrollment;
+	if (getuid() != 0 || geteuid() != 0) {
+		fputs("container startup requires the host administrator\n", stderr);
+		return 1;
+	}
+
+	sanitizeProcessState(-1);
+	clearenv();
+	std::string error;
+	auto enrollment = read("/etc/darling/container-enrollments", name, error);
+	if (!enrollment) {
+		fprintf(stderr, "container enrollment refused: %s\n", error.c_str());
+		return 1;
+	}
+	auto startup = Startup::prepare(std::move(*enrollment), error);
+	if (!startup) {
+		fprintf(stderr, "container startup refused: %s\n", error.c_str());
+		return 1;
+	}
+
+	// Compose a disposable mount anchor without the normal prefix, aliases
+	// or jobs. The real boot can use the same handoff at composed-prefix time.
+	char view[] = "/run/darling-enrollment-startup.XXXXXX";
+	if (!mkdtemp(view)) {
+		fputs("cannot create temporary container startup anchor\n", stderr);
+		return 1;
+	}
+	bool mounted = mount("tmpfs", view, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+		"mode=0711,size=64k") == 0;
+	bool verified = false;
+	if (mounted) {
+		Descriptor anchor(open(view, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+		if (anchor && mkdirat(anchor.get(), "Data", 0700) == 0) {
+			auto receipt = startup->complete(anchor.get(), error);
+			verified = receipt.has_value();
+			// The receipt is local to this process. No executable or Data
+			// descriptor escapes and no guest process has checked in.
+		} else {
+			error = "cannot create the protected Data mount placeholder";
+		}
+		if (umount2(view, MNT_DETACH) != 0) {
+			verified = false;
+			error = "cannot tear down the private startup mount";
+		}
+	} else {
+		error = "cannot compose the private startup mount";
+	}
+	if (rmdir(view) != 0) {
+		verified = false;
+		error = "cannot remove the temporary startup anchor";
+	}
+	if (!verified) {
+		fprintf(stderr, "container startup refused: %s\n", error.c_str());
+		return 1;
+	}
+	puts("container launch image and private Data view verified");
+	return 0;
+}
+
 int main(int argc, char** argv) {
+	if (argc >= 2 && strcmp(argv[1], "--prepare-container-enrollment") == 0) {
+		if (argc != 3) {
+			fputs("usage: darlingserver --prepare-container-enrollment RECORD\n", stderr);
+			return 1;
+		}
+		return prepareContainerStartup(argv[2]);
+	}
 	if (argc >= 2 && strcmp(argv[1], "--check-container-enrollment") == 0) {
 		if (argc != 3) {
 			fputs("usage: darlingserver --check-container-enrollment RECORD\n", stderr);

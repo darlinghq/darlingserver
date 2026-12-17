@@ -145,6 +145,7 @@ add_executable(darlingserver
 	src/trust-store.cpp
 	src/container-enrollment.cpp
 	src/container-data-mount.cpp
+	src/container-startup.cpp
 	src/prefix-setup.cpp
 	src/run-mode.cpp
 )

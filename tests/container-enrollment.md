@@ -41,3 +41,15 @@ tests/run-container-enrollment.sh ./owner ./alternate privileged
 ```
 
 The single-mapped-UID run checks path and code admission in a disposable local namespace. The privileged run uses its own mount and PID namespaces and a temporary directory under `/run`. It also checks successful registry loading with matching protected Data credentials, descriptor identity after replacement, and rejection of altered ownership or permissions. It uses reserved numeric identities for the test.
+
+## Preparing an isolated startup handoff
+
+The administrator can also verify the pre-ready handoff with the same existing record.
+
+```sh
+sudo darlingserver --prepare-container-enrollment org.example.app
+```
+
+This one-shot command accepts only the record identifier under the fixed host configuration directory. It clears inherited environment and extra descriptors before opening enrollment state. It copies the independently approved Mach-O to a sealed descriptor and checks the signing identifier and CDHash through Darlingserver's actual process launch verifier. No trust-store membership is added. Only after applying the real Data mount in the new private namespace does the internal handoff contain both the sealed executable and the checked Data descriptor. The command uses a disposable mount anchor, cleans it before returning, and emits no executable or Data descriptors. It starts no guest processes or ContainerManager service.
+
+The remaining production handoff consumes this object after the restricted guest tree has been composed. The administrator's supervisor must fork the one approved loader, own a live host process handle, and keep it blocked until the server has registered the enrollment for that process. The new server path must consume the requirement at the first matching credential-authenticated Checkin, before replying. The trusted loader must verify and map the same sealed executable descriptor. Guest-supplied launch requirements and identifiers must remain independent of this host authority. The isolated path must omit the unrestricted shellspawn job and host-root aliases. No ordinary startup code accepts a prepared enrollment or bypasses its current bootstrap.

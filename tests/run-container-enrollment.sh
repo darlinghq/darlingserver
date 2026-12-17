@@ -18,7 +18,10 @@ for unit in dc_codesign dc_entitlements; do
     "$cc" -std=gnu11 "${common[@]}" "${inc[@]}" "${xml_include[@]}" -c "$src/src/codesign/$unit.c" -o "$work/$unit.o"
 done
 "$cc" "${common[@]}" "${inc[@]}" -c "$src/duct-tape/src/csr.c" -o "$work/csr.o"
-"$cxx" -std=c++17 -Wall -Wextra -Werror "${common[@]}" "${inc[@]}" -I"$src/internal-include"     "$src/tests/host/container_enrollment_test.cpp" "$src/src/container-enrollment.cpp" "$src/src/code-signing.cpp"     "$work/"*.o -lcrypto "${xml_libs[@]}" -o "$work/test"
+"$cxx" -std=c++17 -Wall -Wextra -Werror "${common[@]}" "${inc[@]}" -I"$src/internal-include" \
+    "$src/tests/host/container_enrollment_test.cpp" "$src/src/container-enrollment.cpp" "$src/src/code-signing.cpp" \
+    "$src/src/container-startup.cpp" "$src/src/container-data-mount.cpp" \
+    "$work/"*.o -lcrypto "${xml_libs[@]}" -o "$work/test"
 
 case "$mode" in
     unprivileged)
