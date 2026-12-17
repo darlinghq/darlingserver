@@ -1048,6 +1048,22 @@ calls = [
 		('recipe', 'unsigned char*', 'uint64_t'),
 		('recipe_size', 'uint32_t*', 'uint64_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+
+	('spawn_ports_prepare', [
+		('names', 'const uint32_t*', 'uint64_t'),
+		('bootstrap_count', 'uint32_t'),
+		('registered_count', 'uint32_t'),
+	], [
+		('ticket', 'uint64_t'),
+	]),
+
+	('thread_set_voucher', [
+		('voucher_name', 'uint32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
+	('thread_set_requested_qos', [
+		('qos_tier', 'int32_t'),
+		('tier_importance', 'int32_t'),
+	], [], XNU_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 	('mach_msg_overwrite_aux', [
 		('msg', 'void*', 'uint64_t'),
 		('option', 'int32_t'),
@@ -1064,6 +1080,15 @@ calls = [
 		('rcv_vector', 'bool'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
+	# Main executable's Mach-O platform, as reported by proc_pidinfo.
+	('set_executable_platform', [
+		('platform', 'uint32_t'),
+	], []),
+
+	('get_executable_platform', [
+		('pid', 'int32_t'),
+		('platform', 'uint32_t*', 'uint64_t'),
+	], []),
 	('get_process_unique_identifiers', [
 		('pid', 'int32_t'),
 		('uuid', 'void*', 'uint64_t'),
@@ -1087,6 +1112,14 @@ calls = [
 		('darwin_errno', 'int32_t'),
 	]),
 
+	('spawn_ports_apply', [
+		('parent_tid', 'int32_t'),
+		('ticket', 'uint64_t'),
+	], []),
+
+	('spawn_ports_cancel', [
+		('ticket', 'uint64_t'),
+	], []),
 	# Instance reports carry the phase and workload complexity separately
 	# from the fixed ABI of the legacy work_interval_ctl notification.
 	('work_interval_instance', [
@@ -1118,31 +1151,61 @@ calls = [
 		('allowed', 'bool'),
 	]),
 
-	('dataless_exec_checkout', [
+	('spawn_exec_checkout', [
 		('exec_listener_pipe', '@fd'),
-		('allow', 'bool'),
+		('dataless_policy', 'int32_t'),
+		('ports_ticket', 'uint64_t'),
+		# A launch requirement for the new image (see launch-requirement.h), or size zero for none.
+		('requirement', 'void*', 'uint64_t'),
+		('requirement_size', 'uint64_t'),
 	], [
 		('generation', 'uint64_t'),
 	]),
 
-	('dataless_exec_cancel', [
+	('spawn_exec_cancel', [
 		('generation', 'uint64_t'),
 	], []),
 
-	('spawn_bootstrap_prepare', [
-		('ports', 'const uint32_t*', 'uint64_t'),
-		('count', 'uint32_t'),
-	], [
-		('ticket', 'uint64_t'),
-	]),
-
-	('spawn_bootstrap_apply', [
-		('parent_tid', 'int32_t'),
-		('ticket', 'uint64_t'),
+	# Record a signed manager's responsibility for its own child.
+	('set_process_responsibility', [
+		('pid', 'int32_t'),
+		('responsible_pid', 'int32_t'),
 	], []),
 
-	('spawn_bootstrap_cancel', [
-		('ticket', 'uint64_t'),
+	('get_process_responsibility', [
+		('pid', 'int32_t'),
+	], [
+		('responsible_pid', 'int32_t'),
+	]),
+
+	# Snapshot the signed image only if the PID's current task matches the audit-token version.
+	('cs_copy_entitlements_by_audit', [
+		('pid', 'int32_t'),
+		('pidversion', 'uint32_t'),
+		('der', 'bool'),
+		('buffer', 'void*', 'uint64_t'),
+		('buffer_size', 'uint64_t'),
+	], [
+		('length', 'uint64_t'),
+	]),
+
+	('cs_has_launch_requirement', [], [
+		('required', 'bool'),
+	]),
+
+	# Register the sealed executable snapshot after checking the requirement from checkout.
+	('cs_register_launch_image', [
+		('image', '@fd'),
+		('image_offset', 'uint64_t'),
+	], [
+		('flags', 'uint32_t'),
+	]),
+
+	# Checks a dyld cache signature without registering a Mach-O image.
+	('cs_verify_dyld_cache', [
+		('file', '@fd'),
+		('signature_offset', 'uint64_t'),
+		('signature_size', 'uint64_t'),
 	], []),
 ]
 

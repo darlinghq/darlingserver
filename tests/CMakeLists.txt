@@ -226,6 +226,17 @@ target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/
 dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc ${root}/src/utility.cpp)
 target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc" PROCESS_OWNS_LIFETIME_FD=1)
 
+add_custom_command(
+	OUTPUT ${gen}/process_memory.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/process_memory.inc
+		${host}/extract-static.sh ${root}/src/process.cpp DarlingServer::Process::_readOrWriteMemory DarlingServer::Process::readMemory DarlingServer::Process::writeMemory
+	DEPENDS ${host}/extract-static.sh ${root}/src/process.cpp
+	VERBATIM
+)
+dserver_host_test(process_memory_transfer SOURCES ${host}/process_memory_transfer_test.cpp ${gen}/process_memory.inc)
+target_compile_definitions(dserver_process_memory_transfer_test PRIVATE PROCESS_MEMORY_INC="${gen}/process_memory.inc")
+
 dserver_host_test(vchroot TEMP_DIR SOURCES ${host}/vchroot_test.cpp ${gen}/vchroot/process.inc ${gen}/vchroot/call.inc
 	${gen}/vchroot/destructor.inc ${gen}/vchroot/include/darlingserver/rpc.h)
 target_include_directories(dserver_vchroot_test BEFORE PRIVATE ${gen}/vchroot/include)
@@ -309,3 +320,7 @@ set_source_files_properties(${gen}/rpc/src/rpc.c PROPERTIES HEADER_FILE_ONLY TRU
 target_include_directories(dserver_rpc_reply_fd_test BEFORE PRIVATE ${gen}/rpc/include ${gen}/rpc/internal-include ${host})
 target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w)
 target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")
+
+dserver_host_test(rpc_ring SOURCES ${host}/rpc_ring_test.c ${root}/rpc/rpc-ring-memory.c)
+target_compile_options(dserver_rpc_ring_test PRIVATE -std=gnu11)
+set_tests_properties(darlingserver_rpc_ring PROPERTIES TIMEOUT 20)

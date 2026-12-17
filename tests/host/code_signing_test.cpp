@@ -22,6 +22,7 @@
 // signed by `codesign` on macOS, and malformed variants of them.
 // Usage: code_signing_test <fixture directory> <work directory> [<tool trust store> <tool public key>]
 #include <darlingserver/code-signing.hpp>
+#include <darlingserver/launch-requirement.h>
 #include <darlingserver/trust-store.hpp>
 #include <darlingserver/dc_codesign.h>
 #include <darlingserver/duct-tape/csr.h>
@@ -34,8 +35,11 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -321,6 +325,61 @@ static uint32_t readBE32(const uint8_t* p) {
 
 static void writeBE32(uint8_t* p, uint32_t value) {
 	p[0] = value >> 24; p[1] = value >> 16; p[2] = value >> 8; p[3] = value;
+}
+
+static void testDyldCacheSignature() {
+	auto data = readFile(fixtureDir + "/adhoc");
+	dc_cs_image image;
+	char error[256];
+	if (dc_cs_parse(data.data(), data.size(), &image, error, sizeof(error)) != 0) {
+		CHECK(false, "parse the ad-hoc fixture: " + std::string(error));
+		return;
+	}
+
+	const auto verify = [](const std::string& path, uint64_t offset, uint64_t size) {
+		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd < 0) {
+			return -errno;
+		}
+		int result = verifyDyldCache(fd, offset, size);
+		close(fd);
+		return result;
+	};
+	const auto offset = image.signature_offset;
+	const auto size = image.signature_size;
+	CHECK(verify(fixtureDir + "/adhoc", offset, size) == -ENOEXEC, "Mach-O uses the normal signature verifier");
+
+	memset(data.data(), 0, 56);
+	memcpy(data.data(), "dyld_v1   x86_64", 16);
+	for (size_t byte = 0; byte < sizeof(uint64_t); ++byte) {
+		data[40 + byte] = offset >> (8 * byte);
+		data[48 + byte] = static_cast<uint64_t>(size) >> (8 * byte);
+	}
+
+	// Replace the hash of the first page, which contains the new cache header.
+	for (uint32_t i = 0; i < image.codedirectory_count; ++i) {
+		const auto& cd = image.codedirectories[i];
+		const auto hashOffset = readBE32(cd.data + offsetof(CS_CodeDirectory, hashOffset));
+		const size_t pageSize = size_t(1) << cd.data[offsetof(CS_CodeDirectory, pageSize)];
+		const size_t pageLength = std::min<uint64_t>(pageSize, image.code_limit);
+		auto hash = data.data() + (cd.data - data.data()) + hashOffset;
+		size_t digestLength = 0;
+		CHECK(dc_cs_digest(cd.hash_type, data.data(), pageLength, hash, &digestLength) == 0,
+			"sign the dyld cache fixture header");
+	}
+
+	const auto good = writeWork("cache-good", data);
+	CHECK(verify(good, offset, size) == 0, "valid dyld cache signature");
+	CHECK(verify(good, offset + 1, size - 1) == -EINVAL, "supplied cache signature extent must match the header");
+	CHECK(verify(good, offset, size + 1) == -EINVAL, "cache signature must fit the file");
+
+	data[offset - 1] ^= 0x80;
+	CHECK(verify(writeWork("cache-corrupt", data), offset, size) == -EBADMSG,
+		"changed byte inside the signed cache range is rejected");
+	data[offset - 1] ^= 0x80;
+	data[offset] ^= 0x80;
+	CHECK(verify(writeWork("cache-bad-signature", data), offset, size) == -EBADMSG,
+		"malformed cache signature is rejected");
 }
 
 // a signature that cannot be fully parsed: without enforcement, csops must not report anything
@@ -707,6 +766,111 @@ static void testPageSize() {
 	CHECK(verifyFixture("unsigned").pageSizeLog2 == 0, "unsigned: no hash page size");
 }
 
+static void testSharedCacheSignature() {
+	constexpr size_t signedSize = 4096;
+	constexpr size_t cdOffset = 20;
+	constexpr char identifier[] = "test.cache";
+	constexpr size_t identOffset = offsetof(CS_CodeDirectory, scatterOffset);
+	constexpr size_t hashOffset = identOffset + sizeof(identifier);
+	constexpr size_t hashSize = 32;
+	constexpr size_t signatureSize = cdOffset + hashOffset + hashSize;
+	std::vector<uint8_t> cache(signedSize + signatureSize);
+	memcpy(cache.data(), "dyld_v1  x86_64", 16);
+	auto writeLE = [&](size_t offset, uint64_t value, size_t width) {
+		for (size_t byte = 0; byte < width; ++byte) {
+			cache[offset + byte] = static_cast<uint8_t>(value >> (byte * 8));
+		}
+	};
+	writeLE(16, 56, 4); // mappingOffset
+	writeLE(20, 1, 4);  // mappingCount
+	writeLE(40, signedSize, 8);
+	writeLE(48, signatureSize, 8);
+
+	uint8_t* sig = cache.data() + signedSize;
+	uint8_t* cd = sig + cdOffset;
+	writeBE32(sig, CSMAGIC_EMBEDDED_SIGNATURE);
+	writeBE32(sig + 4, signatureSize);
+	writeBE32(sig + 8, 1);
+	writeBE32(sig + 12, CSSLOT_CODEDIRECTORY);
+	writeBE32(sig + 16, cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, magic), CSMAGIC_CODEDIRECTORY);
+	writeBE32(cd + offsetof(CS_CodeDirectory, length), signatureSize - cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, version), 0x20001);
+	writeBE32(cd + offsetof(CS_CodeDirectory, flags), CS_ADHOC);
+	writeBE32(cd + offsetof(CS_CodeDirectory, hashOffset), hashOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, identOffset), identOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, nCodeSlots), 1);
+	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize);
+	cd[offsetof(CS_CodeDirectory, hashType)] = CS_HASHTYPE_SHA256;
+	cd[offsetof(CS_CodeDirectory, hashSize)] = hashSize;
+	cd[offsetof(CS_CodeDirectory, pageSize)] = 12;
+	memcpy(cd + identOffset, identifier, sizeof(identifier));
+
+	unsigned digestSize = 0;
+	if (EVP_Digest(cache.data(), signedSize, cd + hashOffset, &digestSize, EVP_sha256(), nullptr) != 1
+		|| digestSize != hashSize) {
+		CHECK(false, "make a shared cache fixture hash");
+		return;
+	}
+
+	auto verifyCache = [&](const char* name) {
+		auto path = writeWork(name, cache);
+		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+		auto result = verifySharedCache(fd, 0);
+		close(fd);
+		return result;
+	};
+	auto valid = verifyCache("shared-cache");
+	CHECK(valid && valid->state.status == dserver_cs_status_valid, "valid shared cache signature");
+	CHECK(valid && valid->state.code_limit == signedSize && valid->pageSizeLog2 == 12, "shared cache signature covers all pages up to the signature");
+	CHECK(valid && (valid->state.flags & CS_PLATFORM_BINARY) == 0, "an ad-hoc shared cache is not a trusted platform file");
+	CHECK(verifyPath(writeWork("shared-cache-exec", cache)).state.status == dserver_cs_status_invalid,
+		"shared cache is not a signed Mach-O executable");
+
+	cache[signedSize - 1] ^= 1;
+	auto badPage = verifyCache("shared-cache-bad-page");
+	CHECK(badPage && badPage->state.status == dserver_cs_status_invalid, "reject a changed shared cache page");
+	cache[signedSize - 1] ^= 1;
+
+	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize - 1);
+	auto shortCoverage = verifyCache("shared-cache-short-coverage");
+	CHECK(shortCoverage && shortCoverage->state.status == dserver_cs_status_invalid, "reject a cache with a partially signed range");
+
+	writeLE(40, cache.size() - 8, 8);
+	writeLE(48, 8, 8);
+	auto shortSignature = verifyCache("shared-cache-short-signature");
+	CHECK(shortSignature && shortSignature->state.status == dserver_cs_status_invalid, "reject a truncated cache SuperBlob header");
+
+	// Use a sparse file to exercise the size gate without allocating gigabytes or hashing its pages.
+	auto verifySparseCache = [&](const char* name, uint64_t signedOffset) -> std::optional<Image> {
+		constexpr size_t sparseSignatureSize = 12;
+		writeLE(40, signedOffset, 8);
+		writeLE(48, sparseSignatureSize, 8);
+		auto path = writeWork(name, std::vector<uint8_t>(cache.begin(), cache.begin() + 56));
+		int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+		if (fd < 0) {
+			CHECK(false, "open a sparse shared-cache fixture");
+			return std::nullopt;
+		}
+		if (ftruncate(fd, static_cast<off_t>(signedOffset + sparseSignatureSize)) != 0) {
+			CHECK(false, "extend a sparse shared-cache fixture");
+			close(fd);
+			return std::nullopt;
+		}
+		auto result = verifySharedCache(fd, 0);
+		close(fd);
+		return result;
+	};
+	constexpr uint64_t gibibyte = 1024ull * 1024 * 1024;
+	auto largerCache = verifySparseCache("shared-cache-over-two-gib", 2 * gibibyte + 16384);
+	CHECK(largerCache && largerCache->state.status == dserver_cs_status_invalid
+		&& largerCache->error.find("bad SuperBlob magic") == 0,
+		"a cache over 2 GiB reaches signature verification and rejects the malformed signature");
+	auto oversizedCache = verifySparseCache("shared-cache-over-four-gib", 4 * gibibyte + 16384);
+	CHECK(oversizedCache && oversizedCache->state.status == dserver_cs_status_invalid
+		&& oversizedCache->error == "invalid shared-cache header", "reject a shared cache above the per-file work limit");
+}
+
 static void testDarlingFlagLifetime() {
 	const uint32_t all = DSERVER_CS_DENY_ATTACH | DSERVER_CS_TRUST_STORE | DSERVER_CS_SANDBOXED;
 	CHECK(darlingFlagsKeptAcrossExec(all) == (DSERVER_CS_DENY_ATTACH | DSERVER_CS_SANDBOXED), "exec: deny-attach and the sandbox are kept, the old image's trust store bit is not");
@@ -755,6 +919,60 @@ static void testSimulatorLoaderSignature() {
 	close(fd);
 }
 
+static void testLaunchRequirement() {
+	const auto adHoc = verifyFixture("adhoc");
+	std::string id(adHoc.state.identifier);
+	std::vector<uint8_t> identifier{DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL,
+		DSERVER_LAUNCH_FACT_IDENTIFIER, 0, static_cast<uint8_t>(id.size() + 2), 0, static_cast<uint8_t>(id.size())};
+	identifier.insert(identifier.end(), id.begin(), id.end());
+	auto category = identifier;
+	category.insert(category.end(), {DSERVER_LAUNCH_FACT_CATEGORY, 0, 6, 0, 1, 1, 0, 1, 4});
+	CHECK(checkLaunchRequirement(adHoc, {identifier.data(), identifier.size()}) == 0, "launch: exact ad-hoc signing identifier");
+	CHECK(checkLaunchRequirement(adHoc, {category.data(), category.size()}) == -EPERM, "launch: a matching identifier cannot satisfy the category fact");
+	auto any = category;
+	any[1] = DSERVER_LAUNCH_REQUIREMENT_ANY;
+	CHECK(checkLaunchRequirement(adHoc, {any.data(), any.size()}) == 0, "launch: disjunction accepts the identifier fact");
+	any.push_back(DSERVER_LAUNCH_FACT_TEAM);
+	CHECK(checkLaunchRequirement(adHoc, {any.data(), any.size()}) == -EINVAL, "launch: malformed trailing fact after a match");
+	std::array<uint8_t, 2> empty{DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL};
+	CHECK(checkLaunchRequirement(adHoc, {empty.data(), empty.size()}) == -EPERM, "launch: empty conjunction denies");
+	auto altered = identifier;
+	altered.back() ^= 1;
+	CHECK(checkLaunchRequirement(adHoc, {altered.data(), altered.size()}) == -EPERM, "launch: identifier bytes must match exactly");
+
+	auto assertedTeam = adHoc;
+	std::strcpy(assertedTeam.state.team_id, "TEAM");
+	std::array<uint8_t, 11> team{1, 1, DSERVER_LAUNCH_FACT_TEAM, 0, 6, 0, 4, 'T', 'E', 'A', 'M'};
+	CHECK(checkLaunchRequirement(assertedTeam, {team.data(), team.size()}) == -EPERM,
+		"launch: a CodeDirectory cannot assert a team identity without its authenticated signer");
+
+	auto binary = readFile(fixtureDir + "/adhoc");
+	int fd = memfd_create("launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+	CHECK(fd >= 0, "launch: create image snapshot");
+	if (fd < 0)
+		return;
+	CHECK(write(fd, binary.data(), binary.size()) == static_cast<ssize_t>(binary.size()), "launch: write image snapshot");
+	Image image;
+	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == -EPERM, "launch: reject a writable snapshot");
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0, "launch: seal image snapshot");
+	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == 0, "launch: verify an immutable signed snapshot");
+	CHECK(verifyLaunchImage(fd, 0, {category.data(), category.size()}, {}, image) == -EPERM, "launch: reject a valid signature outside the required categories");
+	CHECK(verifyLaunchImage(fd, 0, {category.data(), category.size()}, [&](const uint8_t* hash) {
+		return std::memcmp(hash, adHoc.state.cdhash, sizeof(adHoc.state.cdhash)) == 0;
+	}, image) == 0, "launch: the platform trust store authenticates this exact image hash");
+	close(fd);
+
+	binary.at(static_cast<size_t>(adHoc.signatureOffset - 1)) ^= 1;
+	fd = memfd_create("tampered-launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+	CHECK(fd >= 0, "launch: create modified snapshot");
+	if (fd < 0)
+		return;
+	CHECK(write(fd, binary.data(), binary.size()) == static_cast<ssize_t>(binary.size()), "launch: write modified snapshot");
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0, "launch: seal modified snapshot");
+	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == -EPERM, "launch: reject a modified page with a matching identifier");
+	close(fd);
+}
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: %s <fixture directory> <work directory> [<tool store> <tool public key>]\n", argv[0]);
@@ -768,13 +986,16 @@ int main(int argc, char** argv) {
 	testReportedFlags();
 	testTampering();
 	testUnparsableSignatures();
+	testDyldCacheSignature();
 	testTrustStore(argc > 4 ? argv[3] : nullptr, argc > 4 ? argv[4] : nullptr);
 	testTaskPortRules();
 	testLibraryValidation();
 	testFlagRules();
 	testPageSize();
+	testSharedCacheSignature();
 	testDarlingFlagLifetime();
 	testSimulatorLoaderSignature();
+	testLaunchRequirement();
 
 	printf("%d failure(s)\n", fails);
 	return fails ? 1 : 0;
