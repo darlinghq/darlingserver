@@ -70,6 +70,7 @@ namespace DarlingServer {
 			int memory = -1;
 			uint32_t flags = 0;
 			uint32_t counterOffset = 0;
+			uint32_t exportedPorts = 0;
 			// the last value written to the counter, or UINT32_MAX before the first write
 			uint32_t publishedMemoryUsers = UINT32_MAX;
 			int gpuBuffer = -1;
@@ -107,6 +108,11 @@ namespace DarlingServer {
 		int retain(ProcessID process, int memory, uint32_t idHint, uint32_t flags, uint32_t counterOffset, uint32_t* surfaceID);
 		int release(ProcessID process, uint32_t surfaceID);
 		int lookup(ProcessID process, uint32_t surfaceID, int* memory) const;
+		// The exported descriptor belongs to the caller, which must release the use
+		// exactly once when its Mach port goes away or if creating the port fails.
+		int exportPort(ProcessID process, uint32_t surfaceID, int memory, int* exported);
+		int releasePort(uint32_t surfaceID);
+		int portUseCount(ProcessID process, uint32_t surfaceID, uint32_t* count) const;
 		int publishGPUBuffer(ProcessID process, uint32_t surfaceID, int buffer, const dserver_iosurface_gpu_buffer_t& info, int* published, dserver_iosurface_gpu_buffer_t* publishedInfo);
 		int copyGPUBuffer(ProcessID process, uint32_t surfaceID, int* buffer, dserver_iosurface_gpu_buffer_t* info) const;
 		int setUsage(ProcessID process, uint32_t surfaceID, uint32_t usage);
@@ -118,7 +124,7 @@ namespace DarlingServer {
 		void forgetProcess(ProcessID process);
 
 		/**
-		 * The number of surfaces some process holds.
+		 * The number of surfaces held by a process or an exported Mach port.
 		 */
 		size_t surfaceCount() const;
 	};

@@ -79,6 +79,13 @@ dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial
 dtape_fileport_result_t dtape_fileport_makeport(dtape_task_t* task, int fd, uint32_t* out_port_name);
 
 /**
+ * Internal variant for descriptors carrying an additional service hold.
+ * release(context) runs once, even if allocation or publication fails.
+ */
+dtape_fileport_result_t dtape_fileport_makeport_with_release(dtape_task_t* task, int fd, uint32_t* out_port_name,
+    void (*release)(void*), void* context);
+
+/**
  * Stores a new descriptor (a `dup()` of the one held by the fileport named @p port_name in @p task) in @p out_fd.
  * The caller owns the new descriptor. The task's send right is not consumed.
  *
