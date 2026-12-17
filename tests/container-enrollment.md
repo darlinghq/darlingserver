@@ -30,7 +30,7 @@ executable=Contents/MacOS/App
 
 The host IDs must be absent from the host account and group databases and unique across the registry. Administrators reserve the numeric IDs for the intended future supervisor. The guest UID is independent of those host isolation credentials. The offset is zero for a thin Mach-O and is the byte offset of the approved slice in a universal Mach-O. The executable's validated signing identifier must match the record name exactly.
 
-The reader checks the signature and covered file bytes through the existing code-signing verifier, with unchanged platform trust. This management command does neither launch an app nor enroll a running task. The isolated supervisor must later establish the Data mount, reserve the credential assignment across concurrent launches, and bind the actual live task to the verified sealed code. Its storage and executable must come from the reader's checked descriptors. The command does not detect host processes outside the managed registry already using unlisted numeric identities.
+The reader checks the signature and covered file bytes through the existing code-signing verifier, with unchanged platform trust. The management command validates the stored enrollment record for use by a separate launch supervisor. The isolated supervisor must later establish the Data mount, reserve the credential assignment across concurrent launches, and bind the actual live task to the verified sealed code. Its storage and executable must come from the reader's checked descriptors. The administrator must also verify that host processes outside the registry leave the assigned numeric identities available.
 
 Run the fixture with two independently signed, owned thin Mach-O executables sharing a signing identifier.
 
@@ -40,4 +40,4 @@ tests/run-container-enrollment.sh ./owner ./alternate single-mapped-uid
 tests/run-container-enrollment.sh ./owner ./alternate privileged
 ```
 
-The single-mapped-UID run checks path and code admission in a disposable local namespace. The privileged run uses its own mount and PID namespaces and a temporary directory under `/run`. It also checks successful registry loading with matching protected Data credentials, descriptor identity after replacement, and rejection of altered ownership or permissions. It never creates or modifies a host account.
+The single-mapped-UID run checks path and code admission in a disposable local namespace. The privileged run uses its own mount and PID namespaces and a temporary directory under `/run`. It also checks successful registry loading with matching protected Data credentials, descriptor identity after replacement, and rejection of altered ownership or permissions. It uses reserved numeric identities for the test.
