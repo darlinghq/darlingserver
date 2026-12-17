@@ -1325,7 +1325,10 @@ int main(int argc, char** argv) {
 
 	// This is executed once at prefix creation. The directories are created in the prefix itself, which
 	// is the upper layer of the overlay modes, before anything is mounted on it.
-	if (fix_permissions && !mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID)) {
+	// NonRoot always copies as the user. Let that copy create directories
+	// and populate them before it installs any read-only lower modes.
+	if (fix_permissions && runMode != DarlingServer::RunMode::Mode::NonRoot &&
+			!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID)) {
 		fprintf(stderr, "Cannot create the prefix's directories\n");
 		exit(1);
 	}
