@@ -1204,12 +1204,17 @@ void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent) {
 	// receive its message); reporting the wait as interrupted would lose that (the caller would receive again and
 	// wait for a reply that has already been taken off the queue).
 	// the call still has to return for the signal to be handled, so interrupt the next wait it starts instead
-	// (as before, one wait is interrupted per signal). a transparent interrupt (one of Darling's own: a thread
-	// suspension or a server-to-client call) has no handler of the application to run, so it doesn't need that.
+	// (as before, one wait is interrupted per signal).
+	// a transparent interrupt (one of Darling's own: a thread suspension or a server-to-client call) needs that too:
+	// until the call returns, the thread can't take its suspension, and thread_suspend() waits for it in thread_wait().
+	// a woken send of a mach_msg RPC goes on to wait for its reply; if that reply has to come from a thread the
+	// suspender has already suspended (a collector stopping every thread of its process), it never comes. XNU's
+	// thread_suspend() doesn't wait for a thread that is blocked in the kernel. that wait is interrupted as if the
+	// interrupt had found it in progress (see below): a semaphore wait is restarted, a receive returns
+	// MACH_RCV_INTERRUPTED (which mach_msg() retries unless the caller asked for MACH_RCV_INTERRUPT).
 	if (thread->wakeup_pending) {
-		if (!transparent) {
-			thread->interrupt_deferred = true;
-		}
+		thread->interrupt_deferred = true;
+		thread->wait_restart = transparent;
 	} else {
 		// the call has to return for the signal handler to talk to us, but in XNU, a thread suspension or a
 		// server-to-client call doesn't end a wait; see semaphore_wait_continue(). (TH_WAIT doesn't tell whether the
