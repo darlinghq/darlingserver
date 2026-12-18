@@ -28,6 +28,10 @@ temporary directory. It checks:
   permissions. Unreadable directories retain their lower mode even when copied empty;
 - a repeated ordinary copy skips unreadable source directories and copies readable siblings,
   while an inaccessible destination still fails when its source is readable;
+- where the destination supports `O_TMPFILE`, terminating an ordinary copier after
+  one byte leaves no partial file at the final name. A retry installs the complete
+  contents, mode and timestamp. This case reports SKIP on filesystems without
+  unnamed temporary files, where the existing exclusive-create behavior remains;
 - reading the user's directories from an xdg-user-dirs `user-dirs.dirs` file: `$HOME` expansion,
   absolute paths, escapes, comments, the last line winning, and lines that are not a plain quoted
   value being ignored; and xdg-user-dir's fallback when the file or the entry is missing
