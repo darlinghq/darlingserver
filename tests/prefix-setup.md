@@ -28,6 +28,12 @@ temporary directory. It checks:
   permissions. Unreadable directories retain their lower mode even when copied empty;
 - a repeated ordinary copy skips unreadable source directories and copies readable siblings,
   while an inaccessible destination still fails when its source is readable;
+- an ordinary copy preserves regular-file hard links on a best-effort basis across subdirectories for files
+  newly copied together. Writes through one name reach its peers after a refresh,
+  leaving the installation and newer user files independent. Already split copies
+  are never joined from their contents or timestamps. Unsupported links and groups
+  beyond the bounded descriptor cache are copied independently. Incomplete groups
+  with peers outside the copied tree do not exhaust a small descriptor limit;
 - where the destination supports `O_TMPFILE`, terminating an ordinary copier after
   one byte leaves no partial file at the final name. A retry installs the complete
   contents, mode and timestamp. This case reports SKIP on filesystems without

@@ -284,6 +284,61 @@ static void testCopy() {
 	outsideUntouched("c/outside", "copying does not follow links or hard links in the user's tree");
 }
 
+static void testCopiedLinks() {
+	mkdirs("links");
+	mkdirs("links/lower");
+	mkdirs("links/lower/sub");
+	mkdirs("links/upper");
+	writeFile("links/lower/a", "installed", 04755, 2000);
+	for (const char* name : {"b", "sub/c", "local"}) {
+		CHECK(link(at("links/lower/a").c_str(), at(std::string("links/lower/") + name).c_str()) == 0,
+			"prepare installed hard links");
+	}
+	writeFile("links/upper/local", "mine", 0600, 3000);
+	int lower = openDir("links/lower"), upper = openDir("links/upper");
+	CHECK(copyTree(lower, upper, false), "copy installed links without owners");
+	struct stat a, b, c;
+	CHECK(lstatOk("links/upper/a", a) && lstatOk("links/upper/b", b) && lstatOk("links/upper/sub/c", c) &&
+		a.st_dev == b.st_dev && a.st_dev == c.st_dev && a.st_ino == b.st_ino && a.st_ino == c.st_ino &&
+		a.st_nlink == 3 && (a.st_mode & 07777) == 0755, "new names share one private copy with set-ID stripped");
+	writeFile("links/upper/sub/c", "updated", 0644, 4000);
+	CHECK(copyTree(lower, upper, false), "repeat the copy with edited links");
+	CHECK(readFile("links/upper/a") == "updated" && readFile("links/upper/b") == "updated",
+		"changes through a nested name survive and reach the other names");
+	CHECK(readFile("links/lower/a") == "installed" && readFile("links/upper/local") == "mine" &&
+		modeOf("links/upper/local") == 0600, "neither the lower file nor an existing newer file joins the copy");
+	close(lower);
+	close(upper);
+}
+
+static void testLinkDescriptorLimit() {
+	mkdirs("limited");
+	mkdirs("limited/lower");
+	mkdirs("limited/upper");
+	mkdirs("limited/peers");
+	// Peers outside the copied subtree leave each tracked group incomplete.
+	for (int i = 0; i < 40; ++i) {
+		std::string name = std::to_string(i);
+		writeFile("limited/lower/" + name, "contents", 0644, 2000);
+		if (link(at("limited/lower/" + name).c_str(), at("limited/peers/" + name).c_str()) != 0) std::exit(2);
+	}
+	int lower = openDir("limited/lower"), upper = openDir("limited/upper");
+	pid_t child = fork();
+	if (child == 0) {
+		const struct rlimit limit = { 32, 32 };
+		if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(2);
+		_exit(copyTree(lower, upper, false) ? 0 : 1);
+	}
+	int status = 0;
+	CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"incomplete hard-link groups do not exhaust a small descriptor limit");
+	bool complete = true;
+	for (int i = 0; i < 40; ++i) complete &= readFile("limited/upper/" + std::to_string(i)) == "contents";
+	CHECK(complete, "files beyond the link tracking limit are still copied");
+	close(lower);
+	close(upper);
+}
+
 static void testInterruptedCopy() {
 	mkdirs("interrupted");
 	mkdirs("interrupted/lower");
@@ -477,6 +532,8 @@ int main(int argc, char** argv) {
 	testMirror();
 	testCopy();
 	testCopyWithoutOwners();
+	testCopiedLinks();
+	testLinkDescriptorLimit();
 	testInterruptedCopy();
 	testFill();
 	testUserDirs();
