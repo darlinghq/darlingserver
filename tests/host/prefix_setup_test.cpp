@@ -286,6 +286,11 @@ static void testCopyWithoutOwners() {
 	mkdirs("n");
 	mkdirs("n/lower");
 	mkdirs("n/lower/sub", 02755);
+	mkdirs("n/lower/readonly");
+	mkdirs("n/lower/readonly/nested");
+	writeFile("n/lower/readonly/nested/data", "contents", 0444, 2000);
+	CHECK(chmod(at("n/lower/readonly/nested").c_str(), 0555) == 0 &&
+		chmod(at("n/lower/readonly").c_str(), 0555) == 0, "prepare read-only lower directories");
 	writeFile("n/lower/sub/setgid", "setgid", 02755, 2000);
 	writeFile("n/lower/setuid", "setuid", 04755, 2000);
 	writeFile("n/lower/plain", "plain", 0640, 2000);
@@ -295,7 +300,16 @@ static void testCopyWithoutOwners() {
 	mkdirs("n/upper");
 	int lower = openDir("n/lower"), upper = openDir("n/upper");
 	bool ok = copyTree(lower, upper, false);
+	if (geteuid() != 0) {
+		writeFile("n/lower/added", "second", 0644, 3000);
+		CHECK(copyTree(lower, upper, false), "restart with an unreadable lower directory");
+		CHECK(readFile("n/upper/added") == "second", "restart still copies readable siblings");
+		CHECK(modeOf("n/upper/closed") == 0300, "restart preserves the closed directory mode");
+	}
 	chmod(at("n/lower/closed").c_str(), 0755);
+	if (geteuid() != 0) {
+		CHECK(!copyTree(lower, upper, false), "an unreadable destination still fails for a readable source");
+	}
 	chmod(at("n/lower/secret").c_str(), 0644);
 	close(lower);
 	close(upper);
@@ -304,10 +318,19 @@ static void testCopyWithoutOwners() {
 	CHECK(modeOf("n/upper/setuid") == 0755, "the set-user-ID bit is dropped without owners");
 	CHECK(modeOf("n/upper/sub/setgid") == 0755, "the set-group-ID bit is dropped without owners");
 	CHECK(modeOf("n/upper/sub") == 0755, "a directory loses the set-group-ID bit too");
+	CHECK(readFile("n/upper/readonly/nested/data") == "contents" &&
+		modeOf("n/upper/readonly/nested/data") == 0444, "populate nested read-only directories before sealing them");
+	CHECK(modeOf("n/upper/readonly") == 0555 && modeOf("n/upper/readonly/nested") == 0555,
+		"new read-only directories retain their lower modes");
+	for (const char* side : {"n/lower/readonly", "n/upper/readonly"}) {
+		chmod(at(side).c_str(), 0700);
+		chmod(at(std::string(side) + "/nested").c_str(), 0700);
+	}
 	if (geteuid() != 0) {
 		struct stat st;
 		CHECK(!lstatOk("n/upper/secret", st), "a file the user cannot read is not copied");
-		CHECK(lstatOk("n/upper/closed", st) && S_ISDIR(st.st_mode), "a directory the user cannot read is created empty");
+		CHECK(lstatOk("n/upper/closed", st) && S_ISDIR(st.st_mode) && modeOf("n/upper/closed") == 0300,
+			"a directory the user cannot read is created empty with its lower mode");
 	}
 }
 

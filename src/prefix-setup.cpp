@@ -338,6 +338,19 @@ bool copySymlink(int lowerFd, int upperFd, const char* name, const struct stat& 
 }
 
 bool copyDirectory(int lowerFd, int upperFd, const char* name, const struct stat& from, bool exists, const std::string& path) {
+	Fd lower(openat(lowerFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (!lower.ok()) {
+		if (!unreadableByCopier(errno)) {
+			return failed("read", path);
+		}
+		skipped(path, "this user cannot read it");
+		// The first copy creates an empty directory with the lower mode.
+		// A later launch need not open that directory to skip the same subtree.
+		if (exists) {
+			return true;
+		}
+	}
+
 	bool created = false;
 	if (!exists) {
 		if (mkdirat(upperFd, name, 0700) == 0) {
@@ -363,21 +376,21 @@ bool copyDirectory(int lowerFd, int upperFd, const char* name, const struct stat
 			return failed("open", path);
 		}
 		created = now.st_uid == geteuid();
-		if (created && ((keepOwners && fchown(upper.get(), from.st_uid, from.st_gid) != 0) || fchmod(upper.get(), copiedMode(from.st_mode)) != 0)) {
+		if (created && keepOwners && (fchown(upper.get(), from.st_uid, from.st_gid) != 0 ||
+				fchmod(upper.get(), copiedMode(from.st_mode)) != 0)) {
 			return failed("set the owner and permissions of", path);
 		}
 	}
 
-	Fd lower(openat(lowerFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-	if (!lower.ok()) {
-		if (unreadableByCopier(errno)) {
-			skipped(path, "this user cannot read it");
-			return true;
-		}
-		return failed("read", path);
+	bool copied = !lower.ok() || copyBelow(lower.get(), upper.get(), path);
+
+	// An ordinary copier needs the private mkdir mode until all children
+	// are in place. Never change permissions on an existing prefix directory.
+	if (created && !keepOwners && fchmod(upper.get(), copiedMode(from.st_mode)) != 0) {
+		return failed("set the permissions of", path);
 	}
-	if (!copyBelow(lower.get(), upper.get(), path)) {
-		return false;
+	if (!copied || !lower.ok()) {
+		return copied;
 	}
 
 	// The times last, as filling the directory changed them.
