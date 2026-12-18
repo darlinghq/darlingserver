@@ -335,8 +335,18 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 			}
 		}
 	}
-	// A new file that nobody else can open until it is complete.
-	Fd out(openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+	// A partial file at the final name looks like a newer user file on retry.
+	// Publish ordinary prefix copies only after their contents and metadata are ready.
+	int staged = -1;
+	if (!keepOwners && !onlyMissing) {
+		staged = openat(upperFd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+		if (staged < 0 && errno != EOPNOTSUPP) {
+			return failed("stage", path);
+		}
+	}
+	// Keep exclusive creation on filesystems without unnamed temporary files.
+	Fd out(staged >= 0 ? staged :
+		openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
 	if (!out.ok()) {
 		if (changedMeanwhile(errno)) {
 			skipped(path, "it changed while being copied");
@@ -354,7 +364,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 		if (got <= 0) {
 			if (got < 0) {
 				failed("read", path);
-				unlinkat(upperFd, name, 0);
+				if (staged < 0) unlinkat(upperFd, name, 0);
 				return false;
 			}
 			break;
@@ -366,8 +376,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 			}
 			if (put <= 0) {
 				failed("write", path);
-				// a partial copy would look newer than the lower file and never be replaced
-				unlinkat(upperFd, name, 0);
+				if (staged < 0) unlinkat(upperFd, name, 0);
 				return false;
 			}
 			done += put;
@@ -384,6 +393,14 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 	}
 	if (futimens(out.get(), times) != 0) {
 		return failed("set the times of", path);
+	}
+	// Follow only our held descriptor; linkat never replaces an existing name.
+	if (staged >= 0 && linkat(AT_FDCWD, procFdPath(out.get()).c_str(), upperFd, name, AT_SYMLINK_FOLLOW) != 0) {
+		if (errno == EEXIST) {
+			skipped(path, "it changed while being copied");
+			return true;
+		}
+		return failed("publish", path);
 	}
 	if (links && from.st_nlink > 1 && links->files.size() < links->limit) {
 		auto copy = links->files.try_emplace(key, out.get(), from);

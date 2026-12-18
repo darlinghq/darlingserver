@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <signal.h>
 #include <string>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -338,6 +339,45 @@ static void testLinkDescriptorLimit() {
 	close(upper);
 }
 
+static void testInterruptedCopy() {
+	mkdirs("interrupted");
+	mkdirs("interrupted/lower");
+	mkdirs("interrupted/upper");
+	int lower = openDir("interrupted/lower"), upper = openDir("interrupted/upper");
+	int probe = openat(upper, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+	if (probe < 0) {
+		int error = errno;
+		CHECK(error == EOPNOTSUPP, "check unnamed-file support on the destination");
+		if (error == EOPNOTSUPP) std::puts("SKIP interrupted publication: O_TMPFILE is unsupported");
+		close(upper);
+		close(lower);
+		return;
+	}
+	close(probe);
+	writeFile("interrupted/lower/data", "complete", 04755, 2000);
+	// Stop the writer after one byte, before it can clean up a partial copy.
+	pid_t child = fork();
+	if (child == 0) {
+		const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
+		if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
+			setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+		copyTree(lower, upper, false);
+		_exit(3);
+	}
+	int status = 0;
+	CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+		WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
+	struct stat st;
+	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
+		"an interrupted copy leaves no partial installation name");
+	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "complete" &&
+		modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
+		st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
+		"retry publishes complete contents and metadata with set-ID stripped");
+	close(upper);
+	close(lower);
+}
+
 // Without root the owners cannot be given; the set-ID bits, which would name the copier, are dropped.
 static void testCopyWithoutOwners() {
 	mkdirs("n");
@@ -494,6 +534,7 @@ int main(int argc, char** argv) {
 	testCopyWithoutOwners();
 	testCopiedLinks();
 	testLinkDescriptorLimit();
+	testInterruptedCopy();
 	testFill();
 	testUserDirs();
 
