@@ -34,8 +34,11 @@
 #              (tests/host/extract-static.sh) and crashes a child under the limit it gives.
 #   prefix_setup  links <source-root>/src/prefix-setup.cpp, compiled unchanged, and runs it as the
 #              current (unprivileged) user in a private directory.
-#   run_mode  links <source-root>/src/run-mode.cpp, compiled unchanged; checks the mode decision, in
+#   run_mode  links <source-root>/src/run-mode.cpp (and bwrap-sandbox.cpp, which it calls), compiled unchanged; checks the mode decision, in
 #              children that make their own user namespaces, and the libexec override rule.
+#   bwrap_sandbox  links <source-root>/src/bwrap-sandbox.cpp and run-mode.cpp, compiled unchanged; checks
+#              the setting, the marker, where bubblewrap is looked for, the work directory, the command
+#              line the sandbox is run with, and the mode a sandbox child is classified as.
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
 #   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
@@ -156,7 +159,12 @@ case $test in
 		;;
 	run_mode)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
-		$cxx $flags -I"$work" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/run-mode.cpp"
+		$cxx $flags -I"$work" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/run-mode.cpp" "$root/src/bwrap-sandbox.cpp"
+		;;
+	bwrap_sandbox)
+		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
+		$cxx $flags -I"$work" -Wall -Wextra -Werror -pthread -o "$work/t" \
+			"$here/host/bwrap_sandbox_test.cpp" "$root/src/bwrap-sandbox.cpp" "$root/src/run-mode.cpp"
 		;;
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"
