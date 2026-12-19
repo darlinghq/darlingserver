@@ -186,6 +186,19 @@ out:
 	return;
 };
 
+// darlingserver keeps no lock statistics, so a lock group only records its name
+lck_grp_t* lck_grp_alloc_init(const char* grp_name, lck_grp_attr_t* attr) {
+	lck_grp_t* grp = calloc(1, sizeof(*grp));
+	if (grp) {
+		strlcpy(grp->lck_grp_name, grp_name, sizeof(grp->lck_grp_name));
+	}
+	return grp;
+};
+
+void lck_grp_free(lck_grp_t* grp) {
+	free(grp);
+};
+
 void lck_mtx_init(lck_mtx_t* lock, lck_grp_t* grp, lck_attr_t* attr) {
 	dtape_mutex_init(&lock->dtape_mutex);
 };
