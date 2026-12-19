@@ -54,7 +54,6 @@
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
-#include <darlingserver/container-enrollment.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -1207,20 +1206,6 @@ static void handle_sigusr1(int signum) {
 #endif
 
 int main(int argc, char** argv) {
-	if (argc >= 2 && strcmp(argv[1], "--check-container-enrollment") == 0) {
-		if (argc != 3) {
-			fputs("usage: darlingserver --check-container-enrollment RECORD\n", stderr);
-			return 1;
-		}
-		std::string error;
-		if (!DarlingServer::ContainerEnrollment::read("/etc/darling/container-enrollments", argv[2], error)) {
-			fprintf(stderr, "container enrollment refused: %s\n", error.c_str());
-			return 1;
-		}
-		puts("container enrollment verified");
-		return 0;
-	}
-
 	const char* prefix = NULL;
 	uid_t originalUID = -1;
 	gid_t originalGID = -1;
