@@ -16,6 +16,8 @@ temporary directory. It checks:
 - the directory mirroring done at prefix creation: missing directories are created with the lower
   mode (a read-only one after its subdirectories), and a symbolic link planted in the upper tree
   where the lower tree has a directory is not followed;
+- a directory of the prefix that the user cannot write to (the guest's root took it over) is left alone by the mirroring:
+  a missing directory below it is not created and nothing is reported, while missing directories elsewhere are still created;
 - the copy mode: new, older, newer and same-time files and links, entries of another kind, and
   symbolic links and a hard link planted in the upper tree that lead out of it. Nothing outside
   the upper tree may change, a file with another hard link is not changed, and a set-group-ID bit is
