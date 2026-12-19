@@ -75,6 +75,10 @@ typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t
 typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
 typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
 typedef bool (*dtape_hook_fd_identity_f)(int fd, uint64_t* device, uint64_t* inode);
+// opens the file (or shared memory object) with the given identity (see dtape_memory_region_info_t) through a descriptor the task
+// has open for it, and returns the new descriptor, or -1 if the task holds none; `size` receives the size of the object.
+// The caller closes the descriptor.
+typedef int (*dtape_hook_task_open_mapped_file_f)(void* task_context, uint64_t device, uint64_t inode, bool writable, uint64_t* size);
 typedef uintptr_t (*dtape_hook_task_get_next_region_f)(void* task_context, uintptr_t address);
 // counts the resident pages of the region that starts at `start_address`: pages only this task maps, and pages shared with other mappings
 typedef bool (*dtape_hook_task_get_region_residency_f)(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages);
@@ -157,6 +161,7 @@ typedef struct dtape_hooks {
 	dtape_hook_task_free_pages_f task_free_pages;
 	dtape_hook_task_map_file_f task_map_file;
 	dtape_hook_fd_identity_f fd_identity;
+	dtape_hook_task_open_mapped_file_f task_open_mapped_file;
 	dtape_hook_task_get_next_region_f task_get_next_region;
 	dtape_hook_task_get_region_residency_f task_get_region_residency;
 	dtape_hook_task_change_protection_f task_change_protection;

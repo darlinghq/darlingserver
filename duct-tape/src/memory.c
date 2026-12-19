@@ -1043,6 +1043,26 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 			descriptor = dtape_descriptor_for_region(&region_info, map_start, map_size, &entry_offset);
 		}
 
+		if (!descriptor && !(permission & MAP_MEM_VM_COPY) && region_info.shared && dtape_hooks->task_open_mapped_file) {
+			// A range that is a shared mapping of a file or shared memory object the server has not seen, and that the task holds a
+			// descriptor for, is shared through that object: the entry names the object, at the offset the range has in it, instead of
+			// a snapshot of the range's contents. (Anonymous shared memory has no descriptor and keeps the snapshot.)
+			uint64_t object_size = 0;
+			int fd = dtape_hooks->task_open_mapped_file(target_map->dtape_task->context, region_info.device, region_info.inode, (region_protection & VM_PROT_WRITE) != 0, &object_size);
+			if (fd >= 0) {
+				uint64_t object_offset = region_info.map_offset + (map_start - region_info.start_address);
+				dtape_map_shared_descriptor_t* adopted = dtape_map_shared_descriptor_create(fd, object_size);
+				if (!adopted) {
+					close(fd);
+				} else if (object_offset + map_size > object_size) {
+					dtape_map_shared_descriptor_release(adopted);
+				} else {
+					descriptor = adopted;
+					entry_offset = object_offset;
+				}
+			}
+		}
+
 		if (!descriptor && !(permission & MAP_MEM_VM_COPY)) {
 			// a range that is already shared (by mach_vm_remap) is shared through its existing object
 			dtape_map_shared_entry_t* existing[8];
@@ -1093,7 +1113,8 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 				// the child maps the same memfd.
 				//
 				// A range that is already a shared host mapping (a file, or a mapping of another
-				// named entry) keeps its mapping, and the entry gets a snapshot of its contents.
+				// named entry) keeps its mapping, and the entry gets a snapshot of its contents
+				// (unless the task holds a descriptor for the file: see above).
 				if (dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, map_size / (page_mask + 1), dtape_linux_protection(region_protection), map_start, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != map_start) {
 					// The mapping may still have been made (e.g. when the call to map it was interrupted by a signal
 					// and the request is restarted after it). Keep the object until this thread's next message is sent,
