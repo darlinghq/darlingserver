@@ -147,6 +147,12 @@ namespace DarlingServer {
 		 */
 		Image readImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted);
 
+		/**
+		 * How many times every code page of an image was hashed (as opposed to answered from what an earlier
+		 * check of the same, unchanged file found). For tests.
+		 */
+		uint64_t pageVerificationRuns();
+
 		// Validate the signature passed to F_ADDFILESIGS_FOR_DYLD_SIM and return its signed end.
 		// Returns zero or a negative Linux errno.
 		int verifySimulatorLoader(int fd, uint64_t imageOffset, uint64_t signatureOffset, uint64_t signatureSize, uint64_t& signedEnd);
