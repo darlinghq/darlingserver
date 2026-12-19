@@ -1233,7 +1233,10 @@ void DarlingServer::Call::KqchanMachPortOpen::processCall() {
 				code = -ESRCH;
 			}
 
-			process->registerKqchan(kqchan);
+			// a kqchan whose setup failed has no socket for anything to monitor, so nothing would ever unregister it
+			if (code == 0) {
+				process->registerKqchan(kqchan);
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -1261,7 +1264,10 @@ void DarlingServer::Call::KqchanProcOpen::processCall() {
 				code = -ESRCH;
 			}
 
-			process->registerKqchan(kqchan);
+			// a kqchan whose setup failed has no socket for anything to monitor, so nothing would ever unregister it
+			if (code == 0) {
+				process->registerKqchan(kqchan);
+			}
 		} else {
 			code = -ESRCH;
 		}
