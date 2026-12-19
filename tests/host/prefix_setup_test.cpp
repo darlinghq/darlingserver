@@ -210,6 +210,42 @@ static void testMirror() {
 	chmod(at("m/lower/ro").c_str(), 0755);
 }
 
+// A directory of the prefix that the user cannot write to (the guest's root took it over) does not make the update fail
+// or complain: the new directory below it stays the image's, the user's own directories elsewhere are still mirrored.
+static void testMirrorUnwritableDirectory() {
+	mkdirs("u");
+	mkdirs("u/lower");
+	mkdirs("u/lower/System");
+	mkdirs("u/lower/System/Frameworks");
+	mkdirs("u/lower/System/Frameworks/New.framework");
+	mkdirs("u/lower/System/Frameworks/New.framework/Versions");
+	mkdirs("u/lower/Other");
+	mkdirs("u/lower/Other/New.framework");
+	mkdirs("u/upper");
+	mkdirs("u/upper/System");
+	mkdirs("u/upper/System/Frameworks", 0555);
+	mkdirs("u/upper/Other");
+
+	// what the update prints goes to a file
+	std::fflush(stderr);
+	int saved = dup(STDERR_FILENO);
+	int log = open(at("u/messages").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	dup2(log, STDERR_FILENO);
+	close(log);
+	int lower = openDir("u/lower"), upper = openDir("u/upper");
+	mirrorDirectories(lower, upper);
+	close(lower);
+	close(upper);
+	std::fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+
+	CHECK(!exists("u/upper/System/Frameworks/New.framework"), "a directory is not created below one the user cannot write to");
+	CHECK(readFile("u/messages").empty(), "and the update does not report it as an error");
+	CHECK(exists("u/upper/Other/New.framework"), "a missing directory below a writable one is still created");
+	chmod(at("u/upper/System/Frameworks").c_str(), 0755);
+}
+
 static void testCopy() {
 	mkdirs("c");
 	mkdirs("c/lower");
@@ -530,6 +566,7 @@ int main(int argc, char** argv) {
 	testSplitPath();
 	testDirChecks();
 	testMirror();
+	testMirrorUnwritableDirectory();
 	testCopy();
 	testCopyWithoutOwners();
 	testCopiedLinks();

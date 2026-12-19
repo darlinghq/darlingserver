@@ -136,6 +136,13 @@ void mirrorBelow(int lowerFd, int upperFd, const std::string& path) {
 		}
 
 		bool created = mkdirat(upperFd, name, 0700) == 0;
+		if (!created && (errno == EACCES || errno == EPERM)) {
+			// The directory above is in the prefix but not the user's to change: the guest's root
+			// made it (or took it over) and keeps it. The new directory then stays what it is
+			// in the image, which is how every directory behaved before the mirroring existed, and
+			// nothing under it can be created either. This is no failure of the update.
+			continue;
+		}
 		if (!created && errno != EEXIST) {
 			failed("create", childPath);
 			continue;
