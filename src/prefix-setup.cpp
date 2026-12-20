@@ -25,6 +25,8 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <map>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
 
@@ -134,6 +136,13 @@ void mirrorBelow(int lowerFd, int upperFd, const std::string& path) {
 		}
 
 		bool created = mkdirat(upperFd, name, 0700) == 0;
+		if (!created && (errno == EACCES || errno == EPERM)) {
+			// The directory above is in the prefix but not the user's to change: the guest's root
+			// made it (or took it over) and keeps it. The new directory then stays what it is
+			// in the image, which is how every directory behaved before the mirroring existed, and
+			// nothing under it can be created either. This is no failure of the update.
+			continue;
+		}
 		if (!created && errno != EEXIST) {
 			failed("create", childPath);
 			continue;
@@ -163,7 +172,30 @@ void mirrorBelow(int lowerFd, int upperFd, const std::string& path) {
 	}
 }
 
-bool copyBelow(int lowerFd, int upperFd, const std::string& path);
+// Only copies created in this traversal may supply a hard link. Pin the copy
+// itself, never a pathname in the user's tree or an inode in the installation.
+struct CopiedFile {
+	Fd fd;
+	timespec lowerChange;
+	nlink_t names = 1;
+
+	CopiedFile(int out, const struct stat& from):
+		fd(fcntl(out, F_DUPFD_CLOEXEC, 0)), lowerChange(from.st_ctim) {}
+};
+struct CopiedLinks {
+	std::map<std::pair<dev_t, ino_t>, CopiedFile> files;
+	size_t limit = 64;
+
+	CopiedLinks() {
+		// Bound the extra descriptors retained for incomplete link groups.
+		struct rlimit descriptors;
+		if (getrlimit(RLIMIT_NOFILE, &descriptors) == 0 && descriptors.rlim_cur / 4 < limit) {
+			limit = descriptors.rlim_cur / 4;
+		}
+	}
+};
+
+bool copyBelow(int lowerFd, int upperFd, const std::string& path, CopiedLinks* links);
 
 // Whether the copy gives files the owners of the lower ones. Only root can; the copy is made by one
 // thread, and this is set once before it starts. Without it the files belong to whoever copies, and
@@ -257,7 +289,7 @@ bool updateFileAttributes(int upperFd, const char* name, const struct stat& from
 	return true;
 }
 
-bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& from, const std::string& path) {
+bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& from, const std::string& path, CopiedLinks* links) {
 	Fd in(openat(lowerFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
 	if (!in.ok()) {
 		if (unreadableByCopier(errno)) {
@@ -266,8 +298,62 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 		}
 		return failed("read", path);
 	}
-	// A new file that nobody else can open until it is complete.
-	Fd out(openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+	const auto key = std::make_pair(from.st_dev, from.st_ino);
+	if (links && from.st_nlink > 1) {
+		struct stat source;
+		if (fstat(in.get(), &source) != 0) {
+			return failed("inspect", path);
+		}
+		auto it = links->files.find(key);
+		if (!S_ISREG(source.st_mode) || source.st_dev != from.st_dev || source.st_ino != from.st_ino ||
+			compareTimespec(source.st_ctim, from.st_ctim) != 0 ||
+			(it != links->files.end() && compareTimespec(it->second.lowerChange, from.st_ctim) != 0)) {
+			errno = ESTALE;
+			return failed("copy changed lower file", path);
+		}
+		if (it != links->files.end()) {
+			auto& copy = it->second;
+			struct stat current;
+			if (fstat(copy.fd.get(), &current) != 0) {
+				return failed("inspect copy of", path);
+			}
+			if (current.st_nlink != copy.names || current.st_size != from.st_size ||
+				(current.st_mode & ALLPERMS) != copiedMode(from.st_mode) ||
+				compareTimespec(current.st_mtim, from.st_mtim) != 0) {
+				errno = ESTALE;
+				return failed("link changed copy of", path);
+			}
+			// Follow only our own descriptor. linkat never replaces the destination.
+			if (linkat(AT_FDCWD, procFdPath(copy.fd.get()).c_str(), upperFd, name, AT_SYMLINK_FOLLOW) != 0) {
+				if (errno == EEXIST) {
+					skipped(path, "it changed while being copied");
+					return true;
+				}
+				// A prefix may span filesystems, or the destination may not support links.
+				// Preserve the existing ability to copy the contents independently there.
+				if (errno != EXDEV && errno != EOPNOTSUPP && errno != EPERM && errno != EMLINK) {
+					return failed("link", path);
+				}
+			} else {
+				if (++copy.names == from.st_nlink) {
+					links->files.erase(it);
+				}
+				return true;
+			}
+		}
+	}
+	// A partial file at the final name looks like a newer user file on retry.
+	// Publish ordinary prefix copies only after their contents and metadata are ready.
+	int staged = -1;
+	if (!keepOwners && !onlyMissing) {
+		staged = openat(upperFd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+		if (staged < 0 && errno != EOPNOTSUPP) {
+			return failed("stage", path);
+		}
+	}
+	// Keep exclusive creation on filesystems without unnamed temporary files.
+	Fd out(staged >= 0 ? staged :
+		openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
 	if (!out.ok()) {
 		if (changedMeanwhile(errno)) {
 			skipped(path, "it changed while being copied");
@@ -285,7 +371,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 		if (got <= 0) {
 			if (got < 0) {
 				failed("read", path);
-				unlinkat(upperFd, name, 0);
+				if (staged < 0) unlinkat(upperFd, name, 0);
 				return false;
 			}
 			break;
@@ -297,8 +383,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 			}
 			if (put <= 0) {
 				failed("write", path);
-				// a partial copy would look newer than the lower file and never be replaced
-				unlinkat(upperFd, name, 0);
+				if (staged < 0) unlinkat(upperFd, name, 0);
 				return false;
 			}
 			done += put;
@@ -315,6 +400,27 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 	}
 	if (futimens(out.get(), times) != 0) {
 		return failed("set the times of", path);
+	}
+	// Follow only our held descriptor; linkat never replaces an existing name.
+	if (staged >= 0 && linkat(AT_FDCWD, procFdPath(out.get()).c_str(), upperFd, name, AT_SYMLINK_FOLLOW) != 0) {
+		if (errno == EEXIST) {
+			skipped(path, "it changed while being copied");
+			return true;
+		}
+		return failed("publish", path);
+	}
+	if (links && from.st_nlink > 1 && links->files.size() < links->limit) {
+		auto copy = links->files.try_emplace(key, out.get(), from);
+		if (!copy.first->second.fd.ok()) {
+			int error = errno;
+			links->files.erase(copy.first);
+			if (error != EMFILE && error != ENFILE) {
+				errno = error;
+				return failed("retain copy of", path);
+			}
+			// The file is complete; release optional tracking rather than fail the copy.
+			links->files.clear();
+		}
 	}
 	return true;
 }
@@ -337,7 +443,20 @@ bool copySymlink(int lowerFd, int upperFd, const char* name, const struct stat& 
 	return setLinkAttributes(upperFd, name, from, path);
 }
 
-bool copyDirectory(int lowerFd, int upperFd, const char* name, const struct stat& from, bool exists, const std::string& path) {
+bool copyDirectory(int lowerFd, int upperFd, const char* name, const struct stat& from, bool exists, const std::string& path, CopiedLinks* links) {
+	Fd lower(openat(lowerFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	if (!lower.ok()) {
+		if (!unreadableByCopier(errno)) {
+			return failed("read", path);
+		}
+		skipped(path, "this user cannot read it");
+		// The first copy creates an empty directory with the lower mode.
+		// A later launch need not open that directory to skip the same subtree.
+		if (exists) {
+			return true;
+		}
+	}
+
 	bool created = false;
 	if (!exists) {
 		if (mkdirat(upperFd, name, 0700) == 0) {
@@ -363,21 +482,21 @@ bool copyDirectory(int lowerFd, int upperFd, const char* name, const struct stat
 			return failed("open", path);
 		}
 		created = now.st_uid == geteuid();
-		if (created && ((keepOwners && fchown(upper.get(), from.st_uid, from.st_gid) != 0) || fchmod(upper.get(), copiedMode(from.st_mode)) != 0)) {
+		if (created && keepOwners && (fchown(upper.get(), from.st_uid, from.st_gid) != 0 ||
+				fchmod(upper.get(), copiedMode(from.st_mode)) != 0)) {
 			return failed("set the owner and permissions of", path);
 		}
 	}
 
-	Fd lower(openat(lowerFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-	if (!lower.ok()) {
-		if (unreadableByCopier(errno)) {
-			skipped(path, "this user cannot read it");
-			return true;
-		}
-		return failed("read", path);
+	bool copied = !lower.ok() || copyBelow(lower.get(), upper.get(), path, links);
+
+	// An ordinary copier needs the private mkdir mode until all children
+	// are in place. Never change permissions on an existing prefix directory.
+	if (created && !keepOwners && fchmod(upper.get(), copiedMode(from.st_mode)) != 0) {
+		return failed("set the permissions of", path);
 	}
-	if (!copyBelow(lower.get(), upper.get(), path)) {
-		return false;
+	if (!copied || !lower.ok()) {
+		return copied;
 	}
 
 	// The times last, as filling the directory changed them.
@@ -405,7 +524,7 @@ bool isOlderInstallLink(int upperFd, const char* name, const std::string& path) 
 	return up > 0 && target == target.substr(0, up) + "system-root/" + path;
 }
 
-bool copyEntry(int lowerFd, int upperFd, const char* name, const std::string& path) {
+bool copyEntry(int lowerFd, int upperFd, const char* name, const std::string& path, CopiedLinks* links) {
 	struct stat from, to;
 	if (fstatat(lowerFd, name, &from, AT_SYMLINK_NOFOLLOW) != 0) {
 		return failed("read", path);
@@ -431,7 +550,7 @@ bool copyEntry(int lowerFd, int upperFd, const char* name, const std::string& pa
 		if (exists && !S_ISDIR(to.st_mode)) {
 			return true;
 		}
-		return copyDirectory(lowerFd, upperFd, name, from, exists, path);
+		return copyDirectory(lowerFd, upperFd, name, from, exists, path, links);
 	}
 
 	if (onlyMissing && exists) {
@@ -464,16 +583,16 @@ bool copyEntry(int lowerFd, int upperFd, const char* name, const std::string& pa
 		}
 	}
 
-	return S_ISREG(from.st_mode) ? copyFile(lowerFd, upperFd, name, from, path) : copySymlink(lowerFd, upperFd, name, from, path);
+	return S_ISREG(from.st_mode) ? copyFile(lowerFd, upperFd, name, from, path, links) : copySymlink(lowerFd, upperFd, name, from, path);
 }
 
-bool copyBelow(int lowerFd, int upperFd, const std::string& path) {
+bool copyBelow(int lowerFd, int upperFd, const std::string& path, CopiedLinks* links) {
 	DirList lower(lowerFd);
 	if (!lower.ok()) {
 		return failed("read", path.empty() ? std::string("the lower directory") : path);
 	}
 	while (const char* name = lower.next()) {
-		if (!copyEntry(lower.fd(), upperFd, name, join(path, name))) {
+		if (!copyEntry(lower.fd(), upperFd, name, join(path, name), links)) {
 			return false;
 		}
 	}
@@ -548,13 +667,14 @@ void mirrorDirectories(int lowerFd, int upperFd) {
 
 bool copyTree(int lowerFd, int upperFd, bool giveLowerOwners) {
 	keepOwners = giveLowerOwners;
-	return copyBelow(lowerFd, upperFd, "");
+	CopiedLinks links;
+	return copyBelow(lowerFd, upperFd, "", giveLowerOwners ? nullptr : &links);
 }
 
 bool fillTree(int lowerFd, int upperFd) {
 	keepOwners = false;
 	onlyMissing = true;
-	bool ok = copyBelow(lowerFd, upperFd, "");
+	bool ok = copyBelow(lowerFd, upperFd, "", nullptr);
 	onlyMissing = false;
 	keepOwners = true;
 	return ok;

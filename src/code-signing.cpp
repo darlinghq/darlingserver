@@ -42,10 +42,16 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 static_assert(DSERVER_CS_CDHASH_LEN == DC_CS_CDHASH_LEN, "must match the parser");
 static_assert(DSERVER_CS_TEAM_ID_MAX == DC_CS_TEAM_ID_MAX, "must match the parser");
@@ -446,20 +452,101 @@ uint32_t DarlingServer::CodeSigning::reportedFlags(uint32_t status, uint32_t fla
 };
 
 namespace {
+	std::atomic<uint64_t> pageVerificationCount{0};
+
+	// What checking every code page of an image found, kept for the image's file as it was when it was
+	// read. Checking the pages hashes the whole image, and a shared cache is gigabytes, so doing it for
+	// every process that maps the same files stalls the server (which serves every process) for
+	// minutes during the start of a process tree such as a simulator's.
+	// The key is the file's identity: device, inode, size and the change times (the status change time
+	// moves with every write, whatever the modification time was set to), the image's offset and its
+	// CDHash.
+	class PageVerificationCache {
+	public:
+		static PageVerificationCache& sharedInstance() {
+			static PageVerificationCache instance;
+			return instance;
+		}
+
+		static std::optional<std::string> key(int fd, uint64_t offset, const dc_cs_image& image) {
+			struct stat st;
+			if (fstat(fd, &st) != 0) {
+				return std::nullopt;
+			}
+			std::string result;
+			auto append = [&](uint64_t value) {
+				result.append(reinterpret_cast<const char*>(&value), sizeof(value));
+			};
+			append(st.st_dev);
+			append(st.st_ino);
+			append(static_cast<uint64_t>(st.st_size));
+			append(static_cast<uint64_t>(st.st_mtim.tv_sec));
+			append(static_cast<uint64_t>(st.st_mtim.tv_nsec));
+			append(static_cast<uint64_t>(st.st_ctim.tv_sec));
+			append(static_cast<uint64_t>(st.st_ctim.tv_nsec));
+			append(offset);
+			append(image.page_size_log2);
+			append(image.code_slot_count);
+			append(image.code_limit);
+			result.append(reinterpret_cast<const char*>(image.cdhash), sizeof(image.cdhash));
+			return result;
+		}
+
+		bool lookup(const std::string& key, std::string& problem) {
+			std::lock_guard<std::mutex> lock(_mutex);
+			auto it = _entries.find(key);
+			if (it == _entries.end()) {
+				return false;
+			}
+			problem = it->second;
+			return true;
+		}
+
+		void store(const std::string& key, const std::string& problem) {
+			std::lock_guard<std::mutex> lock(_mutex);
+			if (_entries.size() >= maxEntries) {
+				_entries.clear();
+			}
+			_entries[key] = problem;
+		}
+
+	private:
+		static constexpr size_t maxEntries = 16384;
+		std::mutex _mutex;
+		std::unordered_map<std::string, std::string> _entries;
+	};
+
 	std::string codePageProblem(int fd, uint64_t offset, const dc_cs_image& image) {
+		auto& cache = PageVerificationCache::sharedInstance();
+		auto key = PageVerificationCache::key(fd, offset, image);
+		std::string problem;
+		if (key && cache.lookup(*key, problem)) {
+			return problem;
+		}
+
+		pageVerificationCount.fetch_add(1, std::memory_order_relaxed);
 		std::vector<uint8_t> page(static_cast<size_t>(1) << image.page_size_log2);
 		uint64_t pageSize = page.size();
-		for (uint32_t slot = 0; slot < image.code_slot_count; ++slot) {
+		// a read that fails says nothing about the contents, so only a mismatch (or a match) is kept
+		bool readable = true;
+		for (uint32_t slot = 0; slot < image.code_slot_count && problem.empty(); ++slot) {
 			size_t length = static_cast<size_t>(dc_cs_page_length(&image, slot));
 			if (!readAt(fd, offset + slot * pageSize, page.data(), length)) {
-				return "cannot read code page " + std::to_string(slot);
-			}
-			if (dc_cs_verify_page(&image, slot, page.data(), length) != 0) {
-				return "code page " + std::to_string(slot) + " does not match its hash";
+				problem = "cannot read code page " + std::to_string(slot);
+				readable = false;
+			} else if (dc_cs_verify_page(&image, slot, page.data(), length) != 0) {
+				problem = "code page " + std::to_string(slot) + " does not match its hash";
 			}
 		}
-		return {};
+		if (key && readable) {
+			cache.store(*key, problem);
+		}
+		return problem;
 	}
+}
+
+uint64_t DarlingServer::CodeSigning::pageVerificationRuns() {
+	return pageVerificationCount.load(std::memory_order_relaxed);
 }
 
 std::optional<DarlingServer::CodeSigning::Image> DarlingServer::CodeSigning::verifySharedCache(int fd, uint64_t imageOffset) {

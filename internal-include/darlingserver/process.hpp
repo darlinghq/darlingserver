@@ -274,6 +274,8 @@ namespace DarlingServer {
 		std::vector<std::shared_ptr<Thread>> threads() const;
 
 		std::string vchrootPath() const;
+		// Prepare before publishing the descriptor/path pair under _rwlock.
+		// Preparation failure leaves the previous pair and its ownership intact.
 		void setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor);
 
 		std::shared_ptr<Process> parentProcess() const;
@@ -346,6 +348,12 @@ namespace DarlingServer {
 
 		MemoryInfo memoryInfo() const;
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+		/**
+		 * Opens the file or shared memory object that has the identity `device` and `inode` (in the form of MemoryRegionInfo) through
+		 * a descriptor this process has open for it (`/proc/<pid>/fd`), and returns the new descriptor, or -1 if the process has none.
+		 * `size` receives the size of the object.
+		 */
+		int openMappedFile(uint64_t device, uint64_t inode, bool writable, uint64_t& size) const;
 		// counts the resident pages of the mapping that starts at `startAddress`, split into pages only this process
 		// maps and pages shared with other mappings (from `/proc/<pid>/smaps`); false if there is no such mapping
 		bool regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const;

@@ -184,7 +184,7 @@ int DarlingServer::IOSurfaceRegistry::release(ProcessID process, uint32_t surfac
 	if (--holder->second.references == 0) {
 		it->second.holders.erase(holder);
 		_noteReleased(process);
-		if (it->second.holders.empty()) {
+		if (it->second.holders.empty() && it->second.exportedPorts == 0) {
 			_drop(it);
 			return 0;
 		}
@@ -206,6 +206,57 @@ int DarlingServer::IOSurfaceRegistry::lookup(ProcessID process, uint32_t surface
 		return -errno;
 	}
 	*memory = copy;
+	return 0;
+};
+
+int DarlingServer::IOSurfaceRegistry::exportPort(ProcessID process, uint32_t surfaceID, int memory, int* exported) {
+	struct stat info;
+	if (memory < 0 || fstat(memory, &info) != 0) {
+		return -EBADF;
+	}
+	if (!S_ISREG(info.st_mode)) {
+		return -EINVAL;
+	}
+	std::unique_lock lock(_mutex);
+	Surface* surface = _find(surfaceID);
+	if (!surface || surface->holders.find(process) == surface->holders.end()) {
+		return -ENOENT;
+	}
+	if (surface->device != info.st_dev || surface->inode != info.st_ino) {
+		return -EINVAL;
+	}
+	if (surface->exportedPorts == UINT32_MAX) {
+		return -EOVERFLOW;
+	}
+	// Preserve the rights of the descriptor the caller supplied.
+	int copy = fcntl(memory, F_DUPFD_CLOEXEC, 0);
+	if (copy < 0) {
+		return -errno;
+	}
+	++surface->exportedPorts;
+	*exported = copy;
+	return 0;
+};
+
+int DarlingServer::IOSurfaceRegistry::releasePort(uint32_t surfaceID) {
+	std::unique_lock lock(_mutex);
+	auto it = _surfaces.find(surfaceID);
+	if (it == _surfaces.end() || it->second.exportedPorts == 0) {
+		return -ENOENT;
+	}
+	if (--it->second.exportedPorts == 0 && it->second.holders.empty()) {
+		_drop(it);
+	}
+	return 0;
+};
+
+int DarlingServer::IOSurfaceRegistry::portUseCount(ProcessID process, uint32_t surfaceID, uint32_t* count) const {
+	std::unique_lock lock(_mutex);
+	const Surface* surface = _find(surfaceID);
+	if (!surface || surface->holders.find(process) == surface->holders.end()) {
+		return -ENOENT;
+	}
+	*count = surface->exportedPorts;
 	return 0;
 };
 
@@ -320,7 +371,7 @@ void DarlingServer::IOSurfaceRegistry::forgetProcess(ProcessID process) {
 		auto next = std::next(it);
 		if (it->second.holders.erase(process) != 0) {
 			_noteReleased(process);
-			if (it->second.holders.empty()) {
+			if (it->second.holders.empty() && it->second.exportedPorts == 0) {
 				_drop(it);
 			} else {
 				_publish(it->second);

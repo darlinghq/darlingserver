@@ -20,6 +20,8 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <sys/uio.h>
 #include <darlingserver/logging.hpp>
@@ -209,22 +211,25 @@ std::string DarlingServer::Process::vchrootPath() const {
 };
 
 void DarlingServer::Process::setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor) {
-	std::unique_lock lock(_rwlock);
-	_vchrootDescriptor = directoryDescriptor;
+	// Prepare the complete candidate before replacing either published field.
+	// Keep the temporary buffer owned if readlink or string allocation fails.
+	std::unique_ptr<char[]> tmp(new char[4096]);
 
-	char* tmp = new char[4096];
-
-	auto fdPath = "/proc/self/fd/" + std::to_string(_vchrootDescriptor->fd());
-	auto len = readlink(fdPath.c_str(), tmp, 4095);
+	auto fdPath = "/proc/self/fd/" + std::to_string(directoryDescriptor->fd());
+	auto len = readlink(fdPath.c_str(), tmp.get(), 4095);
 
 	if (len < 0) {
 		throw std::system_error(errno, std::generic_category(), "readlink");
 	}
 
-	tmp[len] = '\0';
-
-	_cachedVchrootPath = std::string(tmp);
-	delete[] tmp;
+	std::string path(tmp.get(), len);
+	{
+		std::unique_lock lock(_rwlock);
+		_vchrootDescriptor.swap(directoryDescriptor);
+		_cachedVchrootPath.swap(path);
+	}
+	// The former descriptor and path are released after unlocking. Readers
+	// which retained the old descriptor continue to own that reference.
 };
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::currentProcess() {
@@ -1622,6 +1627,48 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
 	}
 
 	return thread->syncMemory(address, size, sync_flags);
+};
+
+int DarlingServer::Process::openMappedFile(uint64_t device, uint64_t inode, bool writable, uint64_t& size) const {
+	if (isDead()) {
+		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call openMappedFile");
+	}
+
+	// The mapping's file can only be found through a descriptor of the process: `/proc/<pid>/map_files` needs a capability.
+	// A descriptor is the same file when its device and inode match those of the mapping.
+	std::string directory = "/proc/" + std::to_string(_pid) + "/fd";
+	DIR* fds = opendir(directory.c_str());
+	if (!fds) {
+		return -1;
+	}
+
+	int result = -1;
+	while (struct dirent* entry = readdir(fds)) {
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+			continue;
+		}
+
+		std::string path = directory + "/" + entry->d_name;
+		struct stat st;
+		if (stat(path.c_str(), &st) < 0 || st.st_ino != inode || (((uint64_t)major(st.st_dev) << 32) | minor(st.st_dev)) != device) {
+			continue;
+		}
+
+		// a new open file description of the same file, not a duplicate of the process's (whose offset and flags are the process's)
+		int fd = open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+		if (fd < 0) {
+			continue;
+		}
+		if (fstat(fd, &st) < 0 || st.st_size <= 0) {
+			close(fd);
+			continue;
+		}
+		size = st.st_size;
+		result = fd;
+		break;
+	}
+	closedir(fds);
+	return result;
 };
 
 uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {

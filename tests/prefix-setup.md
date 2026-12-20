@@ -16,6 +16,8 @@ temporary directory. It checks:
 - the directory mirroring done at prefix creation: missing directories are created with the lower
   mode (a read-only one after its subdirectories), and a symbolic link planted in the upper tree
   where the lower tree has a directory is not followed;
+- a directory of the prefix that the user cannot write to (the guest's root took it over) is left alone by the mirroring:
+  a missing directory below it is not created and nothing is reported, while missing directories elsewhere are still created;
 - the copy mode: new, older, newer and same-time files and links, entries of another kind, and
   symbolic links and a hard link planted in the upper tree that lead out of it. Nothing outside
   the upper tree may change, a file with another hard link is not changed, and a set-group-ID bit is
@@ -24,6 +26,20 @@ temporary directory. It checks:
   tree now has a directory is replaced by it; any other link, whatever its time, is kept and not followed;
 - the fill mode used for the user template: only missing entries are created, existing files, links
   and changes are never replaced, and links are not followed;
+- an ordinary copy fills new nested read-only directories before applying their final
+  permissions. Unreadable directories retain their lower mode even when copied empty;
+- a repeated ordinary copy skips unreadable source directories and copies readable siblings,
+  while an inaccessible destination still fails when its source is readable;
+- an ordinary copy preserves regular-file hard links on a best-effort basis across subdirectories for files
+  newly copied together. Writes through one name reach its peers after a refresh,
+  leaving the installation and newer user files independent. Already split copies
+  are never joined from their contents or timestamps. Unsupported links and groups
+  beyond the bounded descriptor cache are copied independently. Incomplete groups
+  with peers outside the copied tree do not exhaust a small descriptor limit;
+- where the destination supports `O_TMPFILE`, terminating an ordinary copier after
+  one byte leaves no partial file at the final name. A retry installs the complete
+  contents, mode and timestamp. This case reports SKIP on filesystems without
+  unnamed temporary files, where the existing exclusive-create behavior remains;
 - reading the user's directories from an xdg-user-dirs `user-dirs.dirs` file: `$HOME` expansion,
   absolute paths, escapes, comments, the last line winning, and lines that are not a plain quoted
   value being ignored; and xdg-user-dir's fallback when the file or the entry is missing

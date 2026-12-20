@@ -1066,6 +1066,85 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid) {
 	});
 };
 
+// The directories of the system image are mirrored into the prefix when it is created, so that the user owns
+// them and can create files in them (a root-owned directory that only exists in the read-only lower layer
+// refuses the user, also as the guest's root). A newer Darling can bring directories the prefix has never
+// seen, so the mirroring is repeated when the image has changed since the last time. A stamp in the prefix
+// records what the image looked like then: the newest modification time and the number of directories in
+// the top levels of the image. Adding or removing a directory changes its parent's modification time, so
+// this finds every change that creates something in the top levels, without walking the whole image; one
+// deeper than the levels examined is only found together with a change above it.
+static const char mirrorStampFileName[] = ".darling-image-mirror";
+static const int mirrorStampDepth = 4;
+
+static void measureImage(int dirFd, int depth, long long& newest, size_t& count) {
+	DIR* dir = fdopendir(dirFd);
+	if (!dir) {
+		close(dirFd);
+		return;
+	}
+	struct stat self;
+	if (fstat(dirFd, &self) == 0) {
+		long long mtime = (long long) self.st_mtim.tv_sec * 1000000000LL + self.st_mtim.tv_nsec;
+		if (mtime > newest) {
+			newest = mtime;
+		}
+	}
+	count++;
+	if (depth < mirrorStampDepth) {
+		while (struct dirent* entry = readdir(dir)) {
+			if (entry->d_name[0] == '.' && (entry->d_name[1] == '\0' || (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
+				continue;
+			}
+			if (entry->d_type != DT_DIR && entry->d_type != DT_UNKNOWN) {
+				continue;
+			}
+			int childFd = openat(dirFd, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+			if (childFd >= 0) {
+				measureImage(childFd, depth + 1, newest, count);
+			}
+		}
+	}
+	closedir(dir);
+};
+
+static bool imageIdentity(std::string& identity) {
+	int fd = open(DarlingServer::Config::libexecPath().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	long long newest = 0;
+	size_t count = 0;
+	measureImage(fd, 0, newest, count);
+	identity = "1 " + std::to_string(newest) + " " + std::to_string(count) + "\n";
+	return count > 0;
+};
+
+static bool prefixMirrorIsCurrent(int prefixFd, const std::string& identity, uid_t uid, gid_t gid) {
+	int fd = openAsUser(prefixFd, mirrorStampFileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, uid, gid);
+	if (fd < 0) {
+		return false;
+	}
+	char buffer[128] = {0};
+	struct stat st;
+	ssize_t length = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ? read(fd, buffer, sizeof(buffer) - 1) : -1;
+	close(fd);
+	return length > 0 && identity == std::string(buffer, length);
+};
+
+static void recordPrefixMirror(int prefixFd, const std::string& identity, uid_t uid, gid_t gid) {
+	runAsUser(uid, gid, [prefixFd, &identity]() {
+		int fd = openat(prefixFd, mirrorStampFileName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+		if (fd < 0) {
+			fprintf(stderr, "Cannot record the mirroring of the prefix's directories: %s\n", strerror(errno));
+			return false;
+		}
+		bool ok = write(fd, identity.data(), identity.size()) == (ssize_t) identity.size();
+		close(fd);
+		return ok;
+	});
+};
+
 // What the prefix's /proc is in the unprivileged modes without a PID namespace of their own. launchd's
 // processes then share the host's process table, and the guest's /proc is the host's, reached through
 // the host root that every prefix links in as /Volumes/SystemRoot.
@@ -1310,9 +1389,28 @@ int main(int argc, char** argv) {
 
 	// This is executed once at prefix creation. The directories are created in the prefix itself, which
 	// is the upper layer of the overlay modes, before anything is mounted on it.
-	if (fix_permissions && !mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID)) {
-		fprintf(stderr, "Cannot create the prefix's directories\n");
-		exit(1);
+	// NonRoot always copies as the user. Let that copy create directories
+	// and populate them before it installs any read-only lower modes.
+	// A prefix made before the system image gained some directories mirrors them again, once per change of
+	// the image (see imageIdentity).
+	if (runMode != DarlingServer::RunMode::Mode::NonRoot) {
+		std::string identity;
+		bool known = imageIdentity(identity);
+		bool imageChanged = known && !fix_permissions && !prefixMirrorIsCurrent(prefixFd, identity, userUID, userGID);
+
+		if (imageChanged) {
+			fprintf(stderr, "The Darling image has changed: updating the directories of the prefix\n");
+		}
+		if (fix_permissions || imageChanged) {
+			if (!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID)) {
+				fprintf(stderr, "Cannot create the prefix's directories\n");
+				if (fix_permissions) {
+					exit(1);
+				}
+			} else if (known) {
+				recordPrefixMirror(prefixFd, identity, userUID, userGID);
+			}
+		}
 	}
 
 	if (runMode != DarlingServer::RunMode::Mode::NonRoot && !restoreProcMountPoint(prefixFd, userUID, userGID)) {

@@ -454,6 +454,14 @@ struct DTapeHooks {
 		}
 	};
 
+	static int dtape_hook_task_open_mapped_file(void* task_context, uint64_t device, uint64_t inode, bool writable, uint64_t* size) {
+		try {
+			return static_cast<DarlingServer::Process*>(task_context)->openMappedFile(device, inode, writable, *size);
+		} catch (...) {
+			return -1;
+		}
+	};
+
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
 		// a dead process has no regions; getNextRegion()'s ESRCH must not be thrown through the duct-tape's C code
 		try {
@@ -614,6 +622,7 @@ struct DTapeHooks {
 		.task_free_pages = dtape_hook_task_free_pages,
 		.task_map_file = dtape_hook_task_map_file,
 		.fd_identity = dtape_hook_fd_identity,
+		.task_open_mapped_file = dtape_hook_task_open_mapped_file,
 		.task_get_next_region = dtape_hook_task_get_next_region,
 		.task_get_region_residency = dtape_hook_task_get_region_residency,
 		.task_change_protection = dtape_hook_task_change_protection,

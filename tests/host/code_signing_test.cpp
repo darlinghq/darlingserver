@@ -973,6 +973,50 @@ static void testLaunchRequirement() {
 	close(fd);
 }
 
+// The result of hashing every code page is kept for a file that has not changed, so that the many
+// processes mapping the same libraries (and the multi-gigabyte shared cache files) do not each make
+// the server hash them again. Only the file as it was read is covered by an answer.
+static void testPageVerificationIsKept() {
+	auto data = readFile(fixtureDir + "/adhoc");
+	std::string path = writeWork("page-cache", data);
+
+	uint64_t before = pageVerificationRuns();
+	Image first = verifyPath(path);
+	CHECK(first.state.status == dserver_cs_status_valid, "page cache: the image is valid (" + first.error + ")");
+	CHECK(pageVerificationRuns() == before + 1, "page cache: the first check hashes the pages");
+
+	Image second = verifyPath(path);
+	CHECK(second.state.status == dserver_cs_status_valid && memcmp(second.state.cdhash, first.state.cdhash, 20) == 0,
+		"page cache: the second check gives the same answer");
+	CHECK(pageVerificationRuns() == before + 1, "page cache: an unchanged file is not hashed again");
+
+	// the same inode, with a changed code page: the earlier answer must not be reused
+	int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+	CHECK(fd >= 0, "page cache: reopen the image for writing");
+	uint8_t byte = data[0x4000 - 16] ^ 1;
+	CHECK(fd >= 0 && pwrite(fd, &byte, 1, 0x4000 - 16) == 1, "page cache: change a code page in place");
+	if (fd >= 0) {
+		close(fd);
+	}
+	Image changed = verifyPath(path);
+	CHECK(changed.state.status == dserver_cs_status_invalid, "page cache: a changed file is invalid again (" + changed.error + ")");
+	CHECK(pageVerificationRuns() == before + 2, "page cache: a changed file is hashed again");
+	Image again = verifyPath(path);
+	CHECK(again.state.status == dserver_cs_status_invalid && pageVerificationRuns() == before + 2,
+		"page cache: the answer for the changed file is kept too");
+
+	// the same bytes under another name are another file: nothing is shared by content
+	std::string other = writeWork("page-cache-copy", data);
+	Image copy = verifyPath(other);
+	CHECK(copy.state.status == dserver_cs_status_valid && pageVerificationRuns() == before + 3,
+		"page cache: another file is hashed on its own");
+
+	// without the integrity checks the pages are not hashed and nothing is looked up
+	uint64_t runs = pageVerificationRuns();
+	Image quick = verifyPath(other, 0, {}, Checks::Signature);
+	CHECK(quick.state.status == dserver_cs_status_valid && pageVerificationRuns() == runs, "page cache: no hashing when integrity is not checked");
+}
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		fprintf(stderr, "usage: %s <fixture directory> <work directory> [<tool store> <tool public key>]\n", argv[0]);
@@ -985,6 +1029,7 @@ int main(int argc, char** argv) {
 	testQuirks();
 	testReportedFlags();
 	testTampering();
+	testPageVerificationIsKept();
 	testUnparsableSignatures();
 	testDyldCacheSignature();
 	testTrustStore(argc > 4 ? argv[3] : nullptr, argc > 4 ? argv[4] : nullptr);

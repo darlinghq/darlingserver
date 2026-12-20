@@ -6,8 +6,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <signal.h>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace DarlingServer::PrefixSetup;
@@ -207,6 +210,42 @@ static void testMirror() {
 	chmod(at("m/lower/ro").c_str(), 0755);
 }
 
+// A directory of the prefix that the user cannot write to (the guest's root took it over) does not make the update fail
+// or complain: the new directory below it stays the image's, the user's own directories elsewhere are still mirrored.
+static void testMirrorUnwritableDirectory() {
+	mkdirs("u");
+	mkdirs("u/lower");
+	mkdirs("u/lower/System");
+	mkdirs("u/lower/System/Frameworks");
+	mkdirs("u/lower/System/Frameworks/New.framework");
+	mkdirs("u/lower/System/Frameworks/New.framework/Versions");
+	mkdirs("u/lower/Other");
+	mkdirs("u/lower/Other/New.framework");
+	mkdirs("u/upper");
+	mkdirs("u/upper/System");
+	mkdirs("u/upper/System/Frameworks", 0555);
+	mkdirs("u/upper/Other");
+
+	// what the update prints goes to a file
+	std::fflush(stderr);
+	int saved = dup(STDERR_FILENO);
+	int log = open(at("u/messages").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	dup2(log, STDERR_FILENO);
+	close(log);
+	int lower = openDir("u/lower"), upper = openDir("u/upper");
+	mirrorDirectories(lower, upper);
+	close(lower);
+	close(upper);
+	std::fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+
+	CHECK(!exists("u/upper/System/Frameworks/New.framework"), "a directory is not created below one the user cannot write to");
+	CHECK(readFile("u/messages").empty(), "and the update does not report it as an error");
+	CHECK(exists("u/upper/Other/New.framework"), "a missing directory below a writable one is still created");
+	chmod(at("u/upper/System/Frameworks").c_str(), 0755);
+}
+
 static void testCopy() {
 	mkdirs("c");
 	mkdirs("c/lower");
@@ -281,11 +320,110 @@ static void testCopy() {
 	outsideUntouched("c/outside", "copying does not follow links or hard links in the user's tree");
 }
 
+static void testCopiedLinks() {
+	mkdirs("links");
+	mkdirs("links/lower");
+	mkdirs("links/lower/sub");
+	mkdirs("links/upper");
+	writeFile("links/lower/a", "installed", 04755, 2000);
+	for (const char* name : {"b", "sub/c", "local"}) {
+		CHECK(link(at("links/lower/a").c_str(), at(std::string("links/lower/") + name).c_str()) == 0,
+			"prepare installed hard links");
+	}
+	writeFile("links/upper/local", "mine", 0600, 3000);
+	int lower = openDir("links/lower"), upper = openDir("links/upper");
+	CHECK(copyTree(lower, upper, false), "copy installed links without owners");
+	struct stat a, b, c;
+	CHECK(lstatOk("links/upper/a", a) && lstatOk("links/upper/b", b) && lstatOk("links/upper/sub/c", c) &&
+		a.st_dev == b.st_dev && a.st_dev == c.st_dev && a.st_ino == b.st_ino && a.st_ino == c.st_ino &&
+		a.st_nlink == 3 && (a.st_mode & 07777) == 0755, "new names share one private copy with set-ID stripped");
+	writeFile("links/upper/sub/c", "updated", 0644, 4000);
+	CHECK(copyTree(lower, upper, false), "repeat the copy with edited links");
+	CHECK(readFile("links/upper/a") == "updated" && readFile("links/upper/b") == "updated",
+		"changes through a nested name survive and reach the other names");
+	CHECK(readFile("links/lower/a") == "installed" && readFile("links/upper/local") == "mine" &&
+		modeOf("links/upper/local") == 0600, "neither the lower file nor an existing newer file joins the copy");
+	close(lower);
+	close(upper);
+}
+
+static void testLinkDescriptorLimit() {
+	mkdirs("limited");
+	mkdirs("limited/lower");
+	mkdirs("limited/upper");
+	mkdirs("limited/peers");
+	// Peers outside the copied subtree leave each tracked group incomplete.
+	for (int i = 0; i < 40; ++i) {
+		std::string name = std::to_string(i);
+		writeFile("limited/lower/" + name, "contents", 0644, 2000);
+		if (link(at("limited/lower/" + name).c_str(), at("limited/peers/" + name).c_str()) != 0) std::exit(2);
+	}
+	int lower = openDir("limited/lower"), upper = openDir("limited/upper");
+	pid_t child = fork();
+	if (child == 0) {
+		const struct rlimit limit = { 32, 32 };
+		if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(2);
+		_exit(copyTree(lower, upper, false) ? 0 : 1);
+	}
+	int status = 0;
+	CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"incomplete hard-link groups do not exhaust a small descriptor limit");
+	bool complete = true;
+	for (int i = 0; i < 40; ++i) complete &= readFile("limited/upper/" + std::to_string(i)) == "contents";
+	CHECK(complete, "files beyond the link tracking limit are still copied");
+	close(lower);
+	close(upper);
+}
+
+static void testInterruptedCopy() {
+	mkdirs("interrupted");
+	mkdirs("interrupted/lower");
+	mkdirs("interrupted/upper");
+	int lower = openDir("interrupted/lower"), upper = openDir("interrupted/upper");
+	int probe = openat(upper, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+	if (probe < 0) {
+		int error = errno;
+		CHECK(error == EOPNOTSUPP, "check unnamed-file support on the destination");
+		if (error == EOPNOTSUPP) std::puts("SKIP interrupted publication: O_TMPFILE is unsupported");
+		close(upper);
+		close(lower);
+		return;
+	}
+	close(probe);
+	writeFile("interrupted/lower/data", "complete", 04755, 2000);
+	// Stop the writer after one byte, before it can clean up a partial copy.
+	pid_t child = fork();
+	if (child == 0) {
+		const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
+		if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
+			setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+		copyTree(lower, upper, false);
+		_exit(3);
+	}
+	int status = 0;
+	CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+		WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
+	struct stat st;
+	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
+		"an interrupted copy leaves no partial installation name");
+	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "complete" &&
+		modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
+		st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
+		"retry publishes complete contents and metadata with set-ID stripped");
+	close(upper);
+	close(lower);
+}
+
 // Without root the owners cannot be given; the set-ID bits, which would name the copier, are dropped.
 static void testCopyWithoutOwners() {
 	mkdirs("n");
 	mkdirs("n/lower");
 	mkdirs("n/lower/sub", 02755);
+	mkdirs("n/lower/readonly");
+	mkdirs("n/lower/readonly/nested");
+	writeFile("n/lower/readonly/nested/data", "contents", 0444, 2000);
+	CHECK(chmod(at("n/lower/readonly/nested").c_str(), 0555) == 0 &&
+		chmod(at("n/lower/readonly").c_str(), 0555) == 0, "prepare read-only lower directories");
 	writeFile("n/lower/sub/setgid", "setgid", 02755, 2000);
 	writeFile("n/lower/setuid", "setuid", 04755, 2000);
 	writeFile("n/lower/plain", "plain", 0640, 2000);
@@ -295,7 +433,16 @@ static void testCopyWithoutOwners() {
 	mkdirs("n/upper");
 	int lower = openDir("n/lower"), upper = openDir("n/upper");
 	bool ok = copyTree(lower, upper, false);
+	if (geteuid() != 0) {
+		writeFile("n/lower/added", "second", 0644, 3000);
+		CHECK(copyTree(lower, upper, false), "restart with an unreadable lower directory");
+		CHECK(readFile("n/upper/added") == "second", "restart still copies readable siblings");
+		CHECK(modeOf("n/upper/closed") == 0300, "restart preserves the closed directory mode");
+	}
 	chmod(at("n/lower/closed").c_str(), 0755);
+	if (geteuid() != 0) {
+		CHECK(!copyTree(lower, upper, false), "an unreadable destination still fails for a readable source");
+	}
 	chmod(at("n/lower/secret").c_str(), 0644);
 	close(lower);
 	close(upper);
@@ -304,10 +451,19 @@ static void testCopyWithoutOwners() {
 	CHECK(modeOf("n/upper/setuid") == 0755, "the set-user-ID bit is dropped without owners");
 	CHECK(modeOf("n/upper/sub/setgid") == 0755, "the set-group-ID bit is dropped without owners");
 	CHECK(modeOf("n/upper/sub") == 0755, "a directory loses the set-group-ID bit too");
+	CHECK(readFile("n/upper/readonly/nested/data") == "contents" &&
+		modeOf("n/upper/readonly/nested/data") == 0444, "populate nested read-only directories before sealing them");
+	CHECK(modeOf("n/upper/readonly") == 0555 && modeOf("n/upper/readonly/nested") == 0555,
+		"new read-only directories retain their lower modes");
+	for (const char* side : {"n/lower/readonly", "n/upper/readonly"}) {
+		chmod(at(side).c_str(), 0700);
+		chmod(at(std::string(side) + "/nested").c_str(), 0700);
+	}
 	if (geteuid() != 0) {
 		struct stat st;
 		CHECK(!lstatOk("n/upper/secret", st), "a file the user cannot read is not copied");
-		CHECK(lstatOk("n/upper/closed", st) && S_ISDIR(st.st_mode), "a directory the user cannot read is created empty");
+		CHECK(lstatOk("n/upper/closed", st) && S_ISDIR(st.st_mode) && modeOf("n/upper/closed") == 0300,
+			"a directory the user cannot read is created empty with its lower mode");
 	}
 }
 
@@ -410,8 +566,12 @@ int main(int argc, char** argv) {
 	testSplitPath();
 	testDirChecks();
 	testMirror();
+	testMirrorUnwritableDirectory();
 	testCopy();
 	testCopyWithoutOwners();
+	testCopiedLinks();
+	testLinkDescriptorLimit();
+	testInterruptedCopy();
 	testFill();
 	testUserDirs();
 

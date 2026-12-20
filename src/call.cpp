@@ -833,10 +833,11 @@ void DarlingServer::Call::VchrootPath::processCall() {
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
 			if (_body.buffer_size > 0) {
-				auto tmpstr = process->vchrootPath().substr(0, _body.buffer_size - 1);
+				auto path = process->vchrootPath();
+				auto tmpstr = path.substr(0, _body.buffer_size - 1);
 				auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
 
-				fullLength = process->vchrootPath().length();
+				fullLength = path.length();
 
 				if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) {
 					// writeMemory returns a positive error code, but we want a negative one
@@ -1102,15 +1103,18 @@ void DarlingServer::Call::Vchroot::processCall() {
 	try {
 		if (auto thread = _thread.lock()) {
 			if (auto process = thread->process()) {
-				process->setVchrootDirectory(std::make_shared<FD>(_body.directory_fd));
+				// Allocation must succeed before consuming the call-owned fd.
+				// Detach it before the setter can throw during preparation.
+				auto directory = std::make_shared<FD>(_body.directory_fd);
 				_body.directory_fd = -1;
+				process->setVchrootDirectory(std::move(directory));
 			} else {
 				code = -ESRCH;
 			}
 		} else {
 			code = -ESRCH;
 		}
-	} catch (std::system_error err) {
+	} catch (const std::system_error& err) {
 		code = -err.code().value();
 	} catch (...) {
 		code = std::numeric_limits<int>::min();
@@ -3075,6 +3079,47 @@ void DarlingServer::Call::IosurfaceGetState::processCall() {
 	}
 
 	_sendReply(code, state.holders, state.memoryUsers, state.flags);
+};
+
+void DarlingServer::Call::IosurfaceCreatePort::processCall() {
+	uint32_t portName = 0;
+	int code = -ESRCH;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			int exported = -1;
+			code = IOSurfaceRegistry::sharedInstance().exportPort(process->id(), _body.surface_id, _body.memory, &exported);
+			if (code == 0) {
+				// The fileport owns the descriptor and the use, including failure paths.
+				auto release = [](void* context) {
+					IOSurfaceRegistry::sharedInstance().releasePort(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context)));
+				};
+				switch (dtape_fileport_makeport_with_release(process->_dtapeTask, exported, &portName,
+				    release, reinterpret_cast<void*>(static_cast<uintptr_t>(_body.surface_id)))) {
+					case dtape_fileport_result_ok:
+						break;
+					case dtape_fileport_result_no_resources:
+						code = -EAGAIN;
+						break;
+					case dtape_fileport_result_invalid_port:
+						code = -EINVAL;
+						break;
+				}
+			}
+		}
+	}
+
+	_sendReply(code, portName);
+};
+
+void DarlingServer::Call::IosurfacePortUseCount::processCall() {
+	uint32_t count = 0;
+	int code = -ESRCH;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = IOSurfaceRegistry::sharedInstance().portUseCount(process->id(), _body.surface_id, &count);
+		}
+	}
+	_sendReply(code, count);
 };
 
 void DarlingServer::Call::KernelControlOpen::processCall() {
