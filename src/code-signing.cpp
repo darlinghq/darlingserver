@@ -778,14 +778,17 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 		problem = codePageProblem(fd, imageOffset, image);
 	}
 
+	bool appleSoftwareSigned = false;
 	if (image.cms && image.cms_length > 0) {
 		std::string cmsProblem;
-		bool appleSoftwareSigned = false;
-		if (checkIntegrity && verifyCms(image, result.signerKey, cmsProblem, requireAppleSoftwareSignature,
-				requestsProcessResponsibility ? &appleSoftwareSigned : nullptr,
-				launch ? &result.launchIdentity : nullptr) != 0) {
+		// The signer is identified whatever the checks: it decides whether the image is a platform
+		// binary (below). Without integrity checks, a CMS signature that does not verify only means
+		// that the signer is not known.
+		if (verifyCms(image, result.signerKey, cmsProblem, requireAppleSoftwareSignature,
+				&appleSoftwareSigned, launch ? &result.launchIdentity : nullptr) != 0) {
 			result.signerKey = {};
-			if (problem.empty()) {
+			appleSoftwareSigned = false;
+			if (checkIntegrity && problem.empty()) {
 				problem = cmsProblem;
 			}
 		}
@@ -818,7 +821,11 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	}
 
 	result.state.status = dserver_cs_status_valid;
-	result.state.flags = statusFlags(image, getTaskAllow, isTrusted);
+	// <kern/cs_blobs.h>: CS_PLATFORM_BINARY marks code that is part of the platform. Code signed
+	// by Apple Software Signing is reported as a platform binary wherever it is installed (e.g.
+	// the tools inside Xcode), not only what the trust cache lists.
+	bool platform = isTrusted || (appleSoftwareSigned && problem.empty());
+	result.state.flags = statusFlags(image, getTaskAllow, platform);
 	result.state.darling_flags = isTrusted ? DSERVER_CS_TRUST_STORE : 0;
 	result.state.hash_type = image.hash_type;
 	result.state.platform = image.platform;
