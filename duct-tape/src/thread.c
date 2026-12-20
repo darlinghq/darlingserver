@@ -7,6 +7,7 @@
 #include <darlingserver/duct-tape/psynch.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/duct-tape/memory.h>
+#include <darlingserver/duct-tape/arm64-step.h>
 
 #include <kern/thread.h>
 #include <kern/ipc_tt.h>
@@ -514,8 +515,9 @@ static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* s
 };
 
 // XNU's machine_thread_set_state() for ARM_DEBUG_STATE64: validate, mask the registers and keep them with the thread
-// (a state with nothing enabled is not kept: get then returns zeros). What is enabled is armed on the host; when that
-// fails, the previous state stays armed and kept.
+// (a state with nothing enabled, SS included, is not kept: get then returns zeros). What is enabled is armed on the
+// host; when that fails, the previous state stays armed and kept. SS is armed when the thread returns to user code
+// (dtape_thread_sigexc_exit()).
 static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, const arm_debug_state64_t* state) {
 	arm_debug_state64_t masked;
 	arm_debug_state64_t previous;
@@ -523,6 +525,8 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 	bool enabled = false;
 
 	memset(&masked, 0, sizeof(masked));
+	masked.mdscr_el1 = state->mdscr_el1 & DTAPE_ARM_MDSCR_SS;
+	enabled = masked.mdscr_el1 != 0;
 	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
 		// no context ID breakpoints and no linked breakpoints or watchpoints
 		if ((state->bcr[i] & DTAPE_ARM_DBGBCR_TYPE_MASK) || (state->bcr[i] & DTAPE_ARM_DBG_CR_LINKED_MASK) || (state->wcr[i] & DTAPE_ARM_DBG_CR_LINKED_MASK)) {
@@ -536,12 +540,6 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 		masked.bvr[i] = state->bvr[i] & DTAPE_ARM_DBG_VR_ADDRESS_MASK64;
 		masked.wcr[i] = (state->wcr[i] & (DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK | DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK | DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK | DTAPE_ARM_DBG_CR_ENABLE)) | DTAPE_ARM_DBG_CR_MODE_CONTROL_USER;
 		masked.wvr[i] = state->wvr[i] & DTAPE_ARM_DBG_VR_ADDRESS_MASK64;
-	}
-
-	// single-stepping needs a ptrace tracer, which is not implemented
-	if (state->mdscr_el1 & DTAPE_ARM_MDSCR_SS) {
-		dtape_stub("ARM_DEBUG_STATE64 MDSCR_EL1.SS");
-		return KERN_NOT_SUPPORTED;
 	}
 
 	if (!enabled) {
@@ -603,6 +601,112 @@ static bool dtape_thread_arm_debug_hit_codes(dtape_thread_t* thread, uint64_t ad
 	}
 
 	return false;
+};
+
+// A trap at a step target armed by dtape_thread_arm_step(): the step is done, so SS clears and the targets are
+// forgotten, as XNU's handle_sw_step_debug() (osfmk/arm64/sleh.c) does before it reports EXC_BREAKPOINT {1, 0}.
+static bool dtape_thread_arm_step_hit(dtape_thread_t* thread, uint64_t address) {
+	bool hit = false;
+
+	thread_lock(&thread->xnu_thread);
+	for (unsigned i = 0; i < thread->step_target_count; ++i) {
+		hit = hit || thread->step_targets[i] == address;
+	}
+	if (hit) {
+		thread->arm_debug_state.mdscr_el1 &= ~DTAPE_ARM_MDSCR_SS;
+		thread->step_target_count = 0;
+	}
+	thread_unlock(&thread->xnu_thread);
+
+	return hit;
+};
+
+// Arms the debugger's breakpoints and watchpoints and, with_step, execute breakpoints on the step targets in breakpoint
+// registers the debugger leaves free.
+static kern_return_t dtape_thread_arm_debug_slots(dtape_thread_t* thread, bool with_step) {
+	arm_debug_state64_t snapshot;
+	uint64_t targets[2];
+	unsigned count;
+	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
+
+	thread_lock(&thread->xnu_thread);
+	snapshot = thread->arm_debug_state;
+	count = with_step ? thread->step_target_count : 0;
+	memcpy(targets, thread->step_targets, sizeof(targets));
+	thread_unlock(&thread->xnu_thread);
+
+	kern_return_t kr = dtape_arm_debug_state_to_slots(&snapshot, slots);
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+	unsigned armed = 0;
+	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS && armed < count; ++i) {
+		if (!slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].enabled) {
+			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)] = (dtape_hw_breakpoint_t) {
+				.enabled = true, .condition = dtape_hw_breakpoint_execute, .address = targets[armed++], .length = 4,
+			};
+		}
+	}
+	if (armed < count) {
+		return KERN_NO_SPACE;
+	}
+	return dtape_thread_arm_hw_breakpoints(thread, slots);
+};
+
+// The thread returns to user code at `state`: with SS set, arm execute breakpoints on every address the instruction
+// at its pc can go to (on pc itself for a branch to itself that is taken: it fires at once, which is what running it
+// would report). Without a state (the handler uploaded none: an S2C interrupt) the remembered targets are re-armed.
+// When arming fails, SS stays set and nothing is remembered, so no step is reported that did not happen (debugserver
+// logs the step that never stops).
+static void dtape_thread_arm_step(dtape_thread_t* thread, const dtape_arm64_thread_state_t* state) {
+	uint64_t x[31];
+	uint64_t targets[2];
+	uint32_t insn;
+	bool step;
+	unsigned remembered;
+
+	thread_lock(&thread->xnu_thread);
+	step = (thread->arm_debug_state.mdscr_el1 & DTAPE_ARM_MDSCR_SS) != 0;
+	if (state != NULL || !step) {
+		thread->step_target_count = 0;
+	}
+	remembered = thread->step_target_count;
+	thread_unlock(&thread->xnu_thread);
+	if (!step) {
+		return;
+	}
+
+	if (state == NULL) {
+		if (remembered == 0) {
+			dtape_log_error("%llu: single step: no thread state and no step in progress", thread->xnu_thread.thread_id);
+			return;
+		}
+	} else if (copyin(state->pc, &insn, sizeof(insn)) != 0) {
+		dtape_log_error("%llu: single step: the instruction at %#llx cannot be read", thread->xnu_thread.thread_id, (unsigned long long) state->pc);
+		return;
+	} else {
+		memcpy(x, state->x, sizeof(state->x));
+		x[29] = state->fp;
+		x[30] = state->lr;
+		int count = dtape_arm64_step_targets(insn, state->pc, x, state->lr, state->cpsr, targets);
+
+		thread_lock(&thread->xnu_thread);
+		memcpy(thread->step_targets, targets, sizeof(targets));
+		thread->step_target_count = count;
+		thread_unlock(&thread->xnu_thread);
+	}
+
+	kern_return_t kr = dtape_thread_arm_debug_slots(thread, true);
+	thread_lock(&thread->xnu_thread);
+	if (kr == KERN_SUCCESS) {
+		thread->step_armed = true;
+	} else {
+		thread->step_target_count = 0;
+	}
+	thread_unlock(&thread->xnu_thread);
+	if (kr != KERN_SUCCESS) {
+		dtape_log_error("%llu: single step: the step breakpoints could not be armed: %d", thread->xnu_thread.thread_id, kr);
+	}
 };
 #endif
 
@@ -819,8 +923,11 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 #if defined(__aarch64__)
 			codes[0] = EXC_ARM_BREAKPOINT;
 
-			// a hardware breakpoint or watchpoint armed through ARM_DEBUG_STATE64; the host reports its address
-			if (code == LINUX_TRAP_PERF && !dtape_thread_arm_debug_hit_codes(thread, signal_address, codes)) {
+			// a single step's breakpoint (codes {1, 0}), or a hardware breakpoint or watchpoint armed through
+			// ARM_DEBUG_STATE64; the host reports its address
+			if (code == LINUX_TRAP_PERF && dtape_thread_arm_step_hit(thread, signal_address)) {
+				codes[1] = 0;
+			} else if (code == LINUX_TRAP_PERF && !dtape_thread_arm_debug_hit_codes(thread, signal_address, codes)) {
 				dtape_log_warning("dropping a hardware breakpoint trap at %#lx that no enabled breakpoint or watchpoint claims", (unsigned long) signal_address);
 				goto out;
 			}
@@ -1022,11 +1129,24 @@ void dtape_thread_sigexc_enter2(dtape_thread_t* thread) {
 	thread->interrupt_deferred = false;
 	thread->wait_restart = false;
 	LIST_INSERT_HEAD(&thread->user_states, new_user_state, link);
+#if __aarch64__
+	bool step_armed = thread->step_armed;
+	thread->step_armed = false;
+#endif
 	thread_unlock(&thread->xnu_thread);
+
+#if __aarch64__
+	// no step breakpoint inside the handler; the targets stay remembered for the trap being handled
+	kern_return_t kr = step_armed ? dtape_thread_arm_debug_slots(thread, false) : KERN_SUCCESS;
+	if (kr != KERN_SUCCESS) {
+		dtape_log_error("%llu: the single step breakpoints could not be disarmed: %d", thread->xnu_thread.thread_id, kr);
+	}
+#endif
 };
 
 void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 	dtape_thread_user_state_t* user_state = NULL;
+	bool to_user_code = false;
 
 	thread_lock(&thread->xnu_thread);
 	user_state = LIST_FIRST(&thread->user_states);
@@ -1034,11 +1154,20 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 	// it must not be freed, and an exit without a matching enter2 has nothing allocated to pop
 	if (user_state != NULL && user_state != &thread->default_state) {
 		LIST_REMOVE(user_state, link);
+		to_user_code = LIST_FIRST(&thread->user_states) == &thread->default_state;
 	} else {
 		user_state = NULL;
 	}
 	thread_unlock(&thread->xnu_thread);
 
+#if __aarch64__
+	// the handler resumes the thread with this state (not a handler it interrupted)
+	if (to_user_code && dtape_task_for_thread(thread)->architecture == dserver_rpc_architecture_arm64) {
+		dtape_thread_arm_step(thread, user_state->has_thread_state ? &user_state->arm_thread_state : NULL);
+	}
+#else
+	(void) to_user_code;
+#endif
 	free(user_state);
 };
 
@@ -1525,6 +1654,7 @@ thread_set_state(
 				const dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
 
 				memcpy(&user_state->arm_thread_state, s, sizeof(*s));
+				user_state->has_thread_state = true;
 				return KERN_SUCCESS;
 			}
 			case DTAPE_ARM_NEON_STATE64:
@@ -1546,6 +1676,7 @@ thread_set_state(
 					return KERN_INVALID_ARGUMENT;
 
 				memcpy(&user_state->arm_thread_state, s64, sizeof(*s64));
+				user_state->has_thread_state = true;
 				return KERN_SUCCESS;
 			}
 			case ARM_DEBUG_STATE64:

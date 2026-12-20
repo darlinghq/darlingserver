@@ -304,10 +304,10 @@ target_compile_definitions(dserver_pthread_cancel_test PRIVATE
 	PTHREAD_CANCEL_FNS_INC="${gen}/pthread_cancel_fns.inc"
 )
 
-dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc)
+dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc ${root}/duct-tape/src/arm64-step.c)
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
-target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
+target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include ${root}/duct-tape/internal-include)
 
 # the A64 successor-PC decoder used to single-step arm64 threads
 dserver_host_test(arm64_step SOURCES ${host}/arm64_step_test.c ${root}/duct-tape/src/arm64-step.c)

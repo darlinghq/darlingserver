@@ -56,6 +56,9 @@ typedef struct dtape_thread_user_state {
 		};
 	};
 
+	// whether the arm64 thread state was set (an S2C interrupt's handler uploads none: it stays zero)
+	bool has_thread_state;
+
 	// the exception state of the signal frame, if the guest supplied it
 	bool has_exception_state;
 	dtape_exception_state_t exception_state;
@@ -166,6 +169,12 @@ struct dtape_thread {
 	// registers; the registers it enables are armed as perf events (thread_set_hw_breakpoints hook). All zero for a
 	// thread that has none armed.
 	arm_debug_state64_t arm_debug_state;
+
+	// MDSCR_EL1.SS: where the stepped instruction can go (arm64-step.c), armed as execute breakpoints while the thread
+	// runs user code (step_armed) and remembered until a trap at one of them reports the step
+	uint64_t step_targets[2];
+	unsigned step_target_count;
+	bool step_armed;
 #endif
 
 	struct thread xnu_thread;
