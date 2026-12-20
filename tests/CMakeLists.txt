@@ -309,6 +309,11 @@ target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
 target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
 
+# the A64 successor-PC decoder used to single-step arm64 threads
+dserver_host_test(arm64_step SOURCES ${host}/arm64_step_test.c ${root}/duct-tape/src/arm64-step.c)
+target_compile_options(dserver_arm64_step_test PRIVATE -std=gnu11)
+target_include_directories(dserver_arm64_step_test PRIVATE ${root}/duct-tape/internal-include)
+
 # the perf events behind the x86 debug registers
 dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)
 target_include_directories(dserver_hw_breakpoints_test PRIVATE ${root}/duct-tape/include)
