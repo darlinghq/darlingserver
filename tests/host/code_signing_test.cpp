@@ -919,6 +919,35 @@ static void testSimulatorLoaderSignature() {
 	close(fd);
 }
 
+static void testAppleSoftwarePlatformBinary() {
+	// a CMS signature that is not Apple Software Signing does not make a platform binary, whatever the checks
+	for (Checks checks : {Checks::Signature, Checks::Report, Checks::Enforce}) {
+		Image cms = verifyPath(fixtureDir + "/cms-signed", 0, {}, checks);
+		CHECK(cms.state.status == dserver_cs_status_valid && !(cms.state.flags & CS_PLATFORM_BINARY),
+			"cms-signed: no CS_PLATFORM_BINARY");
+	}
+
+	const char* path = std::getenv("DARLING_IOS_26_5_DYLD_SIM");
+	if (!path)
+		return;
+
+	// Apple Software Signing makes a platform binary outside the trust store too, with or without
+	// the checks of the code pages. Observed on macOS 26.7.3: csops(CS_OPS_STATUS) reports
+	// CS_PLATFORM_BINARY for the tools inside Xcode, which are not in the trust cache.
+	constexpr uint64_t sliceOffset = 16384;
+	for (Checks checks : {Checks::Signature, Checks::Report, Checks::Enforce}) {
+		Image apple = verifyPath(path, sliceOffset, {}, checks);
+		CHECK(apple.state.status == dserver_cs_status_valid && (apple.state.flags & CS_PLATFORM_BINARY) &&
+			apple.state.darling_flags == 0, "Apple Software Signing: CS_PLATFORM_BINARY (" + apple.error + ")");
+	}
+
+	// a modified page voids it where the pages are checked
+	auto tampered = readFile(path);
+	tampered.at(sliceOffset + 4096) ^= 1;
+	Image modified = verifyPath(writeWork("tampered-platform-binary", tampered), sliceOffset, {}, Checks::Report);
+	CHECK(!(modified.state.flags & CS_PLATFORM_BINARY), "Apple Software Signing with a modified page: no CS_PLATFORM_BINARY");
+}
+
 static void testLaunchRequirement() {
 	const auto adHoc = verifyFixture("adhoc");
 	std::string id(adHoc.state.identifier);
@@ -1040,6 +1069,7 @@ int main(int argc, char** argv) {
 	testSharedCacheSignature();
 	testDarlingFlagLifetime();
 	testSimulatorLoaderSignature();
+	testAppleSoftwarePlatformBinary();
 	testLaunchRequirement();
 
 	printf("%d failure(s)\n", fails);
