@@ -809,10 +809,10 @@ doneWorking:
 		_rwlock.unlock();
 		notifyDead();
 	} else {
-		if (!_terminating && !_dead && (rerunRequested || _pendingCall)) {
-			// a call or resume arrived while we were running; pending interrupts follow once it finishes
+		if (!_terminating && !_dead && rerunRequested) {
+			// a call or resume was scheduled while we were running and bailed out; pending interrupts follow once it finishes
 			Server::sharedInstance().scheduleThread(shared_from_this());
-		} else if (!_terminating && !_dead && !_pendingInterrupts.empty()) {
+		} else if (!_terminating && !_dead && !_pendingCall && !_pendingInterrupts.empty()) {
 			// we've just finished or suspended a call, so now's the time to handle interrupts
 			_pendingCall = _pendingInterrupts.front();
 			_pendingInterrupts.pop();
