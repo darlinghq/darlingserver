@@ -1238,6 +1238,14 @@ int main(int argc, char** argv) {
 	originalGID = parseIdArgument("gid", argv[3]);
 	pipefd = parseNumericArgument("pipe fd", argv[4], 0, INT_MAX);
 
+	// before any work on the prefix: Server binds <prefix>/.darlingserver.sock much later
+	try {
+		DarlingServer::checkSocketPathLength(std::string(prefix) + "/.darlingserver.sock");
+	} catch (const std::exception& e) {
+		fprintf(stderr, "%s\n", e.what());
+		exit(1);
+	}
+
 	if (argv[5][0] == '1') {
 		fix_permissions = true;
 	}

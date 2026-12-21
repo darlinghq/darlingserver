@@ -647,6 +647,14 @@ struct DTapeHooks {
 // set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
 static thread_local bool runningInline = false;
 
+// bind() uses sun_path as a NUL-terminated string and strncpy() would silently cut a longer path, leaving the socket under the cut name
+void DarlingServer::checkSocketPathLength(const std::string& path) {
+	struct sockaddr_un addr;
+	if (path.size() >= sizeof(addr.sun_path)) {
+		throw std::runtime_error("darlingserver socket path is " + std::to_string(path.size()) + " bytes, over the " + std::to_string(sizeof(addr.sun_path) - 1) + "-byte limit of sun_path: " + path + "; use a shorter prefix path");
+	}
+}
+
 DarlingServer::Server::Server(std::string prefix):
 	_prefix(prefix),
 	_socketPath(_prefix + "/.darlingserver.sock"),
