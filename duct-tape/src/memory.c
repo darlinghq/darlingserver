@@ -376,6 +376,59 @@ static void dtape_map_insert_shared_entry(dtape_map_t* map, dtape_map_shared_ent
 	}
 };
 
+bool dtape_vm_map_inherit_shared_entries(vm_map_t map, vm_map_t parent_map) {
+	dtape_map_shared_entry_t* parent_entry;
+	bool success = true;
+
+	if (!parent_map) {
+		return true;
+	}
+
+	dtape_mutex_lock(&parent_map->shared_entry_lock);
+	RB_FOREACH(parent_entry, dtape_map_shared_entry_head, &parent_map->shared_entries) {
+		dtape_map_shared_entry_t* entry = dtape_map_shared_entry_create(parent_entry->address,
+			parent_entry->size, parent_entry->page_offset, parent_entry->descriptor);
+		if (!entry) {
+			success = false;
+			break;
+		}
+		dtape_map_insert_shared_entry_locked(map, entry);
+	}
+	dtape_mutex_unlock(&parent_map->shared_entry_lock);
+
+	return success;
+};
+
+int dtape_task_register_shared_memory(dtape_task_t* task, int fd, uint64_t address, uint64_t size) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+	dtape_map_shared_descriptor_t* descriptor;
+	dtape_map_shared_entry_t* entry;
+
+	if (fd < 0) {
+		return EBADF;
+	}
+	if (size == 0 || (address & (page_size - 1)) != 0 ||
+		(size & (page_size - 1)) != 0 || address + size < address) {
+		close(fd);
+		return EINVAL;
+	}
+
+	descriptor = dtape_map_shared_descriptor_create(fd, size);
+	if (!descriptor) {
+		close(fd);
+		return ENOMEM;
+	}
+	entry = dtape_map_shared_entry_create(address, size, 0, descriptor);
+	if (!entry) {
+		dtape_map_shared_descriptor_release(descriptor);
+		return ENOMEM;
+	}
+
+	dtape_map_insert_shared_entry(task->xnu_task.map, entry);
+	dtape_map_shared_descriptor_release(descriptor);
+	return 0;
+};
+
 /**
  * Returns entries in-order.
  * If the number of entries returned is equal to the space provided and the address of the last entry returned still falls
