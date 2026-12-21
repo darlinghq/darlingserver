@@ -418,6 +418,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Thread::activeCall() const {
 void DarlingServer::Thread::makePendingCallActive() {
 	std::unique_lock lock(_rwlock);
 	_activeCall = _pendingCall;
+	_activeCallSinceNs = Server::monotonicNs();
 	_pendingCall = nullptr;
 	// Darwin's BSD syscall dispatch gives every call a fresh `int32_t retval = 0`, and a trap body may leave it
 	// untouched when there is nothing to report (ulock_wake with ULF_NO_ERRNO does). Reset it for every call so
@@ -701,6 +702,7 @@ void DarlingServer::Thread::doWork() {
 			_interruptedContinuation = _continuationCallback;
 			_continuationCallback = nullptr;
 			_interrupts.top().interruptedCall = _activeCall;
+			_interrupts.top().interruptedCallSinceNs = _activeCallSinceNs;
 			_activeCall = nullptr;
 		}
 
@@ -2257,6 +2259,61 @@ bool DarlingServer::Thread::fillMachPortChannel(dtape_kqchan_mach_port_t* channe
 bool DarlingServer::Thread::isDead() const {
 	std::shared_lock lock(_rwlock);
 	return _dead;
+};
+
+void DarlingServer::Thread::describeState(std::ostream& out) const {
+	// identity fields never change after construction, so they need no lock
+	out << "thread tid=" << _tid << " nsid=" << _nstid;
+	// a copy, like `process()` returns, so this does not depend on the member's lifetime
+	if (auto process = _process) {
+		out << " pid=" << process->id();
+	}
+
+	// the thread whose lock is held by a stuck microthread is the one this must show, so never wait for it
+	std::shared_lock lock(_rwlock, std::try_to_lock);
+	if (!lock.owns_lock()) {
+		out << ": state unavailable (lock held)";
+		return;
+	}
+
+	// members are read directly: `activeCall()` and `pendingCall()` take `_rwlock` again, and so does anything richer
+	// than `Process::id()` on the process (its own lock may be held by the stuck microthread)
+	auto describeCall = [&](const char* name, const std::shared_ptr<Call>& call) {
+		if (call) {
+			out << " " << name << "=" << Call::callNumberToString(call->number()) << "(" << static_cast<unsigned int>(call->number()) << ")";
+		} else {
+			out << " " << name << "=none";
+		}
+	};
+
+	out << ": dead=" << _dead;
+	describeCall("activeCall", _activeCall);
+	if (_activeCall) {
+		out << " activeCallAgeMs=" << (Server::monotonicNs() - _activeCallSinceNs) / 1000000;
+	}
+	describeCall("pendingCall", _pendingCall);
+	out << " deferReplyForS2C=" << _deferReplyForS2C;
+	out << " deferredReply=" << _deferredReply.has_value();
+	out << " s2cReply=" << _s2cReply.has_value();
+	out << " s2cCallInFlight=" << _s2cCallInFlight;
+	out << " s2cStaleReplyPending=" << _s2cStaleReplyPending;
+	out << " s2cStaleReplyUsedInterrupt=" << _s2cStaleReplyUsedInterrupt;
+	out << " s2cInterruptAbandoned=" << _s2cInterruptAbandoned;
+	out << " s2cPins=" << _s2cPins;
+	out << " interruptedForSignal=" << _interruptedForSignal;
+	out << " interrupts=" << _interrupts.size();
+	if (!_interrupts.empty()) {
+		const auto& top = _interrupts.top();
+		out << " topSignal=" << top.signal;
+		describeCall("interruptedCall", top.interruptedCall);
+		if (top.interruptedCall) {
+			out << " interruptedCallAgeMs=" << (Server::monotonicNs() - top.interruptedCallSinceNs) / 1000000;
+		}
+		out << " topSavedReplies=" << top.savedReplies.size();
+	}
+	out << " pendingSavedReplies=" << _pendingSavedReplies.size();
+	out << " addressEmpty=" << _address.isEmpty();
+	out << " rpcRingLane=" << !!_rpcRingLane;
 };
 
 void DarlingServer::Thread::_dispose() {
