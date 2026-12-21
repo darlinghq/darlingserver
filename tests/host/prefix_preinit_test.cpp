@@ -20,6 +20,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#ifdef PREFIX_PREINIT_NO_OPENAT2
+#undef SYS_openat2
+#endif
 #include PREFIX_PREINIT_INC
 
 static int fails;
