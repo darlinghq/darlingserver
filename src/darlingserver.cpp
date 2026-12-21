@@ -1200,10 +1200,18 @@ static bool restoreProcMountPoint(int prefixFd, uid_t uid, gid_t gid) {
 };
 
 #if DSERVER_ASAN
-static void handle_sigusr1(int signum) {
+static void handle_leak_check(int signum) {
 	__lsan_do_recoverable_leak_check();
 };
 #endif
+
+// a handler can run on any thread, so it does nothing but flag the request and wake the main loop
+static void handle_sigusr1(int signum) {
+#if DSERVER_ASAN
+	handle_leak_check(signum);
+#endif
+	DarlingServer::Server::requestStateDump();
+};
 
 int main(int argc, char** argv) {
 	const char* prefix = NULL;
@@ -1581,14 +1589,12 @@ int main(int argc, char** argv) {
 	// SIGPIPE survives execve() and launchd (and every process it spawns) must start with the default.
 	signal(SIGPIPE, SIG_IGN);
 
-#if DSERVER_ASAN
-	// set up a signal handler to print leak info
-	struct sigaction leak_info_action;
-	leak_info_action.sa_handler = handle_sigusr1;
-	leak_info_action.sa_flags = SA_RESTART;
-	sigemptyset(&leak_info_action.sa_mask);
-	sigaction(SIGUSR1, &leak_info_action, NULL);
-#endif
+	// SIGUSR1 logs the state of every thread (and, in a sanitizer build, also runs the leak check)
+	struct sigaction state_dump_action;
+	state_dump_action.sa_handler = handle_sigusr1;
+	state_dump_action.sa_flags = SA_RESTART;
+	sigemptyset(&state_dump_action.sa_mask);
+	sigaction(SIGUSR1, &state_dump_action, NULL);
 
 	// our IDs no longer change, so the credentials sent with every message can be cached
 	DarlingServer::Message::initializeServerCredentials();

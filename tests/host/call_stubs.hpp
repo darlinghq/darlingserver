@@ -85,7 +85,7 @@ namespace DarlingServer {
 		std::vector<char>& data() { return bytes; }
 		pid_t pid() const { return kernelPid; }
 		uid_t uid() const { return kernelUid; }
-		Address address() const { return addr; }
+		const Address& address() const { return addr; }
 		void setAddress(Address a) { addr = a; }
 		std::vector<int> descriptors() const { std::vector<int> r; for (int fd : fds) if (fd != -1) r.push_back(fd); return r; }
 		int extractDescriptorAtIndex(size_t index) {
