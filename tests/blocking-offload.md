@@ -18,7 +18,9 @@ It checks that:
   microthread the work runs in place;
 - an interrupt_enter handled while the call waits for its work resumes the
   call, which goes back to waiting, and the call and then the interrupt finish
-  once the work is done.
+  once the work is done;
+- blocking work of another call runs while earlier blocking work can't finish
+  (with one blocking worker, as before, it waited for the earlier work).
 
 `BENCH="<seconds> [calls]"` also prints the latency of fast calls arriving
 every millisecond during a slow call of that many seconds, with the work done
