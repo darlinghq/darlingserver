@@ -1231,6 +1231,13 @@ calls = [
 		('address', 'uint64_t'),
 		('size', 'uint64_t'),
 	], []),
+
+	# Forget mappings removed or replaced by the task. Appended so existing call
+	# numbers stay stable.
+	('unregister_shared_memory', [
+		('address', 'uint64_t'),
+		('size', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

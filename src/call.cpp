@@ -1326,6 +1326,19 @@ void DarlingServer::Call::RegisterSharedMemory::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::UnregisterSharedMemory::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = -dtape_task_unregister_shared_memory(process->_dtapeTask,
+				_body.address, _body.size);
+		}
+	}
+
+	_sendReply(code);
+};
+
 void DarlingServer::Call::FileportMakefd::processCall() {
 	int code = 0;
 	int fd = -1;
