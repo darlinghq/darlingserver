@@ -9,6 +9,7 @@
 #include MICROTHREAD_INC
 
 using DarlingServer::Call;
+using DarlingServer::Server;
 using DarlingServer::Thread;
 
 class Gate {
@@ -186,11 +187,43 @@ static void runStaleContinuation() {
 	std::puts("PASS stale continuation is dropped");
 }
 
+// The reply of a running call reaches the guest before the worker finishes, so the guest's next call stores itself
+// and schedules a second worker while the first still has `_running` set. That worker must not lose the call.
+static void runCallDuringRun() {
+	auto thread = std::make_shared<Thread>();
+	int scheduled = 0;
+	bool secondRan = false;
+	Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread> t) {
+		check(t == thread, "the running thread is the one rescheduled");
+		++scheduled;
+	};
+	thread->_pendingCall = std::make_shared<Call>();
+	thread->_pendingCall->body = [&] {
+		{
+			std::unique_lock lock(thread->_rwlock);
+			thread->_pendingCall = std::make_shared<Call>();
+			thread->_pendingCall->body = [&] { secondRan = true; };
+		}
+		std::thread([&] { thread->doWork(); }).join();
+		check(!secondRan, "a second worker does not run a running microthread");
+	};
+	thread->doWork();
+	check(scheduled == 1, "the next call that arrived during the run is rescheduled");
+	thread->doWork();
+	check(secondRan, "the rescheduled worker runs the next call");
+	check(!thread->_rerunRequested, "the re-run request is consumed");
+	thread->doWork();
+	check(scheduled == 1, "a worker with nothing to do does not reschedule");
+	Server::sharedInstance().scheduler = nullptr;
+	std::puts("PASS a call arriving during a run is rescheduled");
+}
+
 int main() {
 	for (auto mode : {Mode::Call, Mode::Continuation, Mode::Syscall, Mode::Replacement,
 		Mode::Unlock, Mode::Interrupt, Mode::InterruptedContinuation})
 		run(mode);
 	runLockHandoff();
 	runStaleContinuation();
+	runCallDuringRun();
 	return 0;
 }

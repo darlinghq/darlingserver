@@ -116,6 +116,8 @@ namespace DarlingServer {
 		HardwareBreakpoints::ThreadBreakpoints _hwBreakpoints;
 		std::function<void()> _continuationCallback = nullptr;
 		bool _running = false;
+		// a worker was scheduled while another still ran this thread; the running worker reschedules it when done
+		bool _rerunRequested = false;
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
 		std::shared_ptr<RpcRingLane> _rpcRingLane;
