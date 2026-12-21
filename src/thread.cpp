@@ -1435,6 +1435,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 };
 
 std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable) {
+	// no message is sent while `_rwlock` is held: a send can run a message's failure callback, which takes it
 	std::optional<Message> reply = std::nullopt;
 	bool usingInterrupt = false;
 
@@ -1559,6 +1560,39 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 
 	s2cLog.debug() << *this << ": Going to send S2C message" << s2cLog.endLog;
 
+	// a dropped call is never answered, so the wait below would last for ever
+	call.setSendFailureCallback([weakSelf = weak_from_this()](int err) {
+		auto self = weakSelf.lock();
+		if (!self || !self->_s2cPin(true)) {
+			return;
+		}
+		bool wake = false;
+		bool releaseInterrupt = false;
+		{
+			std::unique_lock lock(self->_rwlock);
+			if (self->_s2cCallInFlight && !self->_s2cSendFailed) {
+				self->_s2cSendFailed = true;
+				self->_s2cSendFailedErrno = err;
+				wake = true;
+			} else if (!self->_s2cCallInFlight && self->_s2cStaleReplyPending) {
+				// one S2C call at a time, so the abandoned call this state belongs to is the dropped one; it never
+				// reached the client, so nothing was mapped and nothing is undone
+				releaseInterrupt = self->_s2cStaleReplyUsedInterrupt;
+				self->_s2cStaleReplyPending = false;
+				self->_s2cStaleReplyUsedInterrupt = false;
+				self->_s2cStaleMappingLength = 0;
+				self->_s2cStaleMappingReusable = false;
+			}
+		}
+		if (wake && self->_s2cReplySempahore) {
+			dtape_semaphore_up(self->_s2cReplySempahore);
+		}
+		if (releaseInterrupt) {
+			dtape_semaphore_up(self->_s2cInterruptExitSemaphore);
+		}
+		self->_s2cUnpin();
+	});
+
 	// send the call
 	Server::sharedInstance().sendMessage(std::move(call));
 
@@ -1567,12 +1601,53 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 	// if we were woken without one (e.g. for a reply we already took after an interrupted wait).
 	while (true) {
 		bool interrupted = !dtape_semaphore_down_simple(_s2cReplySempahore);
+		std::optional<Message> deferredToSend = std::nullopt;
 
 		std::unique_lock lock(_rwlock);
+
+		// whatever the outcome, the flag must not outlive this call
+		const bool sendFailed = std::exchange(_s2cSendFailed, false);
+		const int sendFailedErrno = std::exchange(_s2cSendFailedErrno, 0);
+
+		// takes the replies that were deferred while this call was in flight; the caller sends it after releasing `_rwlock`
+		auto takeDeferredLocked = [&]() {
+			if (_deferReplyForS2C) {
+				_deferReplyForS2C = false;
+				if (_deferredReply) {
+					deferredToSend = std::move(_deferredReply);
+					_deferredReply = std::nullopt;
+				}
+			}
+		};
 
 		if (_s2cReply) {
 			reply = std::move(_s2cReply);
 			_s2cReply = std::nullopt;
+		} else if (_dead) {
+			// the thread died without answering
+			_s2cCallInFlight = false;
+			takeDeferredLocked();
+			lock.unlock();
+			if (deferredToSend) {
+				Server::sharedInstance().sendMessage(std::move(*deferredToSend));
+			}
+			_s2cFailIfDead(_s2cReplySempahore, true, outErrno);
+			return std::nullopt;
+		} else if (sendFailed) {
+			// a dropped call is never answered, so it must not become a stale reply (the interrupted branch below)
+			outErrno = sendFailedErrno ? sendFailedErrno : EIO;
+			_s2cCallInFlight = false;
+			takeDeferredLocked();
+			lock.unlock();
+			if (deferredToSend) {
+				Server::sharedInstance().sendMessage(std::move(*deferredToSend));
+			}
+			if (usingInterrupt) {
+				// the guest is parked in its S2C signal handler until this is raised; no reply will come to do it
+				dtape_semaphore_up(_s2cInterruptExitSemaphore);
+			}
+			dtape_semaphore_up(_s2cPerformSempahore);
+			return std::nullopt;
 		} else if (interrupted) {
 			// the client has been asked to perform the call (and will still do so), but we're not going to wait for it.
 			// remember that its reply is stale when it arrives, so that it isn't mistaken for the reply to a later call.
@@ -1584,31 +1659,15 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 
 			// if we had replies deferred, release them: the client handles the S2C call first (it was sent first),
 			// so it doesn't matter that the reply to the interrupted call is still to come.
-			if (_deferReplyForS2C) {
-				_deferReplyForS2C = false;
-				if (_deferredReply) {
-					Server::sharedInstance().sendMessage(std::move(*_deferredReply));
-					_deferredReply = std::nullopt;
-				}
-			}
+			takeDeferredLocked();
 
 			lock.unlock();
+			if (deferredToSend) {
+				Server::sharedInstance().sendMessage(std::move(*deferredToSend));
+			}
 			s2cLog.debug() << *this << ": S2C reply wait interrupted; reply will be discarded" << s2cLog.endLog;
 			dtape_semaphore_up(_s2cPerformSempahore);
 			return abandonedForInterrupt();
-		} else if (_dead) {
-			// the thread died without answering
-			_s2cCallInFlight = false;
-			if (_deferReplyForS2C) {
-				_deferReplyForS2C = false;
-				if (_deferredReply) {
-					Server::sharedInstance().sendMessage(std::move(*_deferredReply));
-					_deferredReply = std::nullopt;
-				}
-			}
-			lock.unlock();
-			_s2cFailIfDead(_s2cReplySempahore, true, outErrno);
-			return std::nullopt;
 		} else {
 			continue;
 		}
@@ -1616,12 +1675,10 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 		_s2cCallInFlight = false;
 
 		// if we had replies deferred, now's the time to send them
-		if (_deferReplyForS2C) {
-			_deferReplyForS2C = false;
-			if (_deferredReply) {
-				Server::sharedInstance().sendMessage(std::move(*_deferredReply));
-				_deferredReply = std::nullopt;
-			}
+		takeDeferredLocked();
+		lock.unlock();
+		if (deferredToSend) {
+			Server::sharedInstance().sendMessage(std::move(*deferredToSend));
 		}
 		break;
 	}
@@ -1966,6 +2023,7 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 		dtape_thread_returning_to_user(_dtapeThread);
 	}
 
+	std::optional<Message> toSend = std::nullopt;
 	std::unique_lock lock(_rwlock);
 
 	if (expectedCall && expectedCall->armingRefused()) {
@@ -1984,6 +2042,8 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	if (expectedCall && expectedCall->rpcRingReply()) {
 		auto lane = expectedCall->rpcRingReply();
 		// These calls require the client to block signals until completion.
+		// the one send-shaped call left under `_rwlock`: it goes to the lane's ring and socket, not through
+		// `MessageQueue`, so it cannot run a message's failure callback and cannot re-enter this lock
 		if (!_dead && !_interruptedForSignal && !_deferReplyForS2C && lane == _rpcRingLane) {
 			lane->publish(std::move(reply));
 		} else {
@@ -1997,7 +2057,14 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	} else if (_deferReplyForS2C) {
 		_deferredReply = std::move(reply);
 	} else if (!_dead) {
-		Server::sharedInstance().sendMessage(std::move(reply));
+		toSend = std::move(reply);
+	}
+
+	// not under `_rwlock`: a send can run a message's failure callback, which takes it
+	lock.unlock();
+	// `_dead` was read before the unlock, so re-check it: the client socket of a thread that died in between is gone
+	if (toSend && !isDead()) {
+		Server::sharedInstance().sendMessage(std::move(*toSend));
 	}
 };
 

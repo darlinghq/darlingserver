@@ -127,6 +127,9 @@ namespace DarlingServer {
 		std::optional<Message> _s2cReply = std::nullopt;
 		// true from the moment an S2C call is sent until its reply is consumed or abandoned; guarded by `_rwlock`
 		bool _s2cCallInFlight = false;
+		// set when the server dropped the in-flight S2C call instead of sending it (so no reply will ever come), with the errno; guarded by `_rwlock`
+		bool _s2cSendFailed = false;
+		int _s2cSendFailedErrno = 0;
 		// true while an S2C call that was sent, but whose reply we stopped waiting for (the wait was interrupted), is still unanswered.
 		// the client still performs the call and replies; that reply must be discarded when it arrives.
 		// no other S2C call is sent to the thread until then, so a reply can never be matched to the wrong call

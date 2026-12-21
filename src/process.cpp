@@ -541,6 +541,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			std::unique_lock threadLock(mainThread->_rwlock);
 			mainThread->_s2cReply = std::nullopt;
 			mainThread->_s2cCallInFlight = false;
+			mainThread->_s2cSendFailed = false;
+			mainThread->_s2cSendFailedErrno = 0;
 			mainThread->_s2cStaleReplyPending = false;
 			mainThread->_s2cStaleReplyUsedInterrupt = false;
 			mainThread->_s2cInterruptAbandoned = 0;

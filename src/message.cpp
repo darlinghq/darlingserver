@@ -137,6 +137,8 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
 void DarlingServer::Message::_initWithOther(Message&& other) {
 	_sendNotificationCallback = std::move(other._sendNotificationCallback);
 	other._sendNotificationCallback = nullptr;
+	_sendFailureCallback = std::move(other._sendFailureCallback);
+	other._sendFailureCallback = nullptr;
 
 	_buffer = std::move(other._buffer);
 	_socketAddress = std::move(other._socketAddress);
@@ -520,6 +522,14 @@ void DarlingServer::Message::setSendNotificationCallback(std::function<void()> s
 	_sendNotificationCallback = sendNotificationCallback;
 };
 
+std::function<void(int)> DarlingServer::Message::sendFailureCallback() const {
+	return _sendFailureCallback;
+};
+
+void DarlingServer::Message::setSendFailureCallback(std::function<void(int)> sendFailureCallback) {
+	_sendFailureCallback = sendFailureCallback;
+};
+
 //
 // message queue
 //
@@ -586,6 +596,9 @@ std::optional<DarlingServer::Message> DarlingServer::MessageQueue::pop() {
 
 bool DarlingServer::MessageQueue::sendMany(int socket) {
 	bool canSendMore = true;
+	// run after `_lock` is released: a failure callback may wake a thread that pushes to this queue
+	std::vector<std::pair<std::function<void(int)>, int>> failures;
+	{
 	std::scoped_lock lock(_lock);
 	const bool wasOutOfMemory = _outOfMemory;
 	_outOfMemory = false;
@@ -650,6 +663,9 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 					static std::atomic<uint64_t> dropped{0};
 					messageLog.error() << "Dropping outgoing message (its client gets no reply): " << strerror(err) << " (" << ++dropped << " so far)" << messageLog.endLog;
 				}
+				if (auto failureCb = _messages.front().sendFailureCallback()) {
+					failures.emplace_back(std::move(failureCb), err);
+				}
 				_messages.pop_front();
 				ret = 0;
 			}
@@ -661,6 +677,17 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 			if (cb) {
 				cb();
 			}
+		}
+	}
+	}
+
+	for (auto& [failureCb, err] : failures) {
+		try {
+			failureCb(err);
+		} catch (const std::exception& e) {
+			messageLog.error() << "Send failure callback threw: " << e.what() << messageLog.endLog;
+		} catch (...) {
+			messageLog.error() << "Send failure callback threw an unknown exception" << messageLog.endLog;
 		}
 	}
 
