@@ -1223,6 +1223,21 @@ calls = [
 	], [
 		('count', 'uint32_t'),
 	]),
+
+	# Register the memfd backing a MAP_SHARED|MAP_ANON mapping. Appended so
+	# existing call numbers stay stable.
+	('register_shared_memory', [
+		('memory', '@fd'),
+		('address', 'uint64_t'),
+		('size', 'uint64_t'),
+	], []),
+
+	# Forget mappings removed or replaced by the task. Appended so existing call
+	# numbers stay stable.
+	('unregister_shared_memory', [
+		('address', 'uint64_t'),
+		('size', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

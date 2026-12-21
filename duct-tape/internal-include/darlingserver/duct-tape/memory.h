@@ -93,6 +93,7 @@ struct vm_map_copy {
 
 void dtape_memory_init(void);
 vm_map_t dtape_vm_map_create(struct dtape_task* task);
+bool dtape_vm_map_inherit_shared_entries(vm_map_t map, vm_map_t parent_map);
 void dtape_vm_map_destroy(vm_map_t map);
 
 /*

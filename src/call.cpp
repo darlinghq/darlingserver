@@ -1306,6 +1306,39 @@ void DarlingServer::Call::FileportMakeport::processCall() {
 	_sendReply(code, portName);
 };
 
+void DarlingServer::Call::RegisterSharedMemory::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.memory < 0) {
+				code = -EBADF;
+			} else {
+				// The task map takes ownership of the received descriptor.
+				int memory = _body.memory;
+				_body.memory = -1;
+				code = -dtape_task_register_shared_memory(process->_dtapeTask, memory,
+					_body.address, _body.size);
+			}
+		}
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::UnregisterSharedMemory::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = -dtape_task_unregister_shared_memory(process->_dtapeTask,
+				_body.address, _body.size);
+		}
+	}
+
+	_sendReply(code);
+};
+
 void DarlingServer::Call::FileportMakefd::processCall() {
 	int code = 0;
 	int fd = -1;

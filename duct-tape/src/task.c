@@ -368,6 +368,18 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->xnu_task.active = true;
 
 	task->xnu_task.map = dtape_vm_map_create(task);
+	if (!task->xnu_task.map ||
+	    (parent_task && parent_task->bsd_proc->p_pid != nsid &&
+	     !dtape_vm_map_inherit_shared_entries(task->xnu_task.map, parent_task->xnu_task.map))) {
+		if (task->xnu_task.map) {
+			dtape_vm_map_destroy(task->xnu_task.map);
+		}
+		lck_mtx_destroy(&task->xnu_task.lock, LCK_GRP_NULL);
+		ledger_dereference(task->xnu_task.ledger);
+		free(dproc);
+		free(task);
+		return NULL;
+	}
 
 	queue_init(&task->xnu_task.semaphore_list);
 
