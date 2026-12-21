@@ -26,8 +26,9 @@
 #              text is read through Thread::runBlocking(). A Process stand-in looks up this process.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
-#   prefix_preinit  includes wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
-#              (tests/host/extract-static.sh) and runs them on prefixes in a private directory.
+#   prefix_preinit  includes openDirBelow(), wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
+#              (tests/host/extract-static.sh) and runs them on prefixes in a private directory, then,
+#              where user namespaces allow it, on prefixes with mounts under /var/run.
 #   launchd_handshake  includes sendReadyByte() and readReadyByte() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   guest_core_limit  includes guestCoreLimit() cut out of <source-root>/src/darlingserver.cpp
@@ -142,9 +143,12 @@ case $test in
 		$cxx $flags -DPROCESS_STATE_INC="\"$work/process_state.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	prefix_preinit)
-		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" wipeDir darlingPreInit > "$work/prefix_preinit.inc"
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" openDirBelow wipeDir darlingPreInit > "$work/prefix_preinit.inc"
 		$cxx $flags -DPREFIX_PREINIT_INC="\"$work/prefix_preinit.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
-    ;;
+		"$work/t" "$work"
+		"$work/t" mounts "$work" || [ $? = 77 ]
+		exit
+		;;
 	launchd_handshake)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" sendReadyByte readReadyByte > "$work/launchd_handshake.inc"
 		$cxx $flags -DLAUNCHD_HANDSHAKE_INC="\"$work/launchd_handshake.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
