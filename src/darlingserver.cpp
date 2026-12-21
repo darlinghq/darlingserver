@@ -39,7 +39,11 @@
 #include <sys/syscall.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
-#include <linux/openat2.h>
+#if !defined(__ANDROID__) && !defined(__BIONIC__) && defined(__has_include)
+	#if __has_include(<linux/openat2.h>)
+		#include <linux/openat2.h>
+	#endif
+#endif
 #include <filesystem>
 #include <climits>
 #include <string>
@@ -217,13 +221,9 @@ void setupCoredumpPattern(void)
 	}
 }
 
-// Opens the directory at the relative `path` below `parentFd` without following
-// a symbolic link or, on Linux hosts, entering another mount.
-static int openDirBelow(int parentFd, const char* path)
+// Walks the relative `path` below `parentFd` one component at a time, refusing links but not mounts.
+static int openDirBelowWalk(int parentFd, const char* path)
 {
-#if defined(__ANDROID__) || defined(__BIONIC__)
-	// Android's app seccomp filter can kill on openat2(), and an app cannot
-	// mount anything, so only links are refused, one component at a time
 	int fd = fcntl(parentFd, F_DUPFD_CLOEXEC, 0);
 	for (std::string rest = path; fd >= 0 && !rest.empty();)
 	{
@@ -236,12 +236,24 @@ static int openDirBelow(int parentFd, const char* path)
 		rest.erase(0, (slash == std::string::npos) ? slash : slash + 1);
 	}
 	return fd;
-#else
+}
+
+// Opens the directory at the relative `path` below `parentFd` without following
+// a symbolic link or, on Linux hosts with openat2(), entering another mount.
+static int openDirBelow(int parentFd, const char* path)
+{
+#if !defined(__ANDROID__) && !defined(__BIONIC__) && defined(SYS_openat2) && defined(RESOLVE_BENEATH)
 	struct open_how how = {};
 	how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
 	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS;
-	return syscall(SYS_openat2, parentFd, path, &how, sizeof(how));
+	int fd = syscall(SYS_openat2, parentFd, path, &how, sizeof(how));
+	// kernels before 5.6 (ENOSYS) and seccomp filters (EPERM) lack openat2()
+	if (fd >= 0 || (errno != ENOSYS && errno != EPERM))
+		return fd;
 #endif
+	// Android's app seccomp filter can kill on openat2(), and an app cannot
+	// mount anything, so only links are refused
+	return openDirBelowWalk(parentFd, path);
 }
 
 // Empties the directory `name` below `parentFd`, staying within Darling's own files.
