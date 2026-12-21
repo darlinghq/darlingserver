@@ -186,11 +186,73 @@ static void runStaleContinuation() {
 	std::puts("PASS stale continuation is dropped");
 }
 
+// A nested interrupt_enter is stored while an interrupted call is resumed under the override (`doWork` skips it
+// there), and the resume uses up the schedule that was meant for it. Once the override clears, the stored call must
+// be scheduled exactly once, or the guest waiting on it hangs. A call stored while the interrupted call runs still
+// has its own schedule queued, so it must not get a second one. `waits` is how often the interrupted call suspends;
+// `storeAfter` is the suspension after which it stores the call itself, or -1 for the test storing it while it waits.
+static void runOverrideStrand(unsigned waits, int storeAfter) {
+	unsigned scheduled = 0;
+	bool interruptedFinished = false, storedRan = false;
+	DarlingServer::Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread>) { ++scheduled; };
+	auto thread = std::make_shared<Thread>();
+	auto stored = std::make_shared<Call>();
+	stored->body = [&] { storedRan = true; };
+	auto interrupted = std::make_shared<Call>();
+	interrupted->body = [&] {
+		for (unsigned i = 0; i < waits; ++i) {
+			thread->suspend();
+			if (static_cast<int>(i) == storeAfter)
+				thread->_pendingCall = stored;
+		}
+		interruptedFinished = true;
+	};
+	thread->_pendingCall = interrupted;
+	thread->doWork();
+	check(thread->_suspended, "the call waits");
+
+	thread->_pendingCall = std::make_shared<Call>();
+	thread->_pendingCall->kind = Call::Number::InterruptEnter;
+	thread->_pendingCall->body = [] { Thread::_handleInterruptEnterForCurrentThread(false); };
+	thread->doWork();
+	check(waits == 1 ? interruptedFinished : (thread->_pendingCallOverride && thread->_suspended),
+		"the interrupted call finishes or waits again under the override");
+
+	if (storeAfter < 0)
+		thread->_pendingCall = stored;
+	while (!interruptedFinished) {
+		check(scheduled == 0, "nothing is scheduled while the interrupted call still waits");
+		thread->doWork();
+	}
+	check(!thread->_pendingCallOverride, "the override is gone");
+	check(!storedRan && thread->_pendingCall == stored, "the stored call has not run yet");
+	const unsigned expected = (storeAfter == static_cast<int>(waits) - 1) ? 0 : 1;
+	check(scheduled == expected, "the stored call is scheduled once, and only if its own schedule was used up");
+
+	thread->doWork();
+	check(storedRan && !thread->_pendingCall, "the stored call runs");
+	check(scheduled == expected, "running it schedules nothing more");
+
+	// a call that arrives while another runs must not find the flag left over
+	auto later = std::make_shared<Call>();
+	later->body = [&] { thread->_pendingCall = std::make_shared<Call>(); };
+	thread->_pendingCall = later;
+	thread->doWork();
+	check(scheduled == expected, "the flag does not outlive the override");
+	DarlingServer::Server::sharedInstance().scheduler = nullptr;
+	std::printf("PASS stored call under the override: waits=%u storeAfter=%d\n", waits, storeAfter);
+}
+
 int main() {
 	for (auto mode : {Mode::Call, Mode::Continuation, Mode::Syscall, Mode::Replacement,
 		Mode::Unlock, Mode::Interrupt, Mode::InterruptedContinuation})
 		run(mode);
 	runLockHandoff();
 	runStaleContinuation();
+	runOverrideStrand(2, -1);
+	runOverrideStrand(3, -1);
+	runOverrideStrand(1, 0);
+	runOverrideStrand(2, 0);
+	runOverrideStrand(2, 1);
 	return 0;
 }

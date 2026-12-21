@@ -721,6 +721,11 @@ void DarlingServer::Thread::doWork() {
 		if (_suspended && (_pendingCallOverride || !_pendingCall)) {
 			if (_pendingCallOverride) {
 				microthreadLog.info() << _tid << "(" << _nstid << "): thread was suspended with a pending call override and is now resuming with a pending call" << microthreadLog.endLog;
+				if (_pendingCall) {
+					// this schedule is used up resuming the interrupted call, not running the stored one (a nested
+					// interrupt); `doneWorking` schedules it once the override is gone
+					_runPendingCallAfterOverride = true;
+				}
 			}
 			// we were in the middle of processing a call and we need to resume now
 			_suspended = false;
@@ -808,9 +813,14 @@ doneWorking:
 		_rwlock.unlock();
 		notifyDead();
 	} else {
-		// if we have any pending interrupts, schedule them to be processed now
-		// (we've just finished or suspended a call, so now's the time to handle interrupts)
-		if (!_terminating && !_dead && !_pendingInterrupts.empty()) {
+		// the flag survives a re-suspension under the override, which would otherwise schedule a resume that spins
+		bool runStoredCall = !_pendingCallOverride && std::exchange(_runPendingCallAfterOverride, false);
+		if (runStoredCall && _pendingCall && !_terminating && !_dead) {
+			// pending interrupts follow once that call finishes or suspends
+			Server::sharedInstance().scheduleThread(shared_from_this());
+		} else if (!_terminating && !_dead && !_pendingInterrupts.empty()) {
+			// if we have any pending interrupts, schedule them to be processed now
+			// (we've just finished or suspended a call, so now's the time to handle interrupts)
 			if (_pendingCall) {
 				throw std::runtime_error("Need to schedule interrupt for processing, but thread has pending call");
 			}

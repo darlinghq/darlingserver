@@ -110,7 +110,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	std::function<void()> _interruptedContinuation;
 	libsimple_lock_t* _unlockMeWhenSuspending = nullptr;
 	bool _suspended = false, _running = false, _terminating = false, _dead = false;
-	bool _pendingCallOverride = false, _handlingInterruptedCall = false;
+	bool _pendingCallOverride = false, _handlingInterruptedCall = false, _runPendingCallAfterOverride = false;
 	bool _didSyscallReturnDuringInterrupt = false, _interruptedForSignal = false;
 	unsigned _bsdReturnValue = 0;
 	std::shared_ptr<Call> _pendingCall, _activeCall;
