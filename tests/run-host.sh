@@ -32,6 +32,8 @@
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   guest_core_limit  includes guestCoreLimit() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh) and crashes a child under the limit it gives.
+#   socket_path_length  includes checkSocketPathLength() cut out of <source-root>/src/server.cpp
+#              (tests/host/extract-static.sh); paths under, at and over the sun_path limit.
 #   prefix_setup  links <source-root>/src/prefix-setup.cpp, compiled unchanged, and runs it as the
 #              current (unprivileged) user in a private directory.
 #   run_mode  links <source-root>/src/run-mode.cpp, compiled unchanged; checks the mode decision, in
@@ -150,6 +152,10 @@ case $test in
 	guest_core_limit)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" guestCoreLimit > "$work/guest_core_limit.inc"
 		$cxx $flags -DGUEST_CORE_LIMIT_INC="\"$work/guest_core_limit.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	socket_path_length)
+		"$here/host/extract-static.sh" "$root/src/server.cpp" DarlingServer::checkSocketPathLength > "$work/socket_path_length.inc"
+		$cxx $flags -DSOCKET_PATH_LENGTH_INC="\"$work/socket_path_length.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	prefix_setup)
 		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"

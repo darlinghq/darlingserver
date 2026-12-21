@@ -32,6 +32,9 @@
 #include <darlingserver/monitor.hpp>
 
 namespace DarlingServer {
+	// throws when a socket at this path cannot be bound, because it does not fit in sockaddr_un::sun_path
+	void checkSocketPathLength(const std::string& path);
+
 	// NOTE: server instances MUST be created with `new` rather than as a normal local/stack variable
 	class Server {
 		friend class Monitor;
