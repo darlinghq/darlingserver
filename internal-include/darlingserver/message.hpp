@@ -58,6 +58,7 @@ namespace DarlingServer {
 		struct cmsghdr* _controlHeader = nullptr;
 		Address _socketAddress;
 		std::function<void()> _sendNotificationCallback = nullptr;
+		std::function<void(int)> _sendFailureCallback = nullptr;
 
 		void _initWithOther(Message&&);
 		void _cleanupSelf();
@@ -125,6 +126,12 @@ namespace DarlingServer {
 
 		std::function<void()> sendNotificationCallback() const;
 		void setSendNotificationCallback(std::function<void()> sendNotificationCallback);
+
+		/**
+		 * Called with an errno value when the message is dropped instead of sent.
+		 */
+		std::function<void(int)> sendFailureCallback() const;
+		void setSendFailureCallback(std::function<void(int)> sendFailureCallback);
 
 		/**
 		 * Returns an array of all the descritors currently owned by this Message.

@@ -1705,6 +1705,7 @@ void DarlingServer::Call::InterruptExit::processCall() {
 
 	_sendReply(0);
 
+	std::deque<Message> savedReplies;
 	{
 		std::unique_lock lock(thread->_rwlock);
 
@@ -1719,14 +1720,15 @@ void DarlingServer::Call::InterruptExit::processCall() {
 			return;
 		}
 
-		auto tmp = std::move(thread->_interrupts.top());
+		savedReplies = std::move(thread->_interrupts.top().savedReplies);
 
 		thread->_interrupts.pop();
+	}
 
-		for (auto& savedReply: tmp.savedReplies) {
-			callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
-			Server::sharedInstance().sendMessage(std::move(savedReply));
-		}
+	// not under `_rwlock`: a send can run a message's failure callback, which takes it
+	for (auto& savedReply: savedReplies) {
+		callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
+		Server::sharedInstance().sendMessage(std::move(savedReply));
 	}
 };
 
