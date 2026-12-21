@@ -1249,6 +1249,16 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 					kr = KERN_FAILURE;
 					goto out;
 				}
+
+				// The task now maps the entry's object over the range, and keeps mapping it after the entry and
+				// every mapping of the entry are gone. Record the range as a shared entry of the task, as
+				// mach_vm_remap() does for its source, so that the object stays known while the task maps it: a
+				// later entry or remap of the range then shares it again instead of taking a snapshot of it.
+				// (If the record can't be allocated, such a later request gets the snapshot.)
+				dtape_map_shared_entry_t* source_entry = dtape_map_shared_entry_create(map_start, map_size, 0, descriptor);
+				if (source_entry) {
+					dtape_map_insert_shared_entry(target_map, source_entry);
+				}
 			}
 		}
 	}
