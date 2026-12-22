@@ -1076,24 +1076,74 @@ static bool overlayIsUsable(int mergedFd) {
 	return true;
 };
 
+// Whether path is the directory open as fd, and not a symbolic link to it.
+static bool isSameDirectory(const std::string& path, int fd) {
+	struct stat named, open;
+	return lstat(path.c_str(), &named) == 0 && fstat(fd, &open) == 0 && named.st_dev == open.st_dev && named.st_ino == open.st_ino;
+};
+
+// Whether a file can be renamed from one directory to the other. The kernel refuses that between two
+// mounts, also of one filesystem, before it looks for the name.
+static bool canRenameBetween(const std::string& from, const std::string& to) {
+	return rename((from + "/.darling-no-such-file").c_str(), (to + "/.darling-no-such-file").c_str()) != 0 && errno == ENOENT;
+};
+
+// Bind-mounts the directory that holds the prefix and its work directory onto base, and sets upper and
+// work to their paths below it. Returns false, with nothing mounted, if they can't be had in one mount.
+static bool bindPrefixParent(const PinnedPrefix& prefix, int workFd, uid_t uid, gid_t gid, const std::string& base, std::string& upper, std::string& work) {
+	// The names below base are the user's to change while fuse-overlayfs resolves them, so they are only
+	// for a root that is no more than that user.
+	if (!DarlingServer::RunMode::rootIsOneUser()) {
+		return false;
+	}
+	upper = base + "/" + prefix.name;
+	work = upper + ".workdir/private";
+	if (!DarlingServer::PrefixSetup::isPlainOptionPath(upper) || !makeSetupDir(base)) {
+		return false;
+	}
+	int parentFd = openAsUser(AT_FDCWD, prefix.parent.c_str(), O_PATH | O_DIRECTORY, uid, gid);
+	if (parentFd < 0) {
+		return false;
+	}
+	// A user namespace may not leave out the mounts below the directory (EINVAL).
+	bool mounted = mount(procFdPath(parentFd).c_str(), base.c_str(), NULL, MS_BIND, NULL) == 0 ||
+		(errno == EINVAL && mount(procFdPath(parentFd).c_str(), base.c_str(), NULL, MS_BIND | MS_REC, NULL) == 0);
+	close(parentFd);
+	if (!mounted) {
+		return false;
+	}
+	// The prefix can be a mount point of its own, or a symbolic link.
+	if (isSameDirectory(upper, prefix.fd) && isSameDirectory(work, workFd) && canRenameBetween(work, upper)) {
+		return true;
+	}
+	umount2(base.c_str(), MNT_DETACH);
+	return false;
+};
+
 // Unlike the kernel's overlayfs, fuse-overlayfs does not place restrictions on the filesystem holding the upper layer.
 // It takes paths, and resolves them again after starting, so it gets paths in root's setup directory,
-// where the prefix and the work directory are bind-mounted (through their descriptors) for as long as
-// the container runs.
-static int mountFuseOverlayfs(int prefixFd, int workFd) {
-	std::string upper = std::string(setupDir) + "/upper";
-	std::string work = std::string(setupDir) + "/work";
+// where the prefix and the work directory are bind-mounted for as long as the container runs.
+// It makes directories, fifos and sockets in the work directory and renames them into the upper one, which
+// fails with EXDEV between two mounts. So both are reached through one mount where that is possible, and
+// otherwise each through a mount of its own (through their descriptors).
+static int mountFuseOverlayfs(const PinnedPrefix& prefix, int workFd, uid_t uid, gid_t gid) {
+	std::string upper, work;
 	std::string merged = std::string(setupDir) + "/merged";
-	if (!makeSetupDir(setupDir) || !makeSetupDir(upper) || !makeSetupDir(work) || !makeSetupDir(merged) ||
-		!optionPathsArePlain({ DarlingServer::Config::libexecPath(), upper, work }))
-	{
+	if (!makeSetupDir(setupDir) || !makeSetupDir(merged) || !optionPathsArePlain({ DarlingServer::Config::libexecPath() })) {
 		return -1;
 	}
-	if (mount(procFdPath(prefixFd).c_str(), upper.c_str(), NULL, MS_BIND, NULL) != 0 ||
-		mount(procFdPath(workFd).c_str(), work.c_str(), NULL, MS_BIND, NULL) != 0)
-	{
-		fprintf(stderr, "Cannot bind-mount the prefix for fuse-overlayfs: %s\n", strerror(errno));
-		return -1;
+	if (!bindPrefixParent(prefix, workFd, uid, gid, std::string(setupDir) + "/base", upper, work)) {
+		upper = std::string(setupDir) + "/upper";
+		work = std::string(setupDir) + "/work";
+		if (!makeSetupDir(upper) || !makeSetupDir(work)) {
+			return -1;
+		}
+		if (mount(procFdPath(prefix.fd).c_str(), upper.c_str(), NULL, MS_BIND, NULL) != 0 ||
+			mount(procFdPath(workFd).c_str(), work.c_str(), NULL, MS_BIND, NULL) != 0)
+		{
+			fprintf(stderr, "Cannot bind-mount the prefix for fuse-overlayfs: %s\n", strerror(errno));
+			return -1;
+		}
 	}
 
 	std::string opts = "lowerdir=" + DarlingServer::Config::libexecPath() + ",upperdir=" + upper + ",workdir=" + work + ",allow_other";
@@ -1121,7 +1171,7 @@ static int mountFuseOverlayfs(int prefixFd, int workFd) {
 		return -1;
 	}
 
-	return moveOntoPrefix(merged, prefixFd);
+	return moveOntoPrefix(merged, prefix.fd);
 };
 
 // Copies the system image into the prefix, as root so that the files keep their owners. Without root
@@ -1551,7 +1601,7 @@ int main(int argc, char** argv) {
 		if (workFd < 0) {
 			exit(EX_UNAVAILABLE);
 		}
-		mergedFd = (fsMode == FsMode::Overlayfs) ? mountOverlayfs(prefixFd, workFd) : mountFuseOverlayfs(prefixFd, workFd);
+		mergedFd = (fsMode == FsMode::Overlayfs) ? mountOverlayfs(prefixFd, workFd) : mountFuseOverlayfs(pinnedPrefix, workFd, userUID, userGID);
 		close(workFd);
 		if (mergedFd < 0) {
 			fprintf(stderr, "Cannot mount %s onto %s\n", (fsMode == FsMode::Overlayfs) ? "an overlay" : "fuse-overlayfs", prefix);

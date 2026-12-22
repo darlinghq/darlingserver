@@ -55,6 +55,16 @@ namespace DarlingServer::RunMode {
 	// rootless mode: one line mapping id 0 inside to the given id outside, for a single id.
 	bool isSingleIdMap(std::string_view map, unsigned int outsideId);
 
+	// Whether the contents of /proc/self/uid_map (or gid_map) map a single id other than 0 to 0, whoever's
+	// it is: root in that namespace is that one id and nobody else.
+	bool isSingleUnprivilegedIdMap(std::string_view map);
+
+	// Whether root here stands for one unprivileged user only (the uid and the gid map are each single
+	// unprivileged id maps), whatever the mode: x86Sim's user-namespace mode, where the launcher runs as
+	// that root, is Root by classify(), and so is Darling's rootless mode's server. Whatever such a root
+	// does, the user could do. False when the maps cannot be read.
+	bool rootIsOneUser();
+
 	// Where the parent process (the launcher) is, as far as user namespaces go.
 	enum class ParentNamespace {
 		Unknown,     // it could not be told
