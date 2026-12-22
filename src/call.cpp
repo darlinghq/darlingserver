@@ -322,13 +322,6 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		return nullptr;
 	}
 
-	// a sigprocess call from a libsystem_kernel that predates the exception state ends before it. take it as one without
-	// exception state: dropping it as too short would leave the thread waiting for the reply forever
-	if (header->number == dserver_callnum_sigprocess && requestMessage.data().size() == offsetof(dserver_rpc_call_sigprocess_t, body.exception_fault_address)) {
-		requestMessage.data().resize(sizeof(dserver_rpc_call_sigprocess_t), 0);
-		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
-	}
-
 	uint32_t rpcRingOffer = 0;
 	if (header->number == dserver_callnum_host_self_trap &&
 		requestMessage.data().size() == sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer) &&

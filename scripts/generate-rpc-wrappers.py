@@ -185,8 +185,7 @@ calls = [
 		('float_state', 'uint64_t'),
 
 		# the hardware exception state of the signal frame (x86: trap number, error code and cr2), which
-		# thread_get_state() reports. callers from before these fields were added send a shorter call,
-		# which is taken as one without exception state (see Call::callFromMessage()).
+		# thread_get_state() reports.
 		('exception_fault_address', 'uint64_t'),
 		('exception_trapno', 'uint32_t'),
 		('exception_err', 'uint32_t'),
