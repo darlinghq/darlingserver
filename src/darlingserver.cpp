@@ -984,8 +984,8 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	return mergedFd;
 };
 
-// A mounted overlay can still be unusable. Where the kernel cannot use the work directory (as on a
-// virtual machine's shared filesystem) it mounts read-only, and lookups in it can then fail.
+// A mounted overlay can still be unusable: the kernel mounts it read-only when it cannot use the work
+// directory, and opening proc through it has been seen to fail in a virtual machine.
 static bool overlayIsUsable(int mergedFd) {
 	struct statvfs st;
 	if (fstatvfs(mergedFd, &st) != 0) {
