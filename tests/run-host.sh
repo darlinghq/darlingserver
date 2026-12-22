@@ -30,6 +30,8 @@
 #              (tests/host/extract-static.sh) and runs them on prefixes in a private directory.
 #   launchd_handshake  includes sendReadyByte() and readReadyByte() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
+#   overlay_usable  includes overlayIsUsable() cut out of <source-root>/src/darlingserver.cpp
+#              (tests/host/extract-static.sh): injected errors, and real overlays in a new user namespace.
 #   guest_core_limit  includes guestCoreLimit() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh) and crashes a child under the limit it gives.
 #   hw_breakpoints  links <source-root>/src/hw-breakpoints.cpp, compiled unchanged; arms real perf breakpoint events
@@ -150,6 +152,10 @@ case $test in
 	launchd_handshake)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" sendReadyByte readReadyByte > "$work/launchd_handshake.inc"
 		$cxx $flags -DLAUNCHD_HANDSHAKE_INC="\"$work/launchd_handshake.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	overlay_usable)
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable > "$work/overlay_usable.inc"
+		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	guest_core_limit)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" guestCoreLimit > "$work/guest_core_limit.inc"

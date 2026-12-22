@@ -30,6 +30,7 @@
 #include <sys/utsname.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <pwd.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -983,6 +984,27 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	return mergedFd;
 };
 
+// A mounted overlay can still be unusable: the kernel mounts it read-only when it cannot use the work
+// directory, and opening proc through it has been seen to fail in a virtual machine.
+static bool overlayIsUsable(int mergedFd) {
+	struct statvfs st;
+	if (fstatvfs(mergedFd, &st) != 0) {
+		fprintf(stderr, "Cannot check the overlay: %s\n", strerror(errno));
+		return false;
+	}
+	if (st.f_flag & ST_RDONLY) {
+		fprintf(stderr, "The kernel mounted the overlay read-only: it cannot use the overlay's work directory (check free space too)\n");
+		return false;
+	}
+	int procFd = openat(mergedFd, "proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (procFd < 0) {
+		fprintf(stderr, "Cannot open proc through the overlay: %s\n", strerror(errno));
+		return false;
+	}
+	close(procFd);
+	return true;
+};
+
 // Unlike the kernel's overlayfs, fuse-overlayfs does not place restrictions on the filesystem holding the upper layer.
 // It takes paths, and resolves them again after starting, so it gets paths in root's setup directory,
 // where the prefix and the work directory are bind-mounted (through their descriptors) for as long as
@@ -1445,6 +1467,14 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "Cannot mount %s onto %s\n", (fsMode == FsMode::Overlayfs) ? "an overlay" : "fuse-overlayfs", prefix);
 			exit(EX_UNAVAILABLE);
 		}
+		// Not EX_UNAVAILABLE: this is typically a prefix that has been used, and the other mode the
+		// client would then record changes such a prefix for good.
+		if (fsMode == FsMode::Overlayfs && !overlayIsUsable(mergedFd)) {
+			fprintf(stderr, "Cannot use the overlay on %s. Use this prefix where it last worked, or another DPREFIX here.\n"
+				"Writing \"copy\" into %s/.darling-fsmode avoids the overlay, but cannot be undone: files you\n"
+				"changed can then be replaced by newer ones of the Darling image.\n", prefix, prefix);
+			exit(1);
+		}
 	} else {
 		mergedFd = copyIntoPrefix(prefixFd);
 		if (mergedFd < 0) {
@@ -1505,7 +1535,12 @@ int main(int argc, char** argv) {
 		if (runMode != DarlingServer::RunMode::Mode::NonRoot)
 		{
 			int procFd = openat(mergedFd, "proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-			if (procFd < 0 || mount("proc", procFdPath(procFd).c_str(), "proc", 0, "") != 0)
+			if (procFd < 0)
+			{
+				fprintf(stderr, "Cannot open the prefix's /proc: %s\n", strerror(errno));
+				exit(1);
+			}
+			if (mount("proc", procFdPath(procFd).c_str(), "proc", 0, "") != 0)
 			{
 				fprintf(stderr, "Cannot mount procfs: %s\n", strerror(errno));
 				exit(1);
