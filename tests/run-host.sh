@@ -110,7 +110,7 @@ case $test in
 		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
-		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+		$cxx $flags -I"$root/include" -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)
