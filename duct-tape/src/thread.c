@@ -70,6 +70,28 @@ enum {
 	DTAPE_ARM_THREAD_STATE64_COUNT = sizeof(dtape_arm64_thread_state_t) / sizeof(natural_t),
 	DTAPE_ARM_NEON_STATE64_COUNT = sizeof(dtape_arm64_float_state_t) / sizeof(natural_t),
 };
+
+// Mach x86 flavors from <mach/i386/thread_status.h>, likewise guest ABI on an arm64 server.
+enum {
+	DTAPE_X86_THREAD_STATE32 = 1,
+	DTAPE_X86_FLOAT_STATE32 = 2,
+	DTAPE_X86_THREAD_STATE64 = 4,
+	DTAPE_X86_FLOAT_STATE64 = 5,
+	DTAPE_X86_THREAD_STATE32_COUNT = sizeof(dtape_x86_thread_state32_t) / sizeof(natural_t),
+	DTAPE_X86_FLOAT_STATE32_COUNT = sizeof(dtape_x86_float_state32_t) / sizeof(natural_t),
+	DTAPE_X86_THREAD_STATE64_COUNT = sizeof(dtape_x86_thread_state64_t) / sizeof(natural_t),
+	DTAPE_X86_FLOAT_STATE64_COUNT = sizeof(dtape_x86_float_state64_t) / sizeof(natural_t),
+};
+_Static_assert(sizeof(dtape_x86_thread_state32_t) == 64, "Mach x86 32-bit general register layout");
+_Static_assert(sizeof(dtape_x86_thread_state64_t) == 168, "Mach x86 64-bit general register layout");
+_Static_assert(sizeof(dtape_x86_float_state32_t) == 524, "Mach x86 32-bit FPU register layout");
+_Static_assert(sizeof(dtape_x86_float_state64_t) == 524, "Mach x86 64-bit FPU register layout");
+#if __x86_64__ || __i386__
+_Static_assert(DTAPE_X86_THREAD_STATE32 == x86_THREAD_STATE32, "Mach x86 thread state flavor");
+_Static_assert(DTAPE_X86_FLOAT_STATE32 == x86_FLOAT_STATE32, "Mach x86 float state flavor");
+_Static_assert(DTAPE_X86_THREAD_STATE64 == x86_THREAD_STATE64, "Mach x86 thread state flavor");
+_Static_assert(DTAPE_X86_FLOAT_STATE64 == x86_FLOAT_STATE64, "Mach x86 float state flavor");
+#endif
 _Static_assert(sizeof(dtape_arm64_thread_state_t) == 272, "Mach ARM64 general register layout");
 _Static_assert(sizeof(dtape_arm64_float_state_t) == 528, "Mach ARM64 vector register layout");
 #if __aarch64__
@@ -306,6 +328,81 @@ static bool dtape_thread_user_state_matches_task(dtape_task_t* task, dserver_rpc
 	return false;
 };
 
+#if !(__x86_64__ || __i386__)
+// The x86 guest's saved registers on a server that is not x86: thread_set_state() and thread_get_state_internal()
+// copy only the four flavors that the load and save of the guest's state use.
+static kern_return_t dtape_thread_x86_state_set(dtape_thread_user_state_t* user_state, dserver_rpc_architecture_t architecture, int flavor, const void* state, mach_msg_type_number_t count) {
+	bool is64 = architecture == dserver_rpc_architecture_x86_64;
+	switch (flavor)
+	{
+		case DTAPE_X86_THREAD_STATE32:
+			if (is64 || count < DTAPE_X86_THREAD_STATE32_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->x86_thread_state.ts32, state, sizeof(user_state->x86_thread_state.ts32));
+			return KERN_SUCCESS;
+		case DTAPE_X86_THREAD_STATE64:
+			if (!is64 || count < DTAPE_X86_THREAD_STATE64_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->x86_thread_state.ts64, state, sizeof(user_state->x86_thread_state.ts64));
+			return KERN_SUCCESS;
+		case DTAPE_X86_FLOAT_STATE32:
+			if (is64 || count < DTAPE_X86_FLOAT_STATE32_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->x86_float_state.fs32, state, sizeof(user_state->x86_float_state.fs32));
+			return KERN_SUCCESS;
+		case DTAPE_X86_FLOAT_STATE64:
+			if (!is64 || count < DTAPE_X86_FLOAT_STATE64_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->x86_float_state.fs64, state, sizeof(user_state->x86_float_state.fs64));
+			return KERN_SUCCESS;
+		default:
+			return KERN_INVALID_ARGUMENT;
+	}
+};
+
+static kern_return_t dtape_thread_x86_state_get(dtape_thread_user_state_t* user_state, dserver_rpc_architecture_t architecture, int flavor, void* state, mach_msg_type_number_t* count) {
+	bool is64 = architecture == dserver_rpc_architecture_x86_64;
+	switch (flavor)
+	{
+		case DTAPE_X86_THREAD_STATE32:
+			if (is64 || *count < DTAPE_X86_THREAD_STATE32_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->x86_thread_state.ts32, sizeof(user_state->x86_thread_state.ts32));
+			*count = DTAPE_X86_THREAD_STATE32_COUNT;
+			return KERN_SUCCESS;
+		case DTAPE_X86_THREAD_STATE64:
+			if (!is64 || *count < DTAPE_X86_THREAD_STATE64_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->x86_thread_state.ts64, sizeof(user_state->x86_thread_state.ts64));
+			*count = DTAPE_X86_THREAD_STATE64_COUNT;
+			return KERN_SUCCESS;
+		case DTAPE_X86_FLOAT_STATE32:
+			if (is64 || *count < DTAPE_X86_FLOAT_STATE32_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->x86_float_state.fs32, sizeof(user_state->x86_float_state.fs32));
+			*count = DTAPE_X86_FLOAT_STATE32_COUNT;
+			return KERN_SUCCESS;
+		case DTAPE_X86_FLOAT_STATE64:
+			if (!is64 || *count < DTAPE_X86_FLOAT_STATE64_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->x86_float_state.fs64, sizeof(user_state->x86_float_state.fs64));
+			*count = DTAPE_X86_FLOAT_STATE64_COUNT;
+			return KERN_SUCCESS;
+		default:
+			return KERN_INVALID_ARGUMENT;
+	}
+};
+#endif
+
+// Logs once per architecture: a guest of an unsupported one hits this on every signal attempt.
+static void dtape_thread_log_unimplemented_state(const char* function, dserver_rpc_architecture_t architecture) {
+	static unsigned int logged = 0;
+	unsigned int bit = 1u << architecture;
+	if (!(__atomic_fetch_or(&logged, bit, __ATOMIC_RELAXED) & bit)) {
+		dtape_log_error("%s() unimplemented for architecture: %d", function, architecture);
+	}
+};
+
 int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_architecture_t caller_architecture, uintptr_t thread_state_address, uintptr_t float_state_address) {
 	dtape_task_t* task = dtape_task_for_thread(thread);
 
@@ -313,29 +410,33 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 		return 0;
 	}
 
-#if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
-		x86_thread_state64_t tstate;
-		x86_float_state64_t fstate;
+		dtape_x86_thread_state64_t tstate;
+		dtape_x86_float_state64_t fstate;
 
 		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, x86_THREAD_STATE64_COUNT);
-		thread_set_state(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, x86_FLOAT_STATE64_COUNT);
+		thread_t current = current_thread();
+		if (thread_set_state(current, DTAPE_X86_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_X86_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
+			thread_set_state(current, DTAPE_X86_FLOAT_STATE64, (thread_state_t) &fstate, DTAPE_X86_FLOAT_STATE64_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else if (task->architecture == dserver_rpc_architecture_i386) {
-		x86_thread_state32_t tstate;
-		x86_float_state32_t fstate;
+		dtape_x86_thread_state32_t tstate;
+		dtape_x86_float_state32_t fstate;
 
 		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, x86_THREAD_STATE32_COUNT);
-		thread_set_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
+		thread_t current = current_thread();
+		if (thread_set_state(current, DTAPE_X86_THREAD_STATE32, (thread_state_t) &tstate, DTAPE_X86_THREAD_STATE32_COUNT) != KERN_SUCCESS ||
+			thread_set_state(current, DTAPE_X86_FLOAT_STATE32, (thread_state_t) &fstate, DTAPE_X86_FLOAT_STATE32_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else
-#endif
 	if (task->architecture == dserver_rpc_architecture_arm64) {
 		dtape_arm64_thread_state_t tstate;
 		dtape_arm64_float_state_t fstate;
@@ -351,7 +452,7 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 		}
 	} else
 	{
-		dtape_log_error("dtape_thread_load_state_from_user() unimplemented for architecture: %d", task->architecture);
+		dtape_thread_log_unimplemented_state("dtape_thread_load_state_from_user", task->architecture);
 		return -LINUX_ENOSYS;
 	}
 
@@ -365,37 +466,45 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 		return 0;
 	}
 
-#if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
-		x86_thread_state64_t tstate;
-		x86_float_state64_t fstate;
+		dtape_x86_thread_state64_t tstate;
+		dtape_x86_float_state64_t fstate;
 		mach_msg_type_number_t count;
 
-		count = x86_THREAD_STATE64_COUNT;
-		thread_get_state(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, &count);
+		thread_t current = current_thread();
+		count = DTAPE_X86_THREAD_STATE64_COUNT;
+		if (thread_get_state(current, DTAPE_X86_THREAD_STATE64, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
-		count = x86_FLOAT_STATE64_COUNT;
-		thread_get_state(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, &count);
+		count = DTAPE_X86_FLOAT_STATE64_COUNT;
+		if (thread_get_state(current, DTAPE_X86_FLOAT_STATE64, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 	} else if (task->architecture == dserver_rpc_architecture_i386) {
-		x86_thread_state32_t tstate;
-		x86_float_state32_t fstate;
+		dtape_x86_thread_state32_t tstate;
+		dtape_x86_float_state32_t fstate;
 		mach_msg_type_number_t count;
 
-		count = x86_THREAD_STATE32_COUNT;
-		thread_get_state(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, &count);
+		thread_t current = current_thread();
+		count = DTAPE_X86_THREAD_STATE32_COUNT;
+		if (thread_get_state(current, DTAPE_X86_THREAD_STATE32, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
-		count = x86_FLOAT_STATE32_COUNT;
-		thread_get_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, &count);
+		count = DTAPE_X86_FLOAT_STATE32_COUNT;
+		if (thread_get_state(current, DTAPE_X86_FLOAT_STATE32, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 	} else
-#endif
 	if (task->architecture == dserver_rpc_architecture_arm64) {
 		dtape_arm64_thread_state_t tstate;
 		dtape_arm64_float_state_t fstate;
@@ -417,7 +526,7 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 		}
 	} else
 	{
-		dtape_log_error("dtape_thread_save_state_to_user() unimplemented for architecture: %d", task->architecture);
+		dtape_thread_log_unimplemented_state("dtape_thread_save_state_to_user", task->architecture);
 		return -LINUX_ENOSYS;
 	}
 
@@ -1643,6 +1752,12 @@ thread_set_state(
 		}
 	}
 #endif
+#if !(__x86_64__ || __i386__)
+	// the x86 guest's registers, kept as passed in by dtape_thread_load_state_from_user()
+	if (dtask->architecture == dserver_rpc_architecture_x86_64 || dtask->architecture == dserver_rpc_architecture_i386) {
+		return dtape_thread_x86_state_set(user_state, dtask->architecture, flavor, state, state_count);
+	}
+#endif
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
@@ -1978,6 +2093,12 @@ thread_get_state_internal(
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
+	}
+#endif
+#if !(__x86_64__ || __i386__)
+	// the x86 guest's registers, as kept by thread_set_state()
+	if (dtask->architecture == dserver_rpc_architecture_x86_64 || dtask->architecture == dserver_rpc_architecture_i386) {
+		return dtape_thread_x86_state_get(user_state, dtask->architecture, flavor, state, state_count);
 	}
 #endif
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {

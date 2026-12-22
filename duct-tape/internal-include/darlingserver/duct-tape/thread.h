@@ -40,6 +40,19 @@ typedef struct dtape_arm64_float_state {
 } dtape_arm64_float_state_t;
 #endif
 
+// The Mach x86 thread and FPU state layouts are guest ABI, even on an arm64 server.
+#if __x86_64__ || __i386__
+typedef x86_thread_state32_t dtape_x86_thread_state32_t;
+typedef x86_thread_state64_t dtape_x86_thread_state64_t;
+typedef x86_float_state32_t dtape_x86_float_state32_t;
+typedef x86_float_state64_t dtape_x86_float_state64_t;
+#else
+typedef struct { uint32_t r[16]; } dtape_x86_thread_state32_t;
+typedef struct { uint64_t r[21]; } dtape_x86_thread_state64_t;
+typedef struct { uint32_t r[131]; } dtape_x86_float_state32_t;
+typedef struct { uint32_t r[131]; } dtape_x86_float_state64_t;
+#endif
+
 typedef struct dtape_thread_user_state {
 	LIST_ENTRY(dtape_thread_user_state) link;
 
@@ -48,6 +61,17 @@ typedef struct dtape_thread_user_state {
 		struct {
 			x86_thread_state_t thread_state;
 			x86_float_state_t float_state;
+		};
+#else
+		struct {
+			union {
+				dtape_x86_thread_state32_t ts32;
+				dtape_x86_thread_state64_t ts64;
+			} x86_thread_state;
+			union {
+				dtape_x86_float_state32_t fs32;
+				dtape_x86_float_state64_t fs64;
+			} x86_float_state;
 		};
 #endif
 		struct {
