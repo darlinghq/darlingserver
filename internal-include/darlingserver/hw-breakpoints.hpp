@@ -21,6 +21,8 @@
 #define _DARLINGSERVER_HW_BREAKPOINTS_HPP_
 
 #include <array>
+#include <cstddef>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <sys/types.h>
@@ -30,6 +32,23 @@
 
 namespace DarlingServer {
 	namespace HardwareBreakpoints {
+		// Bits of perf_event_attr's flags word (the bit fields after read_format) that headers older than Linux 5.13
+		// do not name.
+		constexpr uint64_t perfRemoveOnExec = UINT64_C(1) << 36;
+		constexpr uint64_t perfSigtrap = UINT64_C(1) << 37;
+
+		constexpr size_t attrFlagsOffset = offsetof(struct perf_event_attr, read_format) + sizeof(uint64_t);
+
+		inline uint64_t attrFlags(const struct perf_event_attr& attr) {
+			uint64_t flags;
+			memcpy(&flags, reinterpret_cast<const char*>(&attr) + attrFlagsOffset, sizeof(flags));
+			return flags;
+		};
+
+		inline void setAttrFlags(struct perf_event_attr& attr, uint64_t flags) {
+			memcpy(reinterpret_cast<char*>(&attr) + attrFlagsOffset, &flags, sizeof(flags));
+		};
+
 		/**
 		 * Fills a perf hardware breakpoint event that does what the given debug register slot does: it fires on the
 		 * slot's condition in user mode and sends the thread a synchronous SIGTRAP (si_code TRAP_PERF) whose si_addr is

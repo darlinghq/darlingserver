@@ -45,6 +45,17 @@ static dtape_hw_breakpoint_t slot(dtape_hw_breakpoint_condition_t condition, uin
 	return s;
 }
 
+static bool userSigtrapEvent(const struct perf_event_attr& attr) {
+	using namespace DarlingServer::HardwareBreakpoints;
+#ifdef PERF_ATTR_SIZE_VER7
+	// headers that name the fields also check the bit numbers
+	if (!attr.sigtrap || !attr.remove_on_exec) {
+		return false;
+	}
+#endif
+	return (attrFlags(attr) & perfSigtrap) && (attrFlags(attr) & perfRemoveOnExec) && attr.exclude_kernel && attr.exclude_hv && attr.sample_period == 1;
+}
+
 static void test_describe() {
 	struct perf_event_attr attr;
 
@@ -57,8 +68,7 @@ static void test_describe() {
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 4, 0x1004), attr), "write, 4 bytes");
 	CHECK(attr.type == PERF_TYPE_BREAKPOINT && attr.bp_type == HW_BREAKPOINT_W && attr.bp_len == HW_BREAKPOINT_LEN_4 && attr.bp_addr == 0x1004,
 		"write, 4 bytes: type %u bp_type %u len %llu addr %llx", attr.type, attr.bp_type, (unsigned long long) attr.bp_len, (unsigned long long) attr.bp_addr);
-	CHECK(attr.sigtrap && attr.remove_on_exec && attr.exclude_kernel && attr.exclude_hv && attr.sample_period == 1,
-		"write: not a user-only synchronous SIGTRAP event");
+	CHECK(userSigtrapEvent(attr), "write: not a user-only synchronous SIGTRAP event");
 
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_read, 3, 0x2001), attr), "read, 3 bytes");
 	CHECK(attr.bp_type == HW_BREAKPOINT_R && attr.bp_len == HW_BREAKPOINT_LEN_3 && attr.bp_addr == 0x2001, "read, 3 bytes: bp_type %u len %llu addr %llx",
@@ -77,8 +87,7 @@ static void test_describe() {
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 4, 0x1003), attr), "write, 4 bytes");
 	CHECK(attr.type == PERF_TYPE_BREAKPOINT && attr.bp_type == HW_BREAKPOINT_W && attr.bp_len == HW_BREAKPOINT_LEN_4 && attr.bp_addr == 0x1000,
 		"write, 4 bytes: type %u bp_type %u len %llu addr %llx", attr.type, attr.bp_type, (unsigned long long) attr.bp_len, (unsigned long long) attr.bp_addr);
-	CHECK(attr.sigtrap && attr.remove_on_exec && attr.exclude_kernel && attr.exclude_hv && attr.sample_period == 1,
-		"write: not a user-only synchronous SIGTRAP event");
+	CHECK(userSigtrapEvent(attr), "write: not a user-only synchronous SIGTRAP event");
 
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_read_write, 8, 0x2007), attr), "read/write, 8 bytes");
 	CHECK(attr.bp_type == HW_BREAKPOINT_RW && attr.bp_len == HW_BREAKPOINT_LEN_8 && attr.bp_addr == 0x2000, "read/write, 8 bytes: bp_type %u len %llu addr %llx",
@@ -100,6 +109,8 @@ static void test_describe() {
 
 	CHECK(DarlingServer::HardwareBreakpoints::explainFailure(EACCES).find("perf_event_paranoid") != std::string::npos,
 		"EACCES is not explained by perf_event_paranoid");
+	CHECK(DarlingServer::HardwareBreakpoints::explainFailure(EINVAL).find("Linux 5.13") != std::string::npos,
+		"EINVAL does not name the kernel the events need");
 }
 
 static volatile uint64_t watched[4] __attribute__((aligned(32)));
