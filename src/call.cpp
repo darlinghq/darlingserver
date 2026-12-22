@@ -58,6 +58,10 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
+#ifndef F_SEAL_FUTURE_WRITE
+	#define F_SEAL_FUTURE_WRITE 0x0010 // Linux 5.1; older C libraries do not name it
+#endif
+
 static DarlingServer::Log callLog("calls");
 
 DarlingServer::Log DarlingServer::Call::rpcReplyLog("replies");
