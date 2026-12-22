@@ -51,6 +51,15 @@ static void testSingleIdMap() {
 	CHECK(!isSingleIdMap("0 1000 1 extra\n", 1000), "trailing fields are not accepted");
 }
 
+static void testSingleUnprivilegedIdMap() {
+	CHECK(isSingleUnprivilegedIdMap("         0       1000          1\n"), "a user's own namespace (x86Sim's userns holder, rootless)");
+	CHECK(!isSingleUnprivilegedIdMap("         0          0          1\n"), "a namespace whose root is real root");
+	CHECK(!isSingleUnprivilegedIdMap("         0          0 4294967295\n"), "the initial namespace");
+	CHECK(!isSingleUnprivilegedIdMap("         0       1000          1\n         1     100000      65536\n"), "a namespace with subordinate ids maps other users");
+	CHECK(!isSingleUnprivilegedIdMap("         0     100000      65536\n"), "a range is not a single id");
+	CHECK(!isSingleUnprivilegedIdMap(""), "an unreadable map");
+}
+
 static Facts facts(bool initial, ParentNamespace parent, bool launcherUserOnly, bool rootId, bool capabilities) {
 	Facts f{};
 	f.initialNamespace = initial;
@@ -264,6 +273,7 @@ static void testDetect() {
 int main() {
 	testNamespaceMap();
 	testSingleIdMap();
+	testSingleUnprivilegedIdMap();
 	testClassify();
 	testLibexec();
 	testDetect();

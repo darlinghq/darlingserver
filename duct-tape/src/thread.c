@@ -1204,12 +1204,17 @@ void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent) {
 	// receive its message); reporting the wait as interrupted would lose that (the caller would receive again and
 	// wait for a reply that has already been taken off the queue).
 	// the call still has to return for the signal to be handled, so interrupt the next wait it starts instead
-	// (as before, one wait is interrupted per signal). a transparent interrupt (one of Darling's own: a thread
-	// suspension or a server-to-client call) has no handler of the application to run, so it doesn't need that.
+	// (as before, one wait is interrupted per signal).
+	// a transparent interrupt (one of Darling's own: a thread suspension or a server-to-client call) needs that too:
+	// until the call returns, the thread can't take its suspension, and thread_suspend() waits for it in thread_wait().
+	// a woken send of a mach_msg RPC goes on to wait for its reply; if that reply has to come from a thread the
+	// suspender has already suspended (a collector stopping every thread of its process), it never comes. XNU's
+	// thread_suspend() doesn't wait for a thread that is blocked in the kernel. that wait is interrupted as if the
+	// interrupt had found it in progress (see below): a semaphore wait is restarted, a receive returns
+	// MACH_RCV_INTERRUPTED (which mach_msg() retries unless the caller asked for MACH_RCV_INTERRUPT).
 	if (thread->wakeup_pending) {
-		if (!transparent) {
-			thread->interrupt_deferred = true;
-		}
+		thread->interrupt_deferred = true;
+		thread->wait_restart = transparent;
 	} else {
 		// the call has to return for the signal handler to talk to us, but in XNU, a thread suspension or a
 		// server-to-client call doesn't end a wait; see semaphore_wait_continue(). (TH_WAIT doesn't tell whether the
@@ -1296,8 +1301,19 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	thread_unlock(&thread->xnu_thread);
 	libsimple_lock_unlock(&thread->suspension_gate);
 
-	// wake a thread waiting in thread_wait() for this one to park: a thread that is dying never will. taking the
-	// mutex orders this after a waiter's check of the flag (the waiter holds the mutex until it waits).
+	// x86Sim (willi/darlingserver#10): off its task's thread list, as XNU's thread_terminate_daemon() takes a terminated
+	// thread: task_threads() no longer lists it. A dead thread kept until its process dies is released later, and
+	// dtape_thread_destroy() then leaves the list alone.
+	task_lock(thread->xnu_thread.task);
+	if (!thread->off_task_list) {
+		queue_remove(&thread->xnu_thread.task->threads, &thread->xnu_thread, thread_t, task_threads);
+		thread->xnu_thread.task->thread_count--;
+		thread->off_task_list = true;
+	}
+	task_unlock(thread->xnu_thread.task);
+
+	// x86Sim (GitHub x86sim/x86sim#231): wake whoever waits in thread_wait() for this thread to park: it never will.
+	// Taking the mutex orders this after a waiter's check of the flag (it holds the mutex until it waits).
 	dtape_mutex_lock(&thread->suspension_mutex);
 	dtape_mutex_unlock(&thread->suspension_mutex);
 	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
@@ -2378,6 +2394,13 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			thread_basic_info_t info = (thread_basic_info_t) thread_info_out;
 			dtape_thread_state_t thread_state = -1;
 
+			// the CPU times come from Linux, as for THREAD_EXTENDED_INFO (x86Sim issue #17: they read 0); a thread
+			// that has already exited reads 0
+			char unused_name[MAXTHREADNAMESIZE];
+			uint64_t user_ns = 0;
+			uint64_t system_ns = 0;
+			dtape_hooks->thread_get_stats(thread->context, unused_name, sizeof(unused_name), &user_ns, &system_ns);
+
 			thread_lock(xthread);
 
 			// cpu_usage and sleep_time are not tracked: they stay 0
@@ -2385,10 +2408,10 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			info->flags = 0;
 			info->policy = 0;
 			info->sleep_time = 0;
-			info->system_time.seconds = 0;
-			info->system_time.microseconds = 0;
-			info->user_time.seconds = 0;
-			info->user_time.microseconds = 0;
+			info->system_time.seconds = (integer_t)(system_ns / NSEC_PER_SEC);
+			info->system_time.microseconds = (integer_t)((system_ns % NSEC_PER_SEC) / NSEC_PER_USEC);
+			info->user_time.seconds = (integer_t)(user_ns / NSEC_PER_SEC);
+			info->user_time.microseconds = (integer_t)((user_ns % NSEC_PER_SEC) / NSEC_PER_USEC);
 
 			info->suspend_count = xthread->user_stop_count;
 
@@ -2528,6 +2551,16 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
 			if (*count < THREAD_TIME_CONSTRAINT_POLICY_COUNT) {
 				return KERN_INVALID_ARGUMENT;
 			}
+			if (!*get_default && thread->sched_mode == TH_MODE_REALTIME) {
+				// a real-time thread reports the policy it was given (thread_policy_set)
+				thread_time_constraint_policy_t info = (thread_time_constraint_policy_t)policy_info;
+				info->period = thread->realtime.period;
+				info->computation = thread->realtime.computation;
+				info->constraint = thread->realtime.constraint;
+				info->preemptible = thread->realtime.preemptible;
+				*count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+				return KERN_SUCCESS;
+			}
 			// QUIRK: a thread that is not real-time reports period 0, computation 5 ms, constraint
 			// 10 ms (both in absolute time units) and preemptible TRUE, and get_default is set to TRUE.
 			// Not documented. Evidence: black-box observation on macOS 27, arm64 and x86_64 under
@@ -2637,17 +2670,54 @@ int dtape_thread_set_requested_qos(int32_t qos_tier, int32_t tier_importance) {
 }
 
 kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t count) {
-	dtape_stub_safe();
-	return KERN_SUCCESS;
+	// The policies are not applied (Linux schedules the thread), but a thread's scheduling mode is recorded as XNU's
+	// thread_policy_set_internal() sets it: XNU lets only a real-time thread join a COREAUDIO work interval
+	// (work_interval.c, thread_set_work_interval()), which os_workgroup_join of an AudioWorkIntervalCreate workgroup does
+	// after making its thread real-time. XNU's min/max real-time quantum checks are left out (no sched_prim here).
+	if (thread == THREAD_NULL || !policy_info) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	switch (flavor) {
+		case THREAD_TIME_CONSTRAINT_POLICY: {
+			if (count < THREAD_TIME_CONSTRAINT_POLICY_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			thread_time_constraint_policy_t info = (thread_time_constraint_policy_t)policy_info;
+			if (info->computation == 0 || info->constraint < info->computation) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			thread_lock(thread);
+			thread->realtime.period = info->period;
+			thread->realtime.computation = info->computation;
+			thread->realtime.constraint = info->constraint;
+			thread->realtime.preemptible = info->preemptible;
+			thread->sched_mode = TH_MODE_REALTIME;
+			thread_unlock(thread);
+			return KERN_SUCCESS;
+		}
+		case THREAD_EXTENDED_POLICY: // == THREAD_STANDARD_POLICY
+			// back to time sharing, as XNU's thread_set_mode_and_absolute_pri() for these
+			thread_lock(thread);
+			if (thread->sched_mode == TH_MODE_REALTIME) {
+				thread->sched_mode = TH_MODE_TIMESHARE;
+			}
+			thread_unlock(thread);
+			return KERN_SUCCESS;
+		default:
+			dtape_stub_safe();
+			return KERN_SUCCESS;
+	}
 };
 
-// Takes ownership of the new voucher reference.
-static void thread_replace_voucher(thread_t thread, ipc_voucher_t voucher, mach_port_name_t name) {
+// Takes ownership of the new voucher reference. `ledger` is that voucher's.
+static void thread_replace_voucher(thread_t thread, ipc_voucher_t voucher, mach_port_name_t name, ledger_t ledger) {
 	thread_mtx_lock(thread);
 	ipc_voucher_t old_voucher = thread->ith_voucher;
 	thread->ith_voucher = voucher;
 	thread->ith_voucher_name = name;
 	thread_mtx_unlock(thread);
+	// this bills the old voucher's ledger, which only that voucher keeps alive
+	bank_swap_thread_bank_ledger(thread, ledger);
 	ipc_voucher_release(old_voucher);
 }
 
@@ -2695,8 +2765,7 @@ kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
 		}
 	}
 	ipc_voucher_reference(voucher);
-	thread_replace_voucher(thread, voucher, MACH_PORT_NULL);
-	bank_swap_thread_bank_ledger(thread, ledger);
+	thread_replace_voucher(thread, voucher, MACH_PORT_NULL, ledger);
 	return KERN_SUCCESS;
 };
 
@@ -2722,8 +2791,7 @@ kern_return_t thread_set_voucher_name(mach_port_name_t name) {
 		}
 	}
 
-	thread_replace_voucher(current_thread(), voucher, name);
-	bank_swap_thread_bank_ledger(current_thread(), ledger);
+	thread_replace_voucher(current_thread(), voucher, name, ledger);
 	return KERN_SUCCESS;
 }
 
@@ -2847,14 +2915,12 @@ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 	// like XNU's, this returns once the thread no longer runs user code: once it waits suspended, or while it waits
 	// for its exception to be handled. the latter matters for exception handlers that suspend the faulting thread
 	// before they reply; the thread can't take the suspension signal before it has the reply.
-	//
-	// Or once it is dying, as XNU's returns for a terminated thread. A thread suspended while it exits never parks:
-	// mldr's __darling_thread_terminate blocks every signal before it checks out, so the suspension signal is never
-	// handled, and thread_suspend() waited for ever (a stop-the-world collector that suspends every thread of a task
-	// hung on a short-lived one).
+	// x86Sim (GitHub x86sim/x86sim#231): or once it is dying, as XNU's returns for a terminated thread. A thread
+	// suspended while it exits never parks: it blocks every signal before it checks out (mldr's
+	// __darling_thread_terminate), so the suspension signal is never handled, and thread_suspend() waited for ever
+	// (a stop-the-world GC hung on a short-lived thread).
 	dtape_mutex_lock(&thread->suspension_mutex);
-	while (!thread->waiting_suspended && !thread->processing_signal &&
-	    !__atomic_load_n(&thread->suspension_dying, __ATOMIC_ACQUIRE)) {
+	while (!thread->waiting_suspended && !thread->processing_signal && !__atomic_load_n(&thread->suspension_dying, __ATOMIC_ACQUIRE)) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);

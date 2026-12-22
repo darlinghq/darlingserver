@@ -58,6 +58,7 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 dtape_task_t* dtape_task_for_proc(struct proc* proc);
 
 void dtape_task_init(void);
+void dtape_task_release_borrowed(dtape_task_t* task);
 
 // brackets a thread's wait for the debugger's reply to a signal exception (bsd_signal_number: the BSD signal number)
 void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number);

@@ -23,17 +23,37 @@ static int create_interval(user_addr_t address, uint64_t length)
 
 	uint32_t flags = params.wicp_create_flags;
 	uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
-	/* Restricted workloads require the process's work-interval entitlement. */
-	if (!(flags & WORK_INTERVAL_FLAG_UNRESTRICTED)) {
+	/*
+	 * As macOS 27 answers a process without the work-interval entitlement:
+	 * CA_CLIENT, the frame-pacing interval UIKit and AppKit create for every app
+	 * (UIKit throws "Failed to create work interval" when it fails), needs no
+	 * entitlement and takes no UNRESTRICTED. Every other type is restricted unless
+	 * created UNRESTRICTED, which only grouped DEFAULT and COREAUDIO intervals take.
+	 */
+	if (type == WORK_INTERVAL_TYPE_CA_CLIENT) {
+		if (flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
+			return EINVAL;
+		}
+	} else if (!(flags & WORK_INTERVAL_FLAG_UNRESTRICTED)) {
+		/* Restricted workloads require the process's work-interval entitlement. */
 		return EPERM;
-	}
-	if ((type == WORK_INTERVAL_TYPE_DEFAULT && !(flags & WORK_INTERVAL_FLAG_GROUP)) ||
-	    (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_CA_CLIENT &&
-	     type != WORK_INTERVAL_TYPE_COREAUDIO)) {
+	} else if ((type == WORK_INTERVAL_TYPE_DEFAULT && !(flags & WORK_INTERVAL_FLAG_GROUP)) ||
+	           (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_COREAUDIO)) {
 		return EINVAL;
 	}
-	if (flags & (WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN | WORK_INTERVAL_FLAG_ENABLE_DEFERRED_FINISH)) {
-		return ENOTSUP;
+	/*
+	 * CONFIG_SCHED_AUTO_JOIN's checks, as on macOS on Apple silicon: auto join only
+	 * for grouped CoreAudio intervals, deferred finish only with auto join. This
+	 * scheduler is built without auto join, so a valid request is kept in the
+	 * interval's flags and does nothing more, as on a kernel without it.
+	 */
+	if ((flags & WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN) &&
+	    (type != WORK_INTERVAL_TYPE_COREAUDIO || !(flags & WORK_INTERVAL_FLAG_GROUP))) {
+		return EINVAL;
+	}
+	if ((flags & WORK_INTERVAL_FLAG_ENABLE_DEFERRED_FINISH) &&
+	    !(flags & WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN)) {
+		return EINVAL;
 	}
 
 	struct kern_work_interval_create_args create = { .wica_create_flags = flags };

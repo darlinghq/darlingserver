@@ -740,6 +740,11 @@ struct ProcStat {
 	// in clock ticks
 	unsigned long long userTime;
 	unsigned long long systemTime;
+	// x86Sim: the state (field 3) and, from Linux 3.5, the exit code (field 52: the wait status of a process that has
+	// exited, readable until it is reaped)
+	char state;
+	bool hasExitCode;
+	int exitCode;
 };
 
 static bool readProcStat(const std::string& path, ProcStat& stat) {
@@ -759,12 +764,17 @@ static bool readProcStat(const std::string& path, ProcStat& stat) {
 	std::istringstream fields(line.substr(endOfComm + 1));
 	std::string field;
 	stat = {};
-	for (int index = 3; index <= 15; ++index) {
+	for (int index = 3; index <= 52; ++index) {
 		if (!(fields >> field)) {
-			return false;
+			return index > 15;
 		}
 		unsigned long long value = std::strtoull(field.c_str(), nullptr, 10);
-		if (index == 10) {
+		if (index == 3) {
+			stat.state = field[0];
+		} else if (index == 52) {
+			stat.hasExitCode = true;
+			stat.exitCode = static_cast<int>(std::strtol(field.c_str(), nullptr, 10));
+		} else if (index == 10) {
 			stat.minorFaults = value;
 		} else if (index == 12) {
 			stat.majorFaults = value;
@@ -775,6 +785,65 @@ static bool readProcStat(const std::string& path, ProcStat& stat) {
 		}
 	}
 	return true;
+};
+
+// x86Sim: a Linux signal number as Darwin numbers it (0 for one Darwin doesn't have)
+static int darwinSignal(int linuxSignal) {
+	static const unsigned char darwin[32] = {
+		0, 1, 2, 3, 4, 5, 6, 10 /* BUS */, 8, 9, 30 /* USR1 */, 11, 31 /* USR2 */, 13, 14, 15,
+		0 /* STKFLT */, 20 /* CHLD */, 19 /* CONT */, 17 /* STOP */, 18 /* TSTP */, 21, 22, 16 /* URG */,
+		24, 25, 26, 27, 28, 23 /* IO */, 0 /* PWR */, 12 /* SYS */,
+	};
+	return (linuxSignal > 0 && linuxSignal < 32) ? darwin[linuxSignal] : 0;
+};
+
+// x86Sim: the wait status of the process once it has exited, as XNU keeps it in p_xstat for NOTE_EXITSTATUS (the same
+// layout as Linux's: the exit code << 8, or the signal | 0x80 for a core dump), or -1 if it isn't known. Linux 6.15+
+// gives it through the pidfd once the process is reaped (PIDFD_INFO_EXIT); before that /proc has it while the process
+// is a zombie. Read through the process's own /proc directory, so a reused PID can't answer.
+int DarlingServer::Process::_exitWaitStatus() const {
+	// struct pidfd_info as of PIDFD_INFO_SIZE_VER0; the kernel fills what fits
+	struct PidfdInfo {
+		uint64_t mask;
+		uint64_t cgroupid;
+		uint32_t ids[11];
+		int32_t exitCode;
+	};
+	static_assert(sizeof(PidfdInfo) == 64, "PIDFD_INFO_SIZE_VER0");
+	constexpr uint64_t pidfdInfoExit = 1ull << 3; // PIDFD_INFO_EXIT
+	const unsigned long pidfdGetInfo = _IOWR(0xff, 11, PidfdInfo); // PIDFD_GET_INFO
+
+	int linuxStatus = -1;
+	// twice: a zombie found in neither place has just been reaped, and the pidfd now has its status
+	for (int attempt = 0; attempt < 2 && linuxStatus < 0; ++attempt) {
+		PidfdInfo info {};
+		info.mask = pidfdInfoExit;
+		// (_pidfd is the process's lifetime pipe for some processes; the ioctl then fails)
+		if (_pidfd && ioctl(_pidfd->fd(), pidfdGetInfo, &info) == 0 && (info.mask & pidfdInfoExit)) {
+			linuxStatus = info.exitCode;
+			break;
+		}
+		ProcStat stat;
+		if (_procDirectory.fd() < 0 || !readProcStat("/proc/self/fd/" + std::to_string(_procDirectory.fd()) + "/stat", stat)) {
+			continue;
+		}
+		if ((stat.state == 'Z' || stat.state == 'X') && stat.hasExitCode) {
+			linuxStatus = stat.exitCode;
+		} else {
+			// still running: an exec into a program that isn't Darling's, or the last thread left before the exit
+			return -1;
+		}
+	}
+	if (linuxStatus < 0) {
+		return -1;
+	}
+
+	int signal = linuxStatus & 0x7f;
+	if (signal == 0) {
+		return linuxStatus & 0xff00;
+	}
+	int darwin = darwinSignal(signal);
+	return darwin ? (darwin | (linuxStatus & 0x80)) : -1;
 };
 
 // calls `callback` with the ID of each thread of the host process; false if the threads can't be listed
@@ -1750,8 +1819,10 @@ void DarlingServer::Process::notifyDead() {
 	// a dead process holds no IOSurfaces
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
 
-	// TODO: get exit status
-	_notifyListeningKqchannels(NOTE_EXIT, 0);
+	// x86Sim: with the wait status for NOTE_EXITSTATUS, as XNU's proc_exit() (NOTE_EXIT | p_xstat); without it when
+	// it isn't known, rather than a made-up exit(0)
+	int waitStatus = _exitWaitStatus();
+	_notifyListeningKqchannels(waitStatus < 0 ? NOTE_EXIT : (NOTE_EXIT | NOTE_EXITSTATUS), waitStatus < 0 ? 0 : waitStatus);
 
 	// notify all our threads that we're dead
 	for (auto [id, maybeThread]: threads) {

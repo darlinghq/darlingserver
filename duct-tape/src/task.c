@@ -661,6 +661,14 @@ bool dtape_task_try_resume(dtape_task_t* task) {
 	return false;
 };
 
+// x86Sim (#207): drops a reference taken for a short while (dtape_memory_sweep_tick). task_deallocate would take the
+// count going back to 1 for the importance link's last hold and disconnect a live task's importance.
+void dtape_task_release_borrowed(dtape_task_t* task) {
+	if (os_ref_release(&task->xnu_task.ref_count) == 0) {
+		dtape_task_destroy(task);
+	}
+};
+
 void task_deallocate(task_t xtask) {
 	if (xtask == TASK_NULL) {
 		return;

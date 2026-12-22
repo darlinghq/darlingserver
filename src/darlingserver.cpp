@@ -983,52 +983,94 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	return mergedFd;
 };
 
+// Whether path (resolved as root, in this mount namespace) is the directory open as fd.
+static bool isSameDirectory(const std::string& path, int fd) {
+	struct stat a, b;
+	return stat(path.c_str(), &a) == 0 && fstat(fd, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+};
+
 // Unlike the kernel's overlayfs, fuse-overlayfs does not place restrictions on the filesystem holding the upper layer.
-// It takes paths, and resolves them again after starting, so it gets paths in root's setup directory,
-// where the prefix and the work directory are bind-mounted (through their descriptors) for as long as
-// the container runs.
-static int mountFuseOverlayfs(int prefixFd, int workFd) {
-	std::string upper = std::string(setupDir) + "/upper";
-	std::string work = std::string(setupDir) + "/work";
+// It takes paths, and resolves them again after starting (it empties its work directory's "work" then), and it
+// creates every directory, fifo and socket in the work directory and renames it into the upper one, which fails
+// across mounts (EXDEV: the prefix and its work directory bound separately made the mode unusable, x86sim#698). So
+// both are reached through one bind mount of the prefix's parent directory, opened as the user, in root's setup
+// directory. The names below it are the user's to change: fuse-overlayfs is used only where root here stands for
+// that one user (RunMode::rootIsOneUser: x86Sim's user-namespace mode, Darling's rootless mode), where it can do
+// nothing the user could not. As real root, a name swapped for a symbolic link at the right moment would have it
+// empty or write a directory of the user's choosing, so the mode is refused there and the launcher goes on to the
+// copy mode.
+// fuse-overlayfs stays in the foreground and ends with darlingserver (the parent-death signal, as launchd): as a
+// daemon of its own it kept the setup's mount namespace, and itself, alive after the server ended or failed.
+static int mountFuseOverlayfs(const PinnedPrefix& pinned, int workFd, uid_t uid, gid_t gid) {
+	if (!DarlingServer::RunMode::rootIsOneUser()) {
+		fprintf(stderr, "The fuse-overlayfs mode needs Darling to run without root privileges (in a user namespace of your own): as root it would resolve paths in your directories that you can change.\n");
+		return -1;
+	}
+
+	std::string base = std::string(setupDir) + "/base";
 	std::string merged = std::string(setupDir) + "/merged";
-	if (!makeSetupDir(setupDir) || !makeSetupDir(upper) || !makeSetupDir(work) || !makeSetupDir(merged) ||
+	std::string upper = base + "/" + pinned.name;
+	std::string work = upper + ".workdir/private";
+	if (!makeSetupDir(setupDir) || !makeSetupDir(base) || !makeSetupDir(merged) ||
 		!optionPathsArePlain({ DarlingServer::Config::libexecPath(), upper, work }))
 	{
 		return -1;
 	}
-	if (mount(procFdPath(prefixFd).c_str(), upper.c_str(), NULL, MS_BIND, NULL) != 0 ||
-		mount(procFdPath(workFd).c_str(), work.c_str(), NULL, MS_BIND, NULL) != 0)
-	{
-		fprintf(stderr, "Cannot bind-mount the prefix for fuse-overlayfs: %s\n", strerror(errno));
+	int parentFd = openAsUser(AT_FDCWD, pinned.parent.c_str(), O_PATH | O_DIRECTORY, uid, gid);
+	if (parentFd < 0 || mount(procFdPath(parentFd).c_str(), base.c_str(), NULL, MS_BIND, NULL) != 0) {
+		fprintf(stderr, "Cannot bind-mount %s for fuse-overlayfs: %s\n", pinned.parent.c_str(), strerror(errno));
+		if (parentFd >= 0) {
+			close(parentFd);
+		}
+		return -1;
+	}
+	close(parentFd);
+	// the names may lead elsewhere by now (a prefix that is a mount point of its own, or one renamed)
+	if (!isSameDirectory(upper, pinned.fd) || !isSameDirectory(work, workFd)) {
+		fprintf(stderr, "Cannot use fuse-overlayfs: the prefix and %s.workdir must be directories in %s (not mount points of their own), and stay there while Darling starts\n", pinned.name.c_str(), pinned.parent.c_str());
 		return -1;
 	}
 
 	std::string opts = "lowerdir=" + DarlingServer::Config::libexecPath() + ",upperdir=" + upper + ",workdir=" + work + ",allow_other";
 
+	pid_t server = getpid();
 	pid_t pid = fork();
 	if (pid < 0) {
 		fprintf(stderr, "Failed to fork to run fuse-overlayfs: %s\n", strerror(errno));
 		return -1;
 	} else if (pid == 0) {
+		if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != server) {
+			_exit(127);
+		}
 		// It runs as root: only a PATH of root's directories, as the launcher gives us.
 		static char* env[] = { (char*) "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", NULL };
 		environ = env;
-		execlp("fuse-overlayfs", "fuse-overlayfs", "-o", opts.c_str(), merged.c_str(), NULL);
+		execlp("fuse-overlayfs", "fuse-overlayfs", "-f", "-o", opts.c_str(), merged.c_str(), NULL);
 		fprintf(stderr, "Failed to run fuse-overlayfs: %s\n", strerror(errno));
 		_exit(127);
 	}
 
-	int status = 0;
-	if (waitpid(pid, &status, 0) != pid) {
-		fprintf(stderr, "Failed to wait for fuse-overlayfs: %s\n", strerror(errno));
+	// mounted once merged is on another device than the setup directory; fuse-overlayfs ends on its own if it can't
+	struct stat setup, mounted;
+	if (stat(setupDir, &setup) != 0) {
+		fprintf(stderr, "Cannot stat %s: %s\n", setupDir, strerror(errno));
 		return -1;
 	}
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-		fprintf(stderr, "fuse-overlayfs failed\n");
-		return -1;
+	for (int i = 0; i < 3000; i++) {
+		if (stat(merged.c_str(), &mounted) == 0 && mounted.st_dev != setup.st_dev) {
+			return moveOntoPrefix(merged, pinned.fd);
+		}
+		int status = 0;
+		if (waitpid(pid, &status, WNOHANG) == pid) {
+			fprintf(stderr, "fuse-overlayfs failed\n");
+			return -1;
+		}
+		usleep(10000);
 	}
-
-	return moveOntoPrefix(merged, prefixFd);
+	fprintf(stderr, "fuse-overlayfs did not mount the prefix within 30 s\n");
+	kill(pid, SIGTERM);
+	waitpid(pid, NULL, 0);
+	return -1;
 };
 
 // Copies the system image into the prefix, as root so that the files keep their owners. Without root
@@ -1439,7 +1481,7 @@ int main(int argc, char** argv) {
 		if (workFd < 0) {
 			exit(EX_UNAVAILABLE);
 		}
-		mergedFd = (fsMode == FsMode::Overlayfs) ? mountOverlayfs(prefixFd, workFd) : mountFuseOverlayfs(prefixFd, workFd);
+		mergedFd = (fsMode == FsMode::Overlayfs) ? mountOverlayfs(prefixFd, workFd) : mountFuseOverlayfs(pinnedPrefix, workFd, userUID, userGID);
 		close(workFd);
 		if (mergedFd < 0) {
 			fprintf(stderr, "Cannot mount %s onto %s\n", (fsMode == FsMode::Overlayfs) ? "an overlay" : "fuse-overlayfs", prefix);

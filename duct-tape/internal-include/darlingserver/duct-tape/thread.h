@@ -149,13 +149,14 @@ struct dtape_thread {
 	// wait result. while it is set, the wait has already been completed (e.g. a receive has been handed its message)
 	// and must not be turned into an interruption; see dtape_thread_sigexc_enter()
 	bool wakeup_pending;
-	// set when a signal arrived while `wakeup_pending` was set: the woken call runs on, but the next interruptible wait
-	// it starts before it returns is interrupted at once. cleared then, or once the interrupted call is done
-	// (dtape_thread_sigexc_enter2())
+	// set when a signal or one of Darling's own interrupts arrived while `wakeup_pending` was set: the woken call runs
+	// on, but the next interruptible wait it starts before it returns is interrupted at once. cleared then, or once
+	// the interrupted call is done (dtape_thread_sigexc_enter2())
 	bool interrupt_deferred;
 	// set when an interrupt of Darling's own machinery (a thread suspension, a server-to-client call) ended the
-	// thread's wait: XNU would not have ended it, so a semaphore wait asks the client to wait again
-	// (DSERVER_RPC_RESTART; see semaphore_wait_continue()). cleared then, or once the interrupted call is done
+	// thread's wait, or will end its next one (`interrupt_deferred`): XNU would not have ended it, so a semaphore wait
+	// asks the client to wait again (DSERVER_RPC_RESTART; see semaphore_wait_continue()). cleared then, or once the
+	// interrupted call is done
 	bool wait_restart;
 	// held from the TH_WAIT check in thread_block_parameter() until the
 	// microthread has been suspended; see thread_block_parameter()
