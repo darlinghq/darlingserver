@@ -9,7 +9,8 @@
 //
 // Without an argument, checks that fast calls that arrive while a slow call does 400 ms of blocking work are not
 // held up by it, that results and exceptions come back to the caller, and that a signal (an interrupt_enter)
-// handled while the work runs leaves the call to finish afterwards. With `bench [seconds [calls]]`, it also
+// handled while the work runs leaves the call to finish afterwards, and that work which can't finish does not hold
+// up the blocking work of other calls. With `bench [seconds [calls]]`, it also
 // measures the latency of fast calls arriving every millisecond during a slow call of that many seconds
 // (default 5), once with the work done right in the call (the old behaviour) and once through runBlocking().
 #define DSERVER_ASAN 0
@@ -271,6 +272,34 @@ static void checkDiscardedStack() {
 	std::puts("PASS a discarded stack is not touched by its work");
 }
 
+// Blocking work that can't finish for now (a read from a file that a guest process serves, while that process waits
+// for a call) must not hold up the blocking work of other calls, which that process may be waiting for.
+static void checkStuckWorkLeavesOthers() {
+	std::atomic<bool> release = false;
+	std::atomic<bool> stuckEntered = false;
+	std::atomic<bool> stuckDone = false;
+	std::atomic<bool> otherDone = false;
+	dispatch(threadWithCall([&] {
+		Thread::runBlocking([&] {
+			stuckEntered = true;
+			waitFor([&] { return release.load(); }, std::chrono::seconds(30));
+		});
+		stuckDone = true;
+	}));
+	check(waitFor([&] { return stuckEntered.load(); }, std::chrono::seconds(5)), "the stuck work starts");
+
+	dispatch(threadWithCall([&] {
+		Thread::runBlocking([] {});
+		otherDone = true;
+	}));
+	check(waitFor([&] { return otherDone.load(); }, std::chrono::seconds(2)),
+		"another call's blocking work runs while earlier work is stuck");
+	check(!stuckDone, "the stuck call is still waiting for its work");
+	release = true;
+	check(waitFor([&] { return stuckDone.load(); }, std::chrono::seconds(5)), "the stuck call finishes once released");
+	std::puts("PASS stuck blocking work does not hold up other calls' work");
+}
+
 // with interrupts disabled, a microthread can't suspend: the work runs in place
 static void checkInterruptsDisabled() {
 	std::atomic<bool> done = false;
@@ -296,6 +325,7 @@ int main(int argc, char** argv) {
 	checkFastCallsGoOn();
 	checkInterruptWhileBlocked();
 	checkDiscardedStack();
+	checkStuckWorkLeavesOthers();
 	checkInterruptsDisabled();
 
 	if (argc > 1 && std::strcmp(argv[1], "bench") == 0) {

@@ -23,7 +23,7 @@ endfunction()
 
 # tests that compile the real source files unchanged
 
-foreach(topic message_recv message_recv_reuse message_send message_send_stall message_direct_send message_credentials)
+foreach(topic message_recv message_recv_reuse message_send message_send_stall message_send_drop message_direct_send message_credentials)
 	dserver_host_test(${topic} TEMP_DIR SOURCES ${host}/${topic}_test.cpp ${root}/src/message.cpp ${host}/log_stub.cpp)
 endforeach()
 
@@ -104,6 +104,14 @@ add_custom_command(
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/guest_core_limit.inc
 		${host}/extract-static.sh ${root}/src/darlingserver.cpp guestCoreLimit
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/socket_path_length.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/socket_path_length.inc
+		${host}/extract-static.sh ${root}/src/server.cpp DarlingServer::checkSocketPathLength
+	DEPENDS ${host}/extract-static.sh ${root}/src/server.cpp
 	VERBATIM
 )
 add_custom_command(
@@ -259,6 +267,8 @@ dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp $
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")
+dserver_host_test(socket_path_length TEMP_DIR SOURCES ${host}/socket_path_length_test.cpp ${gen}/socket_path_length.inc)
+target_compile_definitions(dserver_socket_path_length_test PRIVATE SOCKET_PATH_LENGTH_INC="${gen}/socket_path_length.inc")
 
 dserver_host_test(thread_discovery SOURCES ${host}/thread_discovery_test.cpp ${gen}/thread_discovery.inc)
 target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVERY_INC="${gen}/thread_discovery.inc")

@@ -83,6 +83,15 @@ const struct sockaddr_un& DarlingServer::Address::raw() const {
 	return _address;
 };
 
+bool DarlingServer::Address::isEmpty() const {
+	for (size_t i = 0; i < sizeof(_address.sun_path); ++i) {
+		if (_address.sun_path[i] != '\0') {
+			return false;
+		}
+	}
+	return true;
+};
+
 size_t DarlingServer::Address::rawSize() const {
 	return _size;
 };
@@ -137,6 +146,8 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
 void DarlingServer::Message::_initWithOther(Message&& other) {
 	_sendNotificationCallback = std::move(other._sendNotificationCallback);
 	other._sendNotificationCallback = nullptr;
+	_sendFailureCallback = std::move(other._sendFailureCallback);
+	other._sendFailureCallback = nullptr;
 
 	_buffer = std::move(other._buffer);
 	_socketAddress = std::move(other._socketAddress);
@@ -245,7 +256,7 @@ const std::vector<uint8_t>& DarlingServer::Message::data() const {
 	return _buffer;
 };
 
-DarlingServer::Address DarlingServer::Message::address() const {
+const DarlingServer::Address& DarlingServer::Message::address() const {
 	return _socketAddress;
 };
 
@@ -520,6 +531,14 @@ void DarlingServer::Message::setSendNotificationCallback(std::function<void()> s
 	_sendNotificationCallback = sendNotificationCallback;
 };
 
+std::function<void(int)> DarlingServer::Message::sendFailureCallback() const {
+	return _sendFailureCallback;
+};
+
+void DarlingServer::Message::setSendFailureCallback(std::function<void(int)> sendFailureCallback) {
+	_sendFailureCallback = sendFailureCallback;
+};
+
 //
 // message queue
 //
@@ -584,8 +603,22 @@ std::optional<DarlingServer::Message> DarlingServer::MessageQueue::pop() {
 	}
 };
 
+static std::atomic<uint64_t> outgoingDropped{0};
+static std::atomic<uint64_t> incomingDropped{0};
+
+uint64_t DarlingServer::MessageQueue::outgoingDropCount() {
+	return outgoingDropped;
+};
+
+uint64_t DarlingServer::MessageQueue::incomingDropCount() {
+	return incomingDropped;
+};
+
 bool DarlingServer::MessageQueue::sendMany(int socket) {
 	bool canSendMore = true;
+	// run after `_lock` is released: a failure callback may wake a thread that pushes to this queue
+	std::vector<std::pair<std::function<void(int)>, int>> failures;
+	{
 	std::scoped_lock lock(_lock);
 	const bool wasOutOfMemory = _outOfMemory;
 	_outOfMemory = false;
@@ -600,15 +633,7 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 			mmsgs[i].msg_len = 0;
 
 			// some systems report EINVAL when sending to an address filled with null bytes.
-			auto address = reinterpret_cast<sockaddr_un*>(mmsgs[i].msg_hdr.msg_name);
-			bool isAddressEmpty = true;
-			for (size_t j = 0; j < sizeof(address->sun_path); ++j) {
-				if (address->sun_path[j] != '\0') {
-					isAddressEmpty = false;
-					break;
-				}
-			}
-			if (isAddressEmpty) {
+			if (_messages[i].address().isEmpty()) {
 				mmsgs[i].msg_hdr.msg_name = nullptr;
 				mmsgs[i].msg_hdr.msg_namelen = 0;
 			}
@@ -647,8 +672,10 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 					// the client is gone, nobody waits for this reply
 					messageLog.warning() << "Dropping outgoing message: " << strerror(err) << messageLog.endLog;
 				} else {
-					static std::atomic<uint64_t> dropped{0};
-					messageLog.error() << "Dropping outgoing message (its client gets no reply): " << strerror(err) << " (" << ++dropped << " so far)" << messageLog.endLog;
+					messageLog.error() << "Dropping outgoing message (its client gets no reply): " << strerror(err) << " (" << ++outgoingDropped << " so far)" << messageLog.endLog;
+				}
+				if (auto failureCb = _messages.front().sendFailureCallback()) {
+					failures.emplace_back(std::move(failureCb), err);
 				}
 				_messages.pop_front();
 				ret = 0;
@@ -661,6 +688,17 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 			if (cb) {
 				cb();
 			}
+		}
+	}
+	}
+
+	for (auto& [failureCb, err] : failures) {
+		try {
+			failureCb(err);
+		} catch (const std::exception& e) {
+			messageLog.error() << "Send failure callback threw: " << e.what() << messageLog.endLog;
+		} catch (...) {
+			messageLog.error() << "Send failure callback threw an unknown exception" << messageLog.endLog;
 		}
 	}
 
@@ -728,8 +766,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 			auto& message = *_receiveSlots[i];
 			if (mmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
 				// body or descriptor set did not fit; dropping it here lets its destructor close the received descriptors
-				static std::atomic<uint64_t> dropped{0};
-				messageLog.error() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << "; its client gets no reply; " << ++dropped << " so far)" << messageLog.endLog;
+				messageLog.error() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << "; its client gets no reply; " << ++incomingDropped << " so far)" << messageLog.endLog;
 				continue;
 			}
 			message.data().resize(mmsgs[i].msg_len);

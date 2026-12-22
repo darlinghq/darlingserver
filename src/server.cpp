@@ -33,6 +33,7 @@
 #include <array>
 #include <darlingserver/registry.hpp>
 #include <sys/eventfd.h>
+#include <sstream>
 #include <darlingserver/duct-tape.h>
 #include <sys/timerfd.h>
 #include <sys/mman.h>
@@ -647,6 +648,14 @@ struct DTapeHooks {
 // set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
 static thread_local bool runningInline = false;
 
+// bind() uses sun_path as a NUL-terminated string and strncpy() would silently cut a longer path, leaving the socket under the cut name
+void DarlingServer::checkSocketPathLength(const std::string& path) {
+	struct sockaddr_un addr;
+	if (path.size() >= sizeof(addr.sun_path)) {
+		throw std::runtime_error("darlingserver socket path is " + std::to_string(path.size()) + " bytes, over the " + std::to_string(sizeof(addr.sun_path) - 1) + "-byte limit of sun_path: " + path + "; use a shorter prefix path");
+	}
+}
+
 DarlingServer::Server::Server(std::string prefix):
 	_prefix(prefix),
 	_socketPath(_prefix + "/.darlingserver.sock"),
@@ -686,6 +695,8 @@ DarlingServer::Server::Server(std::string prefix):
 	if (_wakeupFD < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to create eventfd for on-demand epoll wakeups");
 	}
+	// until this is set the handler's write fails harmlessly with EBADF
+	_stateDumpWakeFD = _wakeupFD;
 
 	_epollFD = epoll_create1(EPOLL_CLOEXEC);
 	if (_epollFD < 0) {
@@ -732,16 +743,25 @@ DarlingServer::Server::Server(std::string prefix):
 };
 
 DarlingServer::Server::~Server() {
+	// the SIGUSR1 handler writes to this descriptor from any thread; once it is closed the number can belong to anything else
+	_stateDumpWakeFD = -1;
 	close(_epollFD);
 	close(_wakeupFD);
 	close(_listenerSocket);
 	unlink(_socketPath.c_str());
 };
 
-static uint64_t monotonicNs() {
+uint64_t DarlingServer::Server::monotonicNs() {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+};
+
+// inbound messages whose Call::callFromMessage threw; touched only by the main loop
+static uint64_t unroutableDropped = 0;
+
+uint64_t DarlingServer::Server::unroutableDropCount() {
+	return unroutableDropped;
 };
 
 #ifndef DSERVER_SPIN_US_DEFAULT
@@ -807,6 +827,33 @@ void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monit
 	}
 };
 
+void DarlingServer::Server::requestStateDump() {
+	_stateDumpRequested = true;
+	// the loop may be asleep in epoll_wait; the result is ignored, a full eventfd already means a wake-up is pending
+	(void)!eventfd_write(_stateDumpWakeFD, 1);
+};
+
+void DarlingServer::Server::_dumpState() {
+	try {
+		// one string, one log call: log messages are written without a lock and would interleave with other threads' lines
+		std::ostringstream out;
+		const auto threads = threadRegistry().copyEntries();
+		out << "state dump: server pid=" << getpid() << " prefix=" << _prefix
+			<< " uptimeMs=" << (monotonicNs() - _startNs) / 1000000
+			<< " processes=" << processRegistry().size() << " threads=" << threads.size()
+			<< " outgoingDrops=" << MessageQueue::outgoingDropCount()
+			<< " receiveBufferDrops=" << MessageQueue::incomingDropCount()
+			<< " unroutableDrops=" << unroutableDropped << "\n";
+		for (const auto& thread: threads) {
+			thread->describeState(out);
+			out << "\n";
+		}
+		serverLog.error() << out.str() << serverLog.endLog;
+	} catch (const std::exception& e) {
+		serverLog.error() << "state dump failed: " << e.what() << serverLog.endLog;
+	}
+};
+
 void DarlingServer::Server::start() {
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
@@ -833,7 +880,14 @@ void DarlingServer::Server::start() {
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
 
+	_startNs = monotonicNs();
+
 	while (true) {
+		// first, before any path that `continue`s: the EINTR and retry-timer paths below skip everything after `epoll_wait`
+		if (_stateDumpRequested.exchange(false)) {
+			_dumpState();
+		}
+
 		if (_canRead) {
 			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
 			_canRead = _inbox.receiveMany(_listenerSocket);
@@ -847,8 +901,7 @@ void DarlingServer::Server::start() {
 				try {
 					call = DarlingServer::Call::callFromMessage(std::move(*msg));
 				} catch (const std::exception& e) {
-					static uint64_t dropped = 0;
-					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
+					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++unroutableDropped << " so far)" << serverLog.endLog;
 					continue;
 				}
 				if (call) {
@@ -908,6 +961,9 @@ void DarlingServer::Server::start() {
 			sendRetryMs = unwritableRetryMs;
 		}
 
+		// the timeout is -1 only while `_canWrite` is true, and the eventfd is armed whenever `_canWrite` is (the arming
+		// block above), so a state-dump wake-up can always interrupt this wait; do not arm it while unwritable, that would
+		// spin the loop on outbox notifications
 		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
 
 		if (!spinning && sendRetryMs >= 0) {

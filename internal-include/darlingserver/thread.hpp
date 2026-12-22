@@ -31,6 +31,7 @@
 #include <atomic>
 #include <vector>
 #include <optional>
+#include <ostream>
 
 #include <darlingserver/message.hpp>
 #include <darlingserver/duct-tape.h>
@@ -118,6 +119,8 @@ namespace DarlingServer {
 		bool _running = false;
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
+		// CLOCK_MONOTONIC time at which `_activeCall` became active, for the state dump; guarded by `_rwlock`
+		uint64_t _activeCallSinceNs = 0;
 		std::shared_ptr<RpcRingLane> _rpcRingLane;
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		bool _processingSignal = false;
@@ -127,6 +130,9 @@ namespace DarlingServer {
 		std::optional<Message> _s2cReply = std::nullopt;
 		// true from the moment an S2C call is sent until its reply is consumed or abandoned; guarded by `_rwlock`
 		bool _s2cCallInFlight = false;
+		// set when the server dropped the in-flight S2C call instead of sending it (so no reply will ever come), with the errno; guarded by `_rwlock`
+		bool _s2cSendFailed = false;
+		int _s2cSendFailedErrno = 0;
 		// true while an S2C call that was sent, but whose reply we stopped waiting for (the wait was interrupted), is still unanswered.
 		// the client still performs the call and replies; that reply must be discarded when it arrives.
 		// no other S2C call is sent to the thread until then, so a reply can never be matched to the wrong call
@@ -179,6 +185,8 @@ namespace DarlingServer {
 			std::function<void()> savedContinuation;
 			std::function<void()> continuation;
 			int signal = 0;
+			// `_activeCallSinceNs` of the call that was interrupted; the handler's own calls overwrite the thread's stamp
+			uint64_t interruptedCallSinceNs = 0;
 		};
 		std::stack<InterruptContext> _interrupts;
 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
@@ -373,6 +381,17 @@ namespace DarlingServer {
 		 */
 		void notifyDead();
 		bool isDead() const;
+
+		/**
+		 * Writes what this thread has outstanding, for the runtime state dump. Never blocks: if `_rwlock` is held it
+		 * writes only the identity fields.
+		 *
+		 * The interrupt fields describe the INNERMOST entry only, since `_interrupts` is a stack and cannot be
+		 * iterated. With `interrupts` greater than 1 there are parked calls and saved replies in the outer entries
+		 * that are not shown, so `topSavedReplies` plus `pendingSavedReplies` is a lower bound on the replies the
+		 * server is holding, never a total.
+		 */
+		void describeState(std::ostream& out) const;
 
 		/**
 		 * @note Only to be used by direct XNU traps! (e.g. Mach IPC, psynch, etc.)

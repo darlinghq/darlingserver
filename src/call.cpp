@@ -1306,6 +1306,39 @@ void DarlingServer::Call::FileportMakeport::processCall() {
 	_sendReply(code, portName);
 };
 
+void DarlingServer::Call::RegisterSharedMemory::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.memory < 0) {
+				code = -EBADF;
+			} else {
+				// The task map takes ownership of the received descriptor.
+				int memory = _body.memory;
+				_body.memory = -1;
+				code = -dtape_task_register_shared_memory(process->_dtapeTask, memory,
+					_body.address, _body.size);
+			}
+		}
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::UnregisterSharedMemory::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = -dtape_task_unregister_shared_memory(process->_dtapeTask,
+				_body.address, _body.size);
+		}
+	}
+
+	_sendReply(code);
+};
+
 void DarlingServer::Call::FileportMakefd::processCall() {
 	int code = 0;
 	int fd = -1;
@@ -1672,6 +1705,7 @@ void DarlingServer::Call::InterruptExit::processCall() {
 
 	_sendReply(0);
 
+	std::deque<Message> savedReplies;
 	{
 		std::unique_lock lock(thread->_rwlock);
 
@@ -1686,14 +1720,15 @@ void DarlingServer::Call::InterruptExit::processCall() {
 			return;
 		}
 
-		auto tmp = std::move(thread->_interrupts.top());
+		savedReplies = std::move(thread->_interrupts.top().savedReplies);
 
 		thread->_interrupts.pop();
+	}
 
-		for (auto& savedReply: tmp.savedReplies) {
-			callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
-			Server::sharedInstance().sendMessage(std::move(savedReply));
-		}
+	// not under `_rwlock`: a send can run a message's failure callback, which takes it
+	for (auto& savedReply: savedReplies) {
+		callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
+		Server::sharedInstance().sendMessage(std::move(savedReply));
 	}
 };
 
@@ -2609,34 +2644,46 @@ void DarlingServer::Call::CsRegisterImage::processCall() {
 	int code = 0;
 	uint32_t flags = 0;
 
-	if (auto thread = _thread.lock()) {
-		if (auto process = thread->process()) {
-			if (!process->imageLaunchRequirement().second.empty()) {
-				// An older loader cannot enforce a requirement. Stop it before it can enter the image.
-				thread->sendSignal(SIGKILL);
-				_sendReply(-EPERM, 0);
-				return;
-			}
-			// read before anything is recorded; the descriptor stays ours (and is closed with the call).
-			// pages and the CMS signature are only checked when the process's policy asks for it.
-			auto policy = process->codeSigningState().code_signing_policy;
-			auto image = std::make_shared<CodeSigning::Image>(CodeSigning::verifyImage(_body.image, _body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains));
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, 0);
+		return;
+	}
+	if (!process->imageLaunchRequirement().second.empty()) {
+		// An older loader cannot enforce a requirement. Stop it before it can enter the image.
+		thread->sendSignal(SIGKILL);
+		_sendReply(-EPERM, 0);
+		return;
+	}
 
-			if (!process->registerCodeSigningImage(image)) {
-				code = -EPERM;
-			} else {
-				flags = image->state.flags;
-				if (image->state.status == dserver_cs_status_invalid && !image->error.empty()) {
-					codeSigningLog.info() << *process << ": the image's signature is not valid: " << image->error << codeSigningLog.endLog;
-				} else if (policy == dserver_code_signing_policy_warn && !image->error.empty()) {
-					codeSigningLog.warning() << *process << ": the image's signature would not be valid under enforcement: " << image->error << codeSigningLog.endLog;
-				}
-			}
-		} else {
-			code = -ESRCH;
-		}
-	} else {
+	// read before anything is recorded; the descriptor stays ours (and is closed with the call).
+	// pages and the CMS signature are only checked when the process's policy asks for it.
+	auto policy = process->codeSigningState().code_signing_policy;
+	// The image can be on a file system that a guest process serves (such as a mounted disk image), and that
+	// process may need this server before it can answer, so the image is read beside the call loop. The call
+	// (with the descriptor) is kept alive in case the guest thread goes away meanwhile.
+	auto call = std::static_pointer_cast<CsRegisterImage>(thread->activeCall());
+	process.reset();
+	thread.reset();
+	auto image = std::make_shared<CodeSigning::Image>();
+	Thread::runBlocking([call = std::move(call), image, policy] {
+		*image = CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains);
+	});
+
+	thread = _thread.lock();
+	process = thread ? thread->process() : nullptr;
+	if (!process) {
 		code = -ESRCH;
+	} else if (!process->registerCodeSigningImage(image)) {
+		code = -EPERM;
+	} else {
+		flags = image->state.flags;
+		if (image->state.status == dserver_cs_status_invalid && !image->error.empty()) {
+			codeSigningLog.info() << *process << ": the image's signature is not valid: " << image->error << codeSigningLog.endLog;
+		} else if (policy == dserver_code_signing_policy_warn && !image->error.empty()) {
+			codeSigningLog.warning() << *process << ": the image's signature would not be valid under enforcement: " << image->error << codeSigningLog.endLog;
+		}
 	}
 
 	_sendReply(code, flags);
@@ -2661,9 +2708,20 @@ void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
 		return;
 	}
 
+	// read beside the call loop, as in CsRegisterImage
+	auto call = std::static_pointer_cast<CsRegisterLaunchImage>(thread->activeCall());
+	process.reset();
+	thread.reset();
 	auto image = std::make_shared<CodeSigning::Image>();
-	int code = CodeSigning::verifyLaunchImage(_body.image, _body.image_offset,
-		{bytes.data(), bytes.size()}, trustStoreContains, *image);
+	auto result = std::make_shared<int>(-EIO);
+	Thread::runBlocking([call = std::move(call), image, result, requirement = std::move(bytes)] {
+		*result = CodeSigning::verifyLaunchImage(call->_body.image, call->_body.image_offset,
+			{requirement.data(), requirement.size()}, trustStoreContains, *image);
+	});
+
+	thread = _thread.lock();
+	process = thread ? thread->process() : nullptr;
+	int code = process ? *result : -ESRCH;
 	if (code == 0 && !process->registerCodeSigningImage(image, generation)) {
 		code = -EPERM;
 	}
@@ -2877,26 +2935,41 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 	uint32_t pageSizeLog2 = 0;
 	bool libraryValidationOk = false;
 
-	if (auto thread = _thread.lock()) {
-		if (auto process = thread->process()) {
-			auto state = process->codeSigningState();
-			bool enforced = state.code_signing_policy == dserver_code_signing_policy_enforce;
-			auto sharedCache = CodeSigning::verifySharedCache(_body.image, _body.image_offset);
-			auto library = sharedCache ? std::move(*sharedCache) :
-				CodeSigning::verifyImage(_body.image, _body.image_offset, CodeSigning::checksForPolicy(state.code_signing_policy), trustStoreContains);
-			auto mainImage = process->codeSigningImage();
-			std::string error;
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, status, flags, codeLimit, pageSizeLog2, libraryValidationOk);
+		return;
+	}
+	auto policy = process->codeSigningState().code_signing_policy;
+	// read beside the call loop, as in CsRegisterImage
+	auto call = std::static_pointer_cast<CsVerifyImage>(thread->activeCall());
+	process.reset();
+	thread.reset();
+	auto library = std::make_shared<CodeSigning::Image>();
+	auto inSharedCache = std::make_shared<bool>(false);
+	Thread::runBlocking([call = std::move(call), library, inSharedCache, policy] {
+		auto sharedCache = CodeSigning::verifySharedCache(call->_body.image, call->_body.image_offset);
+		*inSharedCache = sharedCache.has_value();
+		*library = sharedCache ? std::move(*sharedCache) :
+			CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains);
+	});
 
-			status = library.state.status;
-			flags = library.state.flags;
-			codeLimit = library.state.code_limit;
-			pageSizeLog2 = library.pageSizeLog2;
-			// library validation only refuses anything under enforcement
-			libraryValidationOk = !enforced || (!sharedCache &&
-				CodeSigning::libraryValidationAllows(state, mainImage ? *mainImage : CodeSigning::Image(), library, error));
-		} else {
-			code = -ESRCH;
-		}
+	thread = _thread.lock();
+	process = thread ? thread->process() : nullptr;
+	if (process) {
+		auto state = process->codeSigningState();
+		bool enforced = state.code_signing_policy == dserver_code_signing_policy_enforce;
+		auto mainImage = process->codeSigningImage();
+		std::string error;
+
+		status = library->state.status;
+		flags = library->state.flags;
+		codeLimit = library->state.code_limit;
+		pageSizeLog2 = library->pageSizeLog2;
+		// library validation only refuses anything under enforcement
+		libraryValidationOk = !enforced || (!*inSharedCache &&
+			CodeSigning::libraryValidationAllows(state, mainImage ? *mainImage : CodeSigning::Image(), *library, error));
 	} else {
 		code = -ESRCH;
 	}
@@ -2913,9 +2986,16 @@ void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
 		return;
 	}
 
-	int code = CodeSigning::verifySimulatorLoader(_body.image, _body.image_offset, _body.signature_offset,
-		_body.signature_size, signedEnd);
-	_sendReply(code, signedEnd);
+	// read beside the call loop, as in CsRegisterImage
+	auto call = std::static_pointer_cast<CsVerifySimulatorLoader>(thread->activeCall());
+	process.reset();
+	thread.reset();
+	auto result = std::make_shared<std::pair<int, uint64_t>>(-EIO, 0);
+	Thread::runBlocking([call = std::move(call), result] {
+		result->first = CodeSigning::verifySimulatorLoader(call->_body.image, call->_body.image_offset,
+			call->_body.signature_offset, call->_body.signature_size, result->second);
+	});
+	_sendReply(result->first, result->second);
 }
 
 void DarlingServer::Call::CsVerifyDyldCache::processCall() {

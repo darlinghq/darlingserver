@@ -66,6 +66,24 @@ void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
 // arms a new thread with the task-wide debug state (task_set_state), if the task has one
 void dtape_thread_inherit_debug_state(dtape_thread_t* thread);
+
+/**
+ * Records the shared-memory object mapped at @p address in @p task. The
+ * descriptor must cover @p size bytes from offset zero. The task map takes
+ * ownership of @p fd, including on failure.
+ *
+ * Returns zero or an errno value.
+ */
+int dtape_task_register_shared_memory(dtape_task_t* task, int fd, uint64_t address, uint64_t size);
+
+/**
+ * Forgets or trims every registered shared-memory range overlapping the
+ * page-aligned half-open range [address, address + size).
+ *
+ * Returns zero or an errno value.
+ */
+int dtape_task_unregister_shared_memory(dtape_task_t* task, uint64_t address, uint64_t size);
+
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context);
 dtape_semaphore_t* dtape_semaphore_create(dtape_task_t* owning_task, int initial_value);
 
