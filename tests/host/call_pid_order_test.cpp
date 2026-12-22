@@ -40,7 +40,7 @@ int main(int, char**) {
 	CHECK(threw(msg(dserver_callnum_dummy, 999, 100, 102, 64)), "pid mismatch with a new thread id is rejected");
 	CHECK(!threads.m.count(102), "the rejected message did not register a thread");
 	CHECK(threw(msg(dserver_callnum_dummy, 500, 100, 101, 4)), "a message shorter than the call header is rejected");
-	CHECK(threw(msg(0x1234, 500, 100, 101, 64)), "an unknown call number is rejected");
+	CHECK(!Call::callFromMessage(msg(0x1234, 500, 100, 101, 64)) && killed.size() == 1, "an unknown call number is rejected");
 	CHECK(!threw(msg(dserver_callnum_dummy, 500, 100, 101, 64)) && threads.m[101]->address == "sender",
 		"a matching message is accepted and updates the reply address");
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);

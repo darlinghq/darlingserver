@@ -1601,6 +1601,7 @@ int main(int argc, char** argv) {
 
 	// create the server
 	auto server = new DarlingServer::Server(prefix);
+	server->setLaunchdPID(launchdGlobalPID);
 
 	detachStdio();
 	leaveEvidence(prefix);
