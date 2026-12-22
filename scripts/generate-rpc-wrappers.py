@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import hashlib
 import os
 import sys
 from collections import OrderedDict
@@ -1224,16 +1225,14 @@ calls = [
 		('count', 'uint32_t'),
 	]),
 
-	# Register the memfd backing a MAP_SHARED|MAP_ANON mapping. Appended so
-	# existing call numbers stay stable.
+	# Register the memfd backing a MAP_SHARED|MAP_ANON mapping.
 	('register_shared_memory', [
 		('memory', '@fd'),
 		('address', 'uint64_t'),
 		('size', 'uint64_t'),
 	], []),
 
-	# Forget mappings removed or replaced by the task. Appended so existing call
-	# numbers stay stable.
+	# Forget mappings removed or replaced by the task.
 	('unregister_shared_memory', [
 		('address', 'uint64_t'),
 		('size', 'uint64_t'),
@@ -1315,6 +1314,40 @@ def to_camel_case(snake_str):
 	components = snake_str.split('_')
 	return ''.join(x.title() for x in components)
 
+# A call's number is a hash of its name and parameters, so a client and a server built from different tables
+# never take a number to mean different things. checkin stays 1 and carries its hash in a hidden `abi` field,
+# which tells the server that the client numbers its calls this way at all.
+def call_hash(call):
+	signature = lambda parameters: [(p[0], p[1].strip(), p[-1].strip()) for p in parameters]
+	text = repr((call[0], signature(call[1]), signature(call[2])))
+	return int.from_bytes(hashlib.sha256(text.encode()).digest()[:4], 'big')
+
+# the fields of a message body: the parameters, and checkin's hidden one
+def wire_parameters(call_name, parameters):
+	return parameters + [('abi', 'uint32_t')] if call_name == 'checkin' else parameters
+
+CALLNUM_S2C = 0x52cca11
+CALLNUM_PUSH_REPLY = 0xbadca11
+
+call_numbers = {}
+used_numbers = { 0, 1, CALLNUM_S2C, CALLNUM_PUSH_REPLY }
+checkin_abi = 0
+for call in calls:
+	if call[0] == 'checkin':
+		call_numbers[call[0]] = 1
+		checkin_abi = call_hash(call)
+		continue
+	number = call_hash(call) & 0x7fffffff
+	if len(call) >= 4 and (call[3] & UNMANAGED_CALL) != 0:
+		number |= 0x80000000
+	if number in used_numbers or (number & 0x7fffffff) == 0:
+		raise ValueError('Call number of ' + call[0] + ' is zero or already taken')
+	used_numbers.add(number)
+	call_numbers[call[0]] = number
+# an old client's checkin most likely has zeros where `abi` is now
+if checkin_abi == 0:
+	raise ValueError('The checkin abi is zero')
+
 public_header = open(sys.argv[1], "w")
 internal_header = open(sys.argv[2], "w")
 library_source = open(sys.argv[3], "w")
@@ -1382,26 +1415,14 @@ DSERVER_RPC_WIRE_BEGIN
 """)
 
 public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
+public_header.write("#define dserver_rpc_checkin_abi 0x%08xU\n\n" % checkin_abi)
 public_header.write("enum dserver_callnum {\n")
 # "52ccall" -> "s2c call"
-public_header.write("\tdserver_callnum_s2c = 0x52cca11,\n")
-public_header.write("\tdserver_callnum_push_reply = 0xbadca11,\n")
+public_header.write("\tdserver_callnum_s2c = 0x%x,\n" % CALLNUM_S2C)
+public_header.write("\tdserver_callnum_push_reply = 0x%x,\n" % CALLNUM_PUSH_REPLY)
 public_header.write("\tdserver_callnum_invalid = 0,\n")
-idx = 1
 for call in calls:
-	call_name = call[0]
-	call_parameters = call[1]
-	reply_parameters = call[2]
-	flags = call[3] if len(call) >= 4 else 0
-
-	debug_flag = ""
-
-	if (flags & UNMANAGED_CALL) != 0:
-		debug_flag = "DSERVER_CALL_UNMANAGED_FLAG | "
-
-	public_header.write("\tdserver_callnum_" + call_name + " = " + debug_flag + str(idx) + "U,\n")
-
-	idx += 1
+	public_header.write("\tdserver_callnum_%s = 0x%xU,\n" % (call[0], call_numbers[call[0]]))
 public_header.write("};\n")
 
 public_header.write("""\
@@ -1681,6 +1702,8 @@ for call in calls:
 			internal_header.write("\t\t\t} \\\n")
 
 		internal_header.write("\t\t\treplyStruct->body." + param_name + " = " + val + "; \\\n")
+	if call_name == 'checkin':
+		internal_header.write("\t\t\treplyStruct->body.abi = dserver_rpc_checkin_abi; \\\n")
 	internal_header.write("\t\t\tif (auto thread = _thread.lock()) { \\\n")
 	internal_header.write("\t\t\t\tthread->pushCallReply(shared_from_this(), std::move(reply)); \\\n")
 	internal_header.write("\t\t\t} else { \\\n")
@@ -1877,11 +1900,14 @@ for call in calls:
 	fd_count_in_reply = 0
 	flags = call[3] if len(call) >= 4 else 0
 
+	call_fields = wire_parameters(call_name, call_parameters)
+	reply_fields = wire_parameters(call_name, reply_parameters)
+
 	# define the RPC call body structure
-	if len(call_parameters) > 0:
+	if len(call_fields) > 0:
 		public_header.write("typedef struct dserver_call_" + call_name + " dserver_call_" + call_name + "_t;\n")
 		public_header.write("struct dserver_call_" + call_name + " {\n")
-		for param in call_parameters:
+		for param in call_fields:
 			param_name = param[0]
 
 			if is_fd(param):
@@ -1897,15 +1923,15 @@ for call in calls:
 		struct dserver_rpc_call_{0} {{
 			dserver_rpc_callhdr_t header;
 		""").format(call_name))
-	if len(call_parameters) > 0:
+	if len(call_fields) > 0:
 		public_header.write("\tdserver_call_" + call_name + "_t body;\n")
 	public_header.write("};\n")
 
 	# define the RPC reply body structure
-	if len(reply_parameters) > 0:
+	if len(reply_fields) > 0:
 		public_header.write("typedef struct dserver_reply_" + call_name + " dserver_reply_" + call_name + "_t;\n")
 		public_header.write("struct dserver_reply_" + call_name + " {\n")
-		for param in reply_parameters:
+		for param in reply_fields:
 			param_name = param[0]
 
 			if is_fd(param):
@@ -1921,7 +1947,7 @@ for call in calls:
 		struct dserver_rpc_reply_{0} {{
 			dserver_rpc_replyhdr_t header;
 		""").format(call_name))
-	if len(reply_parameters) > 0:
+	if len(reply_fields) > 0:
 		public_header.write("\tdserver_reply_" + call_name + "_t body;\n")
 	public_header.write("};\n")
 
@@ -1975,6 +2001,8 @@ for call in calls:
 				val = "(" + param[2] + ")" + val
 
 			library_source.write("\t\t\t." + param_name + " = " + val + ",\n")
+		if call_name == 'checkin':
+			library_source.write("\t\t\t.abi = dserver_rpc_checkin_abi,\n")
 		library_source.write("\t\t},\n")
 
 	library_source.write("\t};\n")
@@ -2127,6 +2155,8 @@ for call in calls:
 	library_source.write("\tif (long_status != sizeof(reply_msg.reply)) {\n")
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
 		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+	if call_name == 'checkin':
+		library_source.write("\t\tdserver_rpc_hooks_printf(\"*** darlingserver is from another build than this program: rebuild all of Darling from one source ***\\n\");\n")
 	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: number=%d (expected %d), code=%d, length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, reply_msg.reply.header.number, dserver_callnum_" + call_name + ", reply_msg.reply.header.code, long_status, sizeof(reply_msg.reply));\n")
 	library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
 	library_source.write("\t}\n\n")
