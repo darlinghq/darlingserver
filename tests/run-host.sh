@@ -44,6 +44,8 @@
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
 #   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
 #              checks native early completion and controlled notification lifetime ordering.
+#   voucher_ledger  includes thread_replace_voucher() and what uses it cut out of <source-root>/duct-tape/src/thread.c
+#              (tests/host/extract-static.sh); checks that the old voucher's ledger is billed before the voucher goes.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
 #              (tests/host/kqchan-send-inc.sh) with the real <source-root>/src/message.cpp and the monitor registry
 #              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.
@@ -178,6 +180,11 @@ case $test in
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$work/kernel_sync.inc"
 		$cxx $flags -Wall -Wextra -Werror -pthread -DKERNEL_SYNC_INC="\"$work/kernel_sync.inc\"" \
 			-o "$work/t" "$here/host/kernel_sync_test.cpp"
+		;;
+	voucher_ledger)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/thread.c" bank_swap_thread_bank_ledger thread_replace_voucher \
+			thread_set_mach_voucher thread_set_voucher_name > "$work/voucher_ledger.inc"
+		$cxx $flags -Wall -Wextra -Werror -I"$work" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"

@@ -139,6 +139,14 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/voucher_ledger.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/voucher_ledger.inc
+		${host}/extract-static.sh ${root}/duct-tape/src/thread.c bank_swap_thread_bank_ledger thread_replace_voucher thread_set_mach_voucher thread_set_voucher_name
+	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/src/thread.c
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/monitor_registration.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/monitor-registration-inc.sh ${root} ${gen}/monitor_registration.inc
@@ -276,6 +284,9 @@ target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVER
 dserver_host_test(kernel_sync SOURCES ${host}/kernel_sync_test.cpp ${gen}/kernel_sync.inc)
 target_compile_definitions(dserver_kernel_sync_test PRIVATE KERNEL_SYNC_INC="${gen}/kernel_sync.inc")
 set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
+
+dserver_host_test(voucher_ledger SOURCES ${host}/voucher_ledger_test.cpp ${gen}/voucher_ledger.inc)
+target_include_directories(dserver_voucher_ledger_test PRIVATE ${gen})
 
 dserver_host_test(monitor_registration SOURCES ${host}/monitor_registration_test.cpp ${gen}/monitor_registration.inc ${root}/src/utility.cpp)
 target_compile_definitions(dserver_monitor_registration_test PRIVATE MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc")
