@@ -293,6 +293,7 @@ add_library(darlingserver_duct_tape STATIC
 	src/fileport.c
 	src/csr.c
 	src/mach_sq.c
+	src/arm64-step.c
 	../sq/mach-sq.c
 
 	xnu/libkern/os/refcnt.c
