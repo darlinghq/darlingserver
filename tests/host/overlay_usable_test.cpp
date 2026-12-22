@@ -123,9 +123,12 @@ int main(int argc, char** argv) {
 	fs::create_directories(root + "/link");
 	fs::create_directory_symlink(root + "/plain/proc", root + "/link/proc");
 
-	int before = nextDescriptor();
-	CHECK(usable(root + "/plain"), "a writable tree with a proc directory is usable");
-	CHECK(nextDescriptor() == before, "no descriptor is left open");
+	int plain = open((root + "/plain").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	// the directory stays open, so that a descriptor the check leaves open takes the next number
+	int next = nextDescriptor();
+	CHECK(overlayIsUsable(plain), "a writable tree with a proc directory is usable");
+	CHECK(nextDescriptor() == next, "no descriptor is left open");
+	close(plain);
 	CHECK(!usable(root + "/empty"), "no proc directory: not usable");
 	CHECK(!usable(root + "/link"), "proc is a symbolic link: not usable");
 	statvfsError = EIO;
