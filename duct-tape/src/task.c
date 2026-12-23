@@ -566,11 +566,14 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 		*old_gid = task->xnu_task.audit_token.val[2];
 	}
 	// -1 leaves an id unchanged. other negative values are real ids (e.g. -2 is `nobody`), since uid_t and gid_t are unsigned.
+	// A Darling process has one user and one group ID, so they are its effective (1, 2) and its real (3, 4) IDs alike.
 	if (new_uid != -1) {
 		task->xnu_task.audit_token.val[1] = new_uid;
+		task->xnu_task.audit_token.val[3] = new_uid;
 	}
 	if (new_gid != -1) {
 		task->xnu_task.audit_token.val[2] = new_gid;
+		task->xnu_task.audit_token.val[4] = new_gid;
 	}
 	task_unlock(&task->xnu_task);
 
