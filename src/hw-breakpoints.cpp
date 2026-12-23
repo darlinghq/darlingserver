@@ -44,8 +44,7 @@ bool DarlingServer::HardwareBreakpoints::describe(const dtape_hw_breakpoint_t& s
 	attr.exclude_hv = 1;
 	// a synchronous SIGTRAP in the thread, as the debug exception gives; the kernel only allows that together with
 	// removing the event on exec, which also drops it where XNU's new image starts without debug state
-	attr.sigtrap = 1;
-	attr.remove_on_exec = 1;
+	setAttrFlags(attr, attrFlags(attr) | perfSigtrap | perfRemoveOnExec);
 
 	switch (slot.condition) {
 		case dtape_hw_breakpoint_execute:
@@ -125,6 +124,8 @@ std::string DarlingServer::HardwareBreakpoints::explainFailure(int error) {
 		text += "; the CPU's debug registers are in use (by a debugger or perf on the host)";
 	} else if (error == ENOENT || error == EOPNOTSUPP || error == ENODEV || error == ENOSYS) {
 		text += "; the host kernel has no hardware breakpoint events";
+	} else if (error == EINVAL) {
+		text += "; a kernel older than Linux 5.13 refuses the event this way, as it cannot send a SIGTRAP from it";
 	}
 	return text;
 };

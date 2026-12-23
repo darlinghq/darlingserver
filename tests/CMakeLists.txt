@@ -123,6 +123,14 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/overlay_usable.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/overlay_usable.inc
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable
+	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/thread_discovery.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/thread_discovery.inc
@@ -265,6 +273,9 @@ target_compile_definitions(dserver_prefix_preinit_test PRIVATE PREFIX_PREINIT_IN
 
 dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp ${gen}/launchd_handshake.inc)
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
+
+dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc)
+target_compile_definitions(dserver_overlay_usable_test PRIVATE OVERLAY_USABLE_INC="${gen}/overlay_usable.inc")
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")
 dserver_host_test(socket_path_length TEMP_DIR SOURCES ${host}/socket_path_length_test.cpp ${gen}/socket_path_length.inc)
@@ -314,10 +325,15 @@ target_compile_definitions(dserver_pthread_cancel_test PRIVATE
 	PTHREAD_CANCEL_FNS_INC="${gen}/pthread_cancel_fns.inc"
 )
 
-dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc)
+dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc ${root}/duct-tape/src/arm64-step.c)
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
-target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
+target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include ${root}/duct-tape/internal-include)
+
+# the A64 successor-PC decoder used to single-step arm64 threads
+dserver_host_test(arm64_step SOURCES ${host}/arm64_step_test.c ${root}/duct-tape/src/arm64-step.c)
+target_compile_options(dserver_arm64_step_test PRIVATE -std=gnu11)
+target_include_directories(dserver_arm64_step_test PRIVATE ${root}/duct-tape/internal-include)
 
 # the perf events behind the x86 debug registers
 dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)

@@ -30,8 +30,12 @@
 #              (tests/host/extract-static.sh) and runs them on prefixes in a private directory.
 #   launchd_handshake  includes sendReadyByte() and readReadyByte() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
+#   overlay_usable  includes overlayIsUsable() cut out of <source-root>/src/darlingserver.cpp
+#              (tests/host/extract-static.sh): injected errors, and real overlays in a new user namespace.
 #   guest_core_limit  includes guestCoreLimit() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh) and crashes a child under the limit it gives.
+#   hw_breakpoints  links <source-root>/src/hw-breakpoints.cpp, compiled unchanged; arms real perf breakpoint events
+#              on itself where the host allows them, and skips those checks where it does not.
 #   socket_path_length  includes checkSocketPathLength() cut out of <source-root>/src/server.cpp
 #              (tests/host/extract-static.sh); paths under, at and over the sun_path limit.
 #   prefix_setup  links <source-root>/src/prefix-setup.cpp, compiled unchanged, and runs it as the
@@ -149,6 +153,10 @@ case $test in
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" sendReadyByte readReadyByte > "$work/launchd_handshake.inc"
 		$cxx $flags -DLAUNCHD_HANDSHAKE_INC="\"$work/launchd_handshake.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
+	overlay_usable)
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable > "$work/overlay_usable.inc"
+		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
 	guest_core_limit)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" guestCoreLimit > "$work/guest_core_limit.inc"
 		$cxx $flags -DGUEST_CORE_LIMIT_INC="\"$work/guest_core_limit.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
@@ -156,6 +164,10 @@ case $test in
 	socket_path_length)
 		"$here/host/extract-static.sh" "$root/src/server.cpp" DarlingServer::checkSocketPathLength > "$work/socket_path_length.inc"
 		$cxx $flags -DSOCKET_PATH_LENGTH_INC="\"$work/socket_path_length.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	hw_breakpoints)
+		$cxx $flags -Wall -Wextra -Werror -I"$root/duct-tape/include" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/hw-breakpoints.cpp"
 		;;
 	prefix_setup)
 		$cxx $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"

@@ -6,7 +6,7 @@
 # and its signal_exception() and ux_exception() cut out of duct-tape/src/thread.c, with dtape_thread_arm_hw_breakpoints(); on x86 also
 # its debug register code (the DR6_/DR7_ constants, dtape_debug_state_validate(), debug_state_slots(),
 # dtape_thread_set_debug_state() and debug_trap_set_dr6()); on arm64 the DTAPE_ARM_ constants and
-# dtape_thread_arm_debug_hit_codes().
+# dtape_thread_arm_debug_hit_codes(), dtape_arm_debug_state_to_slots() and the single step functions.
 set -eu
 root=$1
 out=$2
@@ -42,6 +42,12 @@ cut_out() {
 		echo
 		cut_out "$src" '^static bool dtape_thread_arm_debug_hit_codes[(]' '^};?$'
 		echo
+		cut_out "$src" '^static kern_return_t dtape_arm_debug_state_to_slots[(]' '^};?$'
+		echo
+		for f in 'bool dtape_thread_arm_step_hit' 'kern_return_t dtape_thread_arm_debug_slots' 'void dtape_thread_arm_step'; do
+			cut_out "$src" "^static $f[(]" '^};?$'
+			echo
+		done
 	else
 		grep -hE '^#define[[:space:]]+VM_MAX_PAGE_ADDRESS[[:space:]]' "$xnu/osfmk/mach/i386/vm_param.h"
 		grep -hE '^#define[[:space:]]+DR[67]_[A-Z0-9_]+' "$src"

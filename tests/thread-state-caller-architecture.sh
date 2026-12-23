@@ -21,8 +21,26 @@ extract=$root/tests/host/extract-static.sh
     else
         echo '#define STATE_ARGS(arch, t, f) (t), (f)'
     fi
+    if grep -q '^static void dtape_thread_log_unimplemented_state(' "$work/thread.c"; then
+        sh "$extract" "$work/thread.c" dtape_thread_log_unimplemented_state
+    fi
     sh "$extract" "$work/thread.c" dtape_thread_load_state_from_user dtape_thread_save_state_to_user
 } >"$work/state.inc"
+
+# The x86 guest's saved state on a server that is not x86 is stored through the server's own types and helpers;
+# the harness includes them, instead of its own copies, on such a host.
+: >"$work/real.inc"
+real=
+if grep -q '^static kern_return_t dtape_thread_x86_state_set(' "$work/thread.c"; then
+    real=-DHAVE_REAL_X86_STORAGE
+    if [[ $# -ge 1 ]]; then git -C "$root" show "$1:duct-tape/internal-include/darlingserver/duct-tape/thread.h" >"$work/thread.h"
+    else cp "$root/duct-tape/internal-include/darlingserver/duct-tape/thread.h" "$work/thread.h"; fi
+    {
+        awk '/^\/\/ The Mach x86 thread/ { on = 1 } on { print } on && /^} dtape_thread_user_state_t;/ { exit }' "$work/thread.h"
+        awk '/^\/\/ Mach x86 flavors/ { on = 1 } on { print } on && /^#endif$/ { exit }' "$work/thread.c"
+        sh "$extract" "$work/thread.c" dtape_thread_x86_state_set dtape_thread_x86_state_get
+    } >"$work/real.inc"
+fi
 
 cat >"$work/harness.c" <<'C'
 #include <stdbool.h>
@@ -42,8 +60,22 @@ typedef struct { __uint128_t v[32]; uint32_t fpsr, fpcr; } arm_neon_state64_t; /
 _Static_assert(sizeof(x86_thread_state64_t) == 168 && sizeof(arm_thread_state64_t) == 272, "sizes");
 _Static_assert(sizeof(x86_float_state64_t) == 524 && sizeof(arm_neon_state64_t) == 528, "sizes");
 
-enum { x86_THREAD_STATE32 = 1, x86_FLOAT_STATE32, x86_THREAD_STATE64, x86_FLOAT_STATE64,
-       ARM_THREAD_STATE64, ARM_NEON_STATE64 };
+enum { x86_THREAD_STATE32 = 1, x86_FLOAT_STATE32 = 2, x86_THREAD_STATE64 = 4, x86_FLOAT_STATE64 = 5,
+       ARM_THREAD_STATE64 = 6, ARM_NEON_STATE64 = 17 };
+#if !(defined(HAVE_REAL_X86_STORAGE) && !defined(__x86_64__) && !defined(__i386__))
+typedef x86_thread_state32_t dtape_x86_thread_state32_t;
+typedef x86_thread_state64_t dtape_x86_thread_state64_t;
+typedef x86_float_state32_t dtape_x86_float_state32_t;
+typedef x86_float_state64_t dtape_x86_float_state64_t;
+#define DTAPE_X86_THREAD_STATE32 x86_THREAD_STATE32
+#define DTAPE_X86_FLOAT_STATE32 x86_FLOAT_STATE32
+#define DTAPE_X86_THREAD_STATE64 x86_THREAD_STATE64
+#define DTAPE_X86_FLOAT_STATE64 x86_FLOAT_STATE64
+#define DTAPE_X86_THREAD_STATE32_COUNT (sizeof(x86_thread_state32_t) / 4)
+#define DTAPE_X86_FLOAT_STATE32_COUNT (sizeof(x86_float_state32_t) / 4)
+#define DTAPE_X86_THREAD_STATE64_COUNT (sizeof(x86_thread_state64_t) / 4)
+#define DTAPE_X86_FLOAT_STATE64_COUNT (sizeof(x86_float_state64_t) / 4)
+#endif
 #define x86_THREAD_STATE64_COUNT (sizeof(x86_thread_state64_t) / 4)
 #define x86_FLOAT_STATE64_COUNT (sizeof(x86_float_state64_t) / 4)
 #define x86_THREAD_STATE32_COUNT (sizeof(x86_thread_state32_t) / 4)
@@ -59,6 +91,10 @@ typedef arm_neon_state64_t dtape_arm64_float_state_t;
 #define LINUX_EFAULT 14
 #define LINUX_EINVAL 22
 #define KERN_SUCCESS 0
+#define KERN_INVALID_ARGUMENT 4
+#define LIST_ENTRY(t) struct { void *le_next, **le_prev; }
+typedef struct { unsigned char b[64]; } dtape_exception_state_t;
+typedef unsigned int natural_t;
 #define LINUX_ENOSYS 38
 
 typedef enum { dserver_rpc_architecture_invalid, dserver_rpc_architecture_i386, dserver_rpc_architecture_x86_64,
@@ -72,7 +108,8 @@ typedef struct { int unused; } dtape_thread_t;
 static dtape_task_t the_task;
 static dtape_task_t *dtape_task_for_thread(dtape_thread_t *thread) { (void)thread; return &the_task; }
 static thread_t current_thread(void) { return NULL; }
-#define dtape_log_error(...) ((void)0)
+static int error_logs;
+#define dtape_log_error(...) (error_logs++)
 #define dtape_log_debug(...) ((void)0)
 
 /* The task's saved state, as thread_set_state() keeps it. */
@@ -90,6 +127,10 @@ static kern_return_t thread_get_state(thread_t t, int flavor, thread_state_t s, 
     (void)t; memcpy(s, saved[is_float(flavor)], *count * 4); return 0;
 }
 
+#if defined(HAVE_REAL_X86_STORAGE) && !defined(__x86_64__) && !defined(__i386__)
+#define REAL_X86_STORAGE
+#include REAL_INC
+#endif
 #include STATE_INC
 
 #if defined(__aarch64__)
@@ -131,6 +172,57 @@ static void round_trip(const char *name, dserver_rpc_architecture_t architecture
     free(f);
 }
 
+static const size_t x86_64_sizes[2] = { sizeof(x86_thread_state64_t), sizeof(x86_float_state64_t) };
+static const size_t i386_sizes[2] = { sizeof(x86_thread_state32_t), sizeof(x86_float_state32_t) };
+
+/* A guest of an architecture with no state transfer retries on every signal; the log must not flood. */
+static void unsupported_architecture_logs_once(void) {
+    dtape_thread_t thread;
+    unsigned char *t = buffer(64, 0x66), *f = buffer(64, 0x77);
+    the_task.architecture = dserver_rpc_architecture_arm32;
+    begin("unsupported architecture logs once");
+    error_logs = 0;
+    for (int i = 0; i < 1000; i++) {
+        CHECK(dtape_thread_load_state_from_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm32, (uintptr_t)t, (uintptr_t)f)) == -LINUX_ENOSYS);
+        CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm32, (uintptr_t)t, (uintptr_t)f)) == -LINUX_ENOSYS);
+    }
+    CHECK(error_logs <= 1);
+    free(t);
+    free(f);
+}
+
+#ifdef REAL_X86_STORAGE
+/* The saved state of an x86 task on this server, through the server's own types and helpers. */
+static void x86_state_storage(void) {
+    static const struct { int flavor; dserver_rpc_architecture_t architecture; size_t size; } flavors[] = {
+        { 1, dserver_rpc_architecture_i386, 64 }, { 2, dserver_rpc_architecture_i386, 524 },
+        { 4, dserver_rpc_architecture_x86_64, 168 }, { 5, dserver_rpc_architecture_x86_64, 524 },
+    };
+    dtape_thread_user_state_t us;
+    begin("x86 guest state is stored and returned per flavor");
+    CHECK(DTAPE_X86_THREAD_STATE32 == 1 && DTAPE_X86_FLOAT_STATE32 == 2 && DTAPE_X86_THREAD_STATE64 == 4 && DTAPE_X86_FLOAT_STATE64 == 5);
+    CHECK(sizeof(us.x86_thread_state.ts32) == 64 && sizeof(us.x86_thread_state.ts64) == 168);
+    CHECK(sizeof(us.x86_float_state.fs32) == 524 && sizeof(us.x86_float_state.fs64) == 524);
+    memset(&us, 0, sizeof(us));
+    for (size_t i = 0; i < 4; i++) {
+        size_t n = flavors[i].size;
+        mach_msg_type_number_t count = n / 4, got = count;
+        unsigned char *in = buffer(n, 0xa0 + i), *out = buffer(n, 0), *small = buffer(n - 4, 0);
+        CHECK(dtape_thread_x86_state_set(&us, flavors[i].architecture, flavors[i].flavor, in, count - 1) == KERN_INVALID_ARGUMENT);
+        CHECK(dtape_thread_x86_state_set(&us, flavors[i].architecture, flavors[i].flavor, in, count) == KERN_SUCCESS);
+        got = count - 1;
+        CHECK(dtape_thread_x86_state_get(&us, flavors[i].architecture, flavors[i].flavor, small, &got) == KERN_INVALID_ARGUMENT);
+        got = count + 8;
+        CHECK(dtape_thread_x86_state_get(&us, flavors[i].architecture, flavors[i].flavor, out, &got) == KERN_SUCCESS);
+        CHECK(got == count && memcmp(in, out, n) == 0);
+        /* a flavor of the other width, and an unknown one, are refused */
+        CHECK(dtape_thread_x86_state_set(&us, flavors[i].architecture == dserver_rpc_architecture_i386 ? dserver_rpc_architecture_x86_64 : dserver_rpc_architecture_i386, flavors[i].flavor, in, count) == KERN_INVALID_ARGUMENT);
+        free(in); free(out); free(small);
+    }
+    CHECK(dtape_thread_x86_state_set(&us, dserver_rpc_architecture_x86_64, 3, &us, 1000) == KERN_INVALID_ARGUMENT);
+}
+#endif
+
 static void check_untouched(const unsigned char *b, size_t n, unsigned char fill) {
     for (size_t i = 0; i < n; i++) CHECK(b[i] == fill);
 }
@@ -167,10 +259,17 @@ int main(void) {
 #if defined(__x86_64__)
     round_trip("ARM64 task and caller on x86-64", foreign, foreign_sizes);
 #endif
+    /* An x86 guest on an arm64 server (FEX): the guest's own layouts, not skipped and not ENOSYS. */
+    round_trip("x86_64 task and caller", dserver_rpc_architecture_x86_64, x86_64_sizes);
+    round_trip("i386 task and caller", dserver_rpc_architecture_i386, i386_sizes);
+#ifdef REAL_X86_STORAGE
+    x86_state_storage();
+#endif
+    unsupported_architecture_logs_once();
     puts("PASS: state transfers use the matching caller and task architectures");
     return 0;
 }
 C
 ${CC:-cc} -std=gnu11 -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-    -Wall -Wno-unused-function -DSTATE_INC="\"$work/state.inc\"" "$work/harness.c" -o "$work/harness"
+    -Wall -Wno-unused-function $real -DSTATE_INC="\"$work/state.inc\"" -DREAL_INC="\"$work/real.inc\"" "$work/harness.c" -o "$work/harness"
 "$work/harness"
