@@ -828,7 +828,13 @@ doneWorking:
 			_pendingCall = _pendingInterrupts.front();
 			_pendingInterrupts.pop();
 
-			Server::sharedInstance().scheduleThread(shared_from_this());
+			if (_pendingCallOverride) {
+				// the interrupted call is still suspended under the override; scheduling now would
+				// spuriously resume it instead of running the interrupt, so defer until the override clears
+				_runPendingCallAfterOverride = true;
+			} else {
+				Server::sharedInstance().scheduleThread(shared_from_this());
+			}
 		}
 
 		_rwlock.unlock();

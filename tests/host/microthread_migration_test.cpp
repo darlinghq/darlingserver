@@ -334,6 +334,175 @@ static void runOverrideResuspend() {
 	std::puts("PASS a pending call override does not reschedule");
 }
 
+// A queued interrupt promoted while the interrupted call is still suspended under the override must not be scheduled
+// right away, because that schedule would spuriously resume the interrupted call instead of running the interrupt.
+static void runOverrideQueuedInterrupt() {
+	unsigned scheduled = 0;
+	bool ie2Ran = false;
+	Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread>) { ++scheduled; };
+	auto thread = std::make_shared<Thread>();
+	auto interrupted = std::make_shared<Call>();
+	interrupted->body = [&] {
+		thread->suspend();
+		thread->suspend();
+	};
+	thread->_pendingCall = interrupted;
+	thread->doWork();
+	check(thread->_suspended, "the interrupted call waits");
+
+	auto ie2 = std::make_shared<Call>();
+	ie2->kind = Call::Number::InterruptEnter;
+	ie2->body = [&] { ie2Ran = true; };
+	thread->_pendingInterrupts.push(ie2);
+
+	auto ie1 = std::make_shared<Call>();
+	ie1->kind = Call::Number::InterruptEnter;
+	ie1->body = [] { Thread::_handleInterruptEnterForCurrentThread(false); };
+	thread->_pendingCall = ie1;
+	thread->doWork();
+	check(thread->_suspended && thread->_pendingCallOverride, "the interrupted call waits again under the override");
+	check(thread->_pendingCall == ie2 && thread->_pendingInterrupts.empty(), "the queued interrupt is promoted in FIFO order");
+	check(scheduled == 0, "promoting under the override does not schedule a spurious resume");
+	check(thread->_runPendingCallAfterOverride && !ie2Ran, "the promoted interrupt waits for the override to clear");
+
+	thread->doWork();
+	check(!thread->_pendingCallOverride && !ie2Ran, "the interrupted call finishes and clears the override");
+	check(thread->_pendingCall == ie2 && !thread->_runPendingCallAfterOverride, "the flag is consumed when the override clears");
+	check(scheduled == 1, "the promoted interrupt is scheduled once after the override clears");
+
+	thread->doWork();
+	check(ie2Ran && !thread->_pendingCall && scheduled == 1, "the promoted interrupt runs and schedules nothing more");
+	Server::sharedInstance().scheduler = nullptr;
+	std::puts("PASS queued interrupt promoted under override waits until override clears");
+}
+
+// Combined state-machine paths between rerunRequested, _runPendingCallAfterOverride, _pendingCall, _pendingInterrupts,
+// and thread termination.
+static void runOverrideMergedInteractions() {
+	// Case A: rerunRequested and _runPendingCallAfterOverride both true (re-suspend and exit under override)
+	{
+		unsigned scheduled = 0;
+		bool storedRan = false;
+		Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread>) { ++scheduled; };
+		auto thread = std::make_shared<Thread>();
+		auto stored = std::make_shared<Call>();
+		stored->kind = Call::Number::InterruptEnter;
+		stored->body = [&] { storedRan = true; };
+		auto interrupted = std::make_shared<Call>();
+		interrupted->body = [&] {
+			thread->suspend();
+			thread->suspend();
+			std::thread([&] { thread->doWork(); }).join();
+			thread->suspend();
+			std::thread([&] { thread->doWork(); }).join();
+		};
+		thread->_pendingCall = interrupted;
+		thread->doWork();
+		auto ie1 = std::make_shared<Call>();
+		ie1->kind = Call::Number::InterruptEnter;
+		ie1->body = [] { Thread::_handleInterruptEnterForCurrentThread(false); };
+		thread->_pendingCall = ie1;
+		thread->doWork();
+		check(thread->_suspended && thread->_pendingCallOverride, "Case A waits under override");
+
+		thread->_pendingCall = stored;
+		thread->doWork();
+		check(scheduled == 1, "Case A re-suspend schedules once for rerunRequested");
+		check(thread->_runPendingCallAfterOverride && !storedRan, "Case A keeps flag across re-suspend");
+
+		thread->doWork();
+		check(!thread->_pendingCallOverride, "Case A override clears");
+		check(scheduled == 2, "Case A exit collapses rerunRequested and runStoredCall into one schedule");
+		check(!thread->_runPendingCallAfterOverride && !thread->_rerunRequested, "Case A consumes both flags");
+
+		thread->doWork();
+		check(storedRan && !thread->_pendingCall && scheduled == 2, "Case A stored call runs");
+		Server::sharedInstance().scheduler = nullptr;
+	}
+
+	// Case B1: _pendingCall cleared before override clears, empty _pendingInterrupts
+	{
+		unsigned scheduled = 0;
+		Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread>) { ++scheduled; };
+		auto thread = std::make_shared<Thread>();
+		auto stored = std::make_shared<Call>();
+		auto interrupted = std::make_shared<Call>();
+		interrupted->body = [&] {
+			thread->suspend();
+			thread->suspend();
+			thread->_pendingCall = nullptr;
+		};
+		thread->_pendingCall = interrupted;
+		thread->doWork();
+		auto ie1 = std::make_shared<Call>();
+		ie1->kind = Call::Number::InterruptEnter;
+		ie1->body = [] { Thread::_handleInterruptEnterForCurrentThread(false); };
+		thread->_pendingCall = ie1;
+		thread->doWork();
+		thread->_pendingCall = stored;
+		thread->doWork();
+		check(scheduled == 0 && !thread->_runPendingCallAfterOverride, "Case B1 schedules nothing when _pendingCall cleared");
+		Server::sharedInstance().scheduler = nullptr;
+	}
+
+	// Case B2: _pendingCall cleared before override clears, non-empty _pendingInterrupts
+	{
+		unsigned scheduled = 0;
+		Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread>) { ++scheduled; };
+		auto thread = std::make_shared<Thread>();
+		auto stored = std::make_shared<Call>();
+		auto queued = std::make_shared<Call>();
+		queued->kind = Call::Number::InterruptEnter;
+		auto interrupted = std::make_shared<Call>();
+		interrupted->body = [&] {
+			thread->suspend();
+			thread->suspend();
+			thread->_pendingCall = nullptr;
+		};
+		thread->_pendingCall = interrupted;
+		thread->doWork();
+		auto ie1 = std::make_shared<Call>();
+		ie1->kind = Call::Number::InterruptEnter;
+		ie1->body = [] { Thread::_handleInterruptEnterForCurrentThread(false); };
+		thread->_pendingCall = ie1;
+		thread->doWork();
+		thread->_pendingCall = stored;
+		thread->_pendingInterrupts.push(queued);
+		thread->doWork();
+		check(thread->_pendingCall == queued && thread->_pendingInterrupts.empty(), "Case B2 promotes queued interrupt");
+		check(scheduled == 1 && !thread->_runPendingCallAfterOverride, "Case B2 schedules queued interrupt and clears flag");
+		Server::sharedInstance().scheduler = nullptr;
+	}
+
+	// Case C: _terminating and _dead while _runPendingCallAfterOverride is set
+	{
+		unsigned scheduled = 0;
+		Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread>) { ++scheduled; };
+		auto thread = std::make_shared<Thread>();
+		auto stored = std::make_shared<Call>();
+		auto interrupted = std::make_shared<Call>();
+		interrupted->body = [&] {
+			thread->suspend();
+			thread->suspend();
+			thread->_terminating = true;
+			thread->_dead = true;
+		};
+		thread->_pendingCall = interrupted;
+		thread->doWork();
+		auto ie1 = std::make_shared<Call>();
+		ie1->kind = Call::Number::InterruptEnter;
+		ie1->body = [] { Thread::_handleInterruptEnterForCurrentThread(false); };
+		thread->_pendingCall = ie1;
+		thread->doWork();
+		thread->_pendingCall = stored;
+		thread->doWork();
+		check(scheduled == 0, "Case C does not schedule a terminating dead thread");
+		Server::sharedInstance().scheduler = nullptr;
+	}
+
+	std::puts("PASS merged override interactions");
+}
+
 int main() {
 	for (auto mode : {Mode::Call, Mode::Continuation, Mode::Syscall, Mode::Replacement,
 		Mode::Unlock, Mode::Interrupt, Mode::InterruptedContinuation})
@@ -348,5 +517,7 @@ int main() {
 	runCallDuringRun();
 	runResumeDuringRun();
 	runOverrideResuspend();
+	runOverrideQueuedInterrupt();
+	runOverrideMergedInteractions();
 	return 0;
 }
