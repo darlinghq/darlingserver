@@ -309,7 +309,7 @@ namespace DarlingServer {
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
 
-		void registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan);
+		bool registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan);
 		void unregisterListeningKqchan(uintptr_t kqchanID);
 
 		/**
