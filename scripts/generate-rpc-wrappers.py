@@ -1552,6 +1552,26 @@ DSERVER_RPC_HOOKS_ATTRIBUTE int dserver_rpc_hooks_get_interrupt_status(void);
 DSERVER_RPC_HOOKS_ATTRIBUTE void dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t* message, size_t size);
 #endif
 
+// Closes the descriptors carried by the SCM_RIGHTS control message of a received message. The receive buffer
+// holds one control message, so only the first is examined. The count comes from cmsg_len and the descriptors are
+// read in place (alignment padding can hold more than a local array does). Used when a reply is rejected or
+// carries descriptors it does not consume, so none of them leak.
+static void dserver_rpc_close_received_fds(dserver_rpc_hooks_msghdr_t* message) {{
+	if (!message->msg_control || message->msg_controllen < DSERVER_RPC_HOOKS_CMSG_LEN(0)) {{
+		return;
+	}}
+	dserver_rpc_hooks_cmsghdr_t* cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(message);
+	if (!cmsg || cmsg->cmsg_level != DSERVER_RPC_HOOKS_SOL_SOCKET || cmsg->cmsg_type != DSERVER_RPC_HOOKS_SCM_RIGHTS || cmsg->cmsg_len < DSERVER_RPC_HOOKS_CMSG_LEN(0)) {{
+		return;
+	}}
+	size_t data_length = cmsg->cmsg_len - DSERVER_RPC_HOOKS_CMSG_LEN(0);
+	for (size_t fd_index = 0; fd_index < data_length / sizeof(int); ++fd_index) {{
+		int received_fd;
+		dserver_rpc_hooks_memcpy(&received_fd, (char*)DSERVER_RPC_HOOKS_CMSG_DATA(cmsg) + sizeof(int) * fd_index, sizeof(int));
+		dserver_rpc_hooks_close_fd(received_fd);
+	}}
+}}
+
 """.format(library_import))
 
 internal_header.write("#define DSERVER_VALID_CALLNUM_CASES \\\n")
@@ -2118,6 +2138,7 @@ for call in calls:
 	library_source.write("\tif (long_status < sizeof(dserver_rpc_replyhdr_t)) {\n")
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
 		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+	library_source.write("\t\tdserver_rpc_close_received_fds(&replymsg);\n")
 	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, sizeof(reply_msg.reply));\n")
 	library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
 	library_source.write("\t}\n\n")
@@ -2129,6 +2150,7 @@ for call in calls:
 	else:
 		if (flags & ALLOW_INTERRUPTIONS) == 0:
 			library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+		library_source.write("\t\tdserver_rpc_close_received_fds(&replymsg);\n")
 		library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: number=%d (expected %d), code=%d, length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, reply_msg.reply.header.number, dserver_callnum_" + call_name + ", reply_msg.reply.header.code, long_status, sizeof(reply_msg.reply));\n")
 		library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
 	library_source.write("\t}\n\n")
@@ -2136,6 +2158,7 @@ for call in calls:
 	library_source.write("\tif (long_status != sizeof(reply_msg.reply)) {\n")
 	if (flags & ALLOW_INTERRUPTIONS) == 0:
 		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+	library_source.write("\t\tdserver_rpc_close_received_fds(&replymsg);\n")
 	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: number=%d (expected %d), code=%d, length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, reply_msg.reply.header.number, dserver_callnum_" + call_name + ", reply_msg.reply.header.code, long_status, sizeof(reply_msg.reply));\n")
 	library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
 	library_source.write("\t}\n\n")
@@ -2163,9 +2186,12 @@ for call in calls:
 			+ ["(" + a + " >= 0 && " + a + " == " + b + ")" for i, a in enumerate(fd_fields) for b in fd_fields[i + 1:]]
 		)
 		library_source.write(textwrap.indent(textwrap.dedent("""\
-			if (valid_fd_count > 0) {
+			if (valid_fd_count == 0) {
+				dserver_rpc_close_received_fds(&replymsg);
+			} else {
 				dserver_rpc_hooks_cmsghdr_t* reply_cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(&replymsg);
 				if (!reply_cmsg || reply_cmsg->cmsg_level != DSERVER_RPC_HOOKS_SOL_SOCKET || reply_cmsg->cmsg_type != DSERVER_RPC_HOOKS_SCM_RIGHTS || reply_cmsg->cmsg_len != DSERVER_RPC_HOOKS_CMSG_LEN(sizeof(int) * valid_fd_count)) {
+					dserver_rpc_close_received_fds(&replymsg);
 					return dserver_rpc_hooks_get_bad_message_status();
 				}
 				dserver_rpc_hooks_memcpy(fds, DSERVER_RPC_HOOKS_CMSG_DATA(reply_cmsg), sizeof(int) * valid_fd_count);
@@ -2177,6 +2203,9 @@ for call in calls:
 				}
 			}
 			"""), '\t'))
+
+	if fd_count_in_reply == 0:
+		library_source.write("\tdserver_rpc_close_received_fds(&replymsg);\n")
 
 	for param in reply_parameters:
 		param_name = param[0]
