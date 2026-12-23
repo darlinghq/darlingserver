@@ -2147,7 +2147,12 @@ for call in calls:
 			library_source.write("\t}\n")
 
 		# the indices come from the reply body, so they must be checked against the descriptors that were received
-		bad_index_condition = " || ".join("reply_msg.reply.body." + param[0] + " >= valid_fd_count" for param in reply_parameters if is_fd(param))
+		# and each present one must name a different descriptor, or one received descriptor would be returned twice while another stayed open
+		fd_fields = ["reply_msg.reply.body." + param[0] for param in reply_parameters if is_fd(param)]
+		bad_index_condition = " || ".join(
+			[field + " >= valid_fd_count" for field in fd_fields]
+			+ ["(" + a + " >= 0 && " + a + " == " + b + ")" for i, a in enumerate(fd_fields) for b in fd_fields[i + 1:]]
+		)
 		library_source.write(textwrap.indent(textwrap.dedent("""\
 			if (valid_fd_count > 0) {
 				dserver_rpc_hooks_cmsghdr_t* reply_cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(&replymsg);
