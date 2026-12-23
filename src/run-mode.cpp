@@ -19,6 +19,8 @@
 
 #include <darlingserver/run-mode.hpp>
 
+#include <darlingserver/bwrap-sandbox.hpp>
+
 #include <darling-config.h>
 
 #include <cerrno>
@@ -69,7 +71,7 @@ Mode classify(const Facts& facts) {
 	if (facts.initialNamespace || facts.parent == ParentNamespace::Same) {
 		return (facts.rootId || facts.capabilities) ? Mode::Root : Mode::NonRoot;
 	}
-	if (facts.parent == ParentNamespace::Other && facts.launcherUserOnly) {
+	if (facts.parent == ParentNamespace::Other && (facts.launcherUserOnly || facts.sandboxNamespace)) {
 		return Mode::Rootless;
 	}
 	// A namespace that maps more than the launcher's user, such as a container's whose root started
@@ -134,10 +136,19 @@ Mode detect(uid_t uid, gid_t gid) {
 	// without the map, assume the host's namespace, the one where privileges mean something
 	facts.initialNamespace = uidMap.empty() || isInitialUserNamespace(uidMap);
 	if (!facts.initialNamespace) {
+		std::string gidMap = readFile("/proc/self/gid_map");
 		facts.parent = parentNamespace();
 		// a namespace that maps only root is root's, whoever asks for it to be called the user's
-		facts.launcherUserOnly = uid != 0 && isSingleIdMap(uidMap, uid) && isSingleIdMap(readFile("/proc/self/gid_map"), gid)
+		facts.launcherUserOnly = uid != 0 && isSingleIdMap(uidMap, uid) && isSingleIdMap(gidMap, gid)
 			&& ownerIsMappedRoot();
+		// The namespace bubblewrap makes for the sandbox this server asked it for maps one id too,
+		// but that id is 0 of the namespace the sandbox was made in (the launcher's own), not the
+		// user's id of the initial one. The marker is what says which of the two this is; the maps
+		// still have to look like a sandbox's, so a marker a user sets in their own environment
+		// cannot make an ordinary process claim more than the mode that asks for no privilege
+		// beyond their own.
+		facts.sandboxNamespace = BwrapSandbox::markerSet() && uid != 0
+			&& isSingleIdMap(uidMap, 0) && isSingleIdMap(gidMap, 0) && ownerIsMappedRoot();
 	}
 
 	uid_t ruid, euid, suid;

@@ -70,6 +70,10 @@ namespace DarlingServer::RunMode {
 		// the uid and gid maps each map only the launcher's user (or group) to 0, and the namespace's
 		// owner is that user
 		bool launcherUserOnly;
+		// the same, for the namespace bubblewrap makes when this server asked it for a sandbox: the
+		// maps hold one id, id 0 of the namespace the sandbox was made in, and the server's marker is
+		// set (see BwrapSandbox::markerSet() and detect())
+		bool sandboxNamespace;
 		// the real, effective or saved uid is 0
 		bool rootId;
 		// the effective capability set is not empty
@@ -78,7 +82,8 @@ namespace DarlingServer::RunMode {
 
 	// The mode for a process with the given facts. In the initial user namespace, or in the launcher's,
 	// privileges decide between Root and NonRoot. Rootless needs a namespace other than the launcher's
-	// that maps only the launcher's user. Anything else is Root.
+	// that maps only the launcher's user - or the sandbox's namespace, which maps only that user's id 0.
+	// Anything else is Root.
 	Mode classify(const Facts& facts);
 
 	// Reads the facts of this process and classifies it. uid and gid are the launcher's user and group,
