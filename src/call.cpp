@@ -637,13 +637,12 @@ void DarlingServer::Call::SpawnPortsPrepare::processCall() {
 	auto prepare = [&]() -> int {
 		// A 16 KiB Darwin port-action block holds at most 682 action records.
 		std::array<uint32_t, 682> names;
-		if (_body.bootstrap_count > names.size() || _body.registered_count > names.size() - _body.bootstrap_count ||
-				(_body.bootstrap_count == 0 && _body.registered_count == 0)) {
+		if (_body.bootstrap_count > names.size() || _body.registered_count > names.size() - _body.bootstrap_count) {
 			return -EINVAL;
 		}
 		const uint32_t count = _body.bootstrap_count + _body.registered_count;
 		const size_t size = count * sizeof(names[0]);
-		if (_body.names == 0 || _body.names > UINTPTR_MAX - (size - 1)) {
+		if (count != 0 && (_body.names == 0 || _body.names > UINTPTR_MAX - (size - 1))) {
 			return -EFAULT;
 		}
 
@@ -708,6 +707,35 @@ void DarlingServer::Call::SpawnPortsPrepare::processCall() {
 	_sendReply(result, ticket);
 };
 
+void DarlingServer::Call::SpawnPortsAddException::processCall() {
+	auto add = [&]() -> int {
+		auto thread = _thread.lock();
+		if (!thread) {
+			return -ESRCH;
+		}
+		// Copying a right can suspend this thread, which takes its lock, so the actions are taken out meanwhile.
+		std::optional<Thread::PendingSpawnPorts> pending;
+		{
+			std::unique_lock lock(thread->_rwlock);
+			if (!thread->_spawnPorts || thread->_spawnPorts->ticket != _body.ticket) {
+				return -ENOENT;
+			}
+			pending.swap(thread->_spawnPorts);
+		}
+		SpawnPorts actions(pending->actions, dtape_spawn_port_actions_destroy);
+		int result = dtape_spawn_port_actions_add_exception(actions.get(), _body.mask, _body.port, _body.behavior, _body.flavor);
+
+		std::unique_lock lock(thread->_rwlock);
+		if (thread->_dead) {
+			return -ESRCH;
+		}
+		actions.release();
+		thread->_spawnPorts.swap(pending);
+		return result;
+	};
+	_sendReply(add());
+};
+
 void DarlingServer::Call::SpawnPortsApply::processCall() {
 	auto apply = [&]() -> int {
 		if (_body.parent_tid <= 0 || _body.ticket == 0) {
@@ -753,10 +781,13 @@ void DarlingServer::Call::SpawnPortsApply::processCall() {
 			actions.reset(origin->_takeSpawnPortsLocked());
 		}
 
-		int result = dtape_spawn_port_actions_apply(child->_dtapeTask, actions.get());
-		if (result == 0) {
-			child->_spawnPortsEligible = false;
-		}
+		child->_spawnPortsEligible = false;
+		auto* task = child->_dtapeTask;
+		dtape_task_retain(task);
+		// Setting a port can suspend this thread, which must not hold the lock then.
+		childLock.unlock();
+		int result = dtape_spawn_port_actions_apply(task, actions.get());
+		dtape_task_release(task);
 		return result;
 	};
 	_sendReply(apply());

@@ -35,11 +35,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+// As many as fit into the largest port-action block that posix_spawn() takes.
+#define DTAPE_SPAWN_EXCEPTION_ACTIONS_MAX 682
+
+struct dtape_spawn_exception_action {
+	exception_mask_t mask;
+	ipc_port_t port;
+	exception_behavior_t behavior;
+	thread_state_flavor_t flavor;
+};
+
 struct dtape_spawn_port_actions {
 	bool set_bootstrap;
 	ipc_port_t bootstrap;
 	ipc_port_t* registered;
 	uint32_t registered_count;
+	struct dtape_spawn_exception_action* exceptions;
+	uint32_t exception_count;
 };
 
 static bool dtape_spawn_copy_port(uint32_t name, ipc_port_t* port) {
@@ -93,7 +105,33 @@ void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions) {
 		}
 		kfree(actions->registered, actions->registered_count * sizeof(ipc_port_t));
 	}
+	for (uint32_t i = 0; i < actions->exception_count; i++) {
+		dtape_spawn_release_port(actions->exceptions[i].port);
+	}
+	free(actions->exceptions);
 	free(actions);
+}
+
+int dtape_spawn_port_actions_add_exception(dtape_spawn_port_actions_t* actions, uint32_t mask, uint32_t name,
+		int32_t behavior, int32_t flavor) {
+	if (actions->exception_count == DTAPE_SPAWN_EXCEPTION_ACTIONS_MAX) {
+		return -EINVAL;
+	}
+	struct dtape_spawn_exception_action* exceptions = realloc(actions->exceptions,
+		(actions->exception_count + 1) * sizeof(*exceptions));
+	if (!exceptions) {
+		return -ENOMEM;
+	}
+	actions->exceptions = exceptions;
+	struct dtape_spawn_exception_action* action = &exceptions[actions->exception_count];
+	if (!dtape_spawn_copy_port(name, &action->port)) {
+		return -EINVAL;
+	}
+	action->mask = mask;
+	action->behavior = behavior;
+	action->flavor = flavor;
+	actions->exception_count++;
+	return 0;
 }
 
 int dtape_spawn_port_actions_prepare(const uint32_t* names, uint32_t bootstrap_count,
@@ -153,6 +191,13 @@ int dtape_spawn_port_actions_apply(dtape_task_t* child, dtape_spawn_port_actions
 		// The kernel consumed the send rights and the kalloc'd array.
 		actions->registered = NULL;
 		actions->registered_count = 0;
+	}
+	for (uint32_t i = 0; i < actions->exception_count; i++) {
+		struct dtape_spawn_exception_action* action = &actions->exceptions[i];
+		if (task_set_exception_ports(task, action->mask, action->port, action->behavior, action->flavor) != KERN_SUCCESS) {
+			return -EINVAL;
+		}
+		action->port = IP_NULL;
 	}
 	return 0;
 }

@@ -1238,6 +1238,15 @@ calls = [
 		('address', 'uint64_t'),
 		('size', 'uint64_t'),
 	], []),
+
+	# Adds an exception port to what spawn_ports_prepare() returned the ticket for.
+	('spawn_ports_add_exception', [
+		('ticket', 'uint64_t'),
+		('mask', 'uint32_t'),
+		('port', 'uint32_t'),
+		('behavior', 'int32_t'),
+		('flavor', 'int32_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
