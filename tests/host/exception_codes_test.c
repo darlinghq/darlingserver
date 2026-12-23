@@ -197,14 +197,15 @@ static void test_signal_stops(void) {
 	stop = reported_stop();
 	CHECK(stop == SIGUSR2 && reported_stop() == 0, "two signals: stop %d reported, or reported twice", stop);
 
-	// a detach ends a stop nobody waited for, and so does the attach of the next tracer when this one just ended
+	// a detach ends a stop nobody waited for
 	send_signal(SIGUSR1);
 	dtape_task_set_sigexc_enabled(&task, false);
 	CHECK(reported_stop() == 0, "a stop is reported after a detach");
+	// PT_ATTACHEXC sends its SIGSTOP before it enables the exceptions, which are still on if the last tracer just ended
 	dtape_task_set_sigexc_enabled(&task, true);
-	send_signal(SIGUSR1);
+	send_signal(SIGSTOP);
 	dtape_task_set_sigexc_enabled(&task, true);
-	CHECK(reported_stop() == 0, "a new tracer gets the stop of an earlier one");
+	CHECK(reported_stop() == SIGSTOP, "the stop of an attach is lost when it comes before the enabling");
 	dtape_task_set_sigexc_enabled(&task, false);
 	CHECK(task.sigexc_stops == 0, "%u stops left", task.sigexc_stops);
 }

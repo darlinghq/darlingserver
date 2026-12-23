@@ -966,7 +966,8 @@ static void signal_exception(dtape_thread_t* thread, dtape_task_t* task, mach_ex
 	bool taken = bsd_exception(EXC_SOFTWARE, codes, 2) == KERN_SUCCESS;
 
 	// without a handler that takes it, the thread goes on with the signal and wait4(2) can still report the stop, as on
-	// macOS 26.7.3. The SIGSTOP of an attach stops nothing there
+	// macOS 26.7.3. The SIGSTOP of an attach stops nothing there;
+	// one sent with kill() cannot be told from it
 	if (!taken && signal != SIGSTOP) {
 		dtape_hooks->thread_set_pending_signal(thread->context, signal);
 	}
