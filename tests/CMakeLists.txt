@@ -94,7 +94,7 @@ add_custom_command(
 	OUTPUT ${gen}/prefix_preinit.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/prefix_preinit.inc
-		${host}/extract-static.sh ${root}/src/darlingserver.cpp wipeDir darlingPreInit
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp openDirBelowWalk openDirBelow wipeDir darlingPreInit
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -268,8 +268,18 @@ set_tests_properties(darlingserver_vchroot PROPERTIES TIMEOUT 25 FAIL_REGULAR_EX
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")
 
+add_custom_target(dserver_prefix_preinit_inc DEPENDS ${gen}/prefix_preinit.inc)
 dserver_host_test(prefix_preinit TEMP_DIR SOURCES ${host}/prefix_preinit_test.cpp ${gen}/prefix_preinit.inc)
 target_compile_definitions(dserver_prefix_preinit_test PRIVATE PREFIX_PREINIT_INC="${gen}/prefix_preinit.inc")
+add_dependencies(dserver_prefix_preinit_test dserver_prefix_preinit_inc)
+add_test(NAME darlingserver_prefix_preinit_mounts
+	COMMAND ${host}/with-temp-dir.sh $<TARGET_FILE:dserver_prefix_preinit_test> mounts)
+# 77 without unprivileged user namespaces
+set_tests_properties(darlingserver_prefix_preinit_mounts PROPERTIES SKIP_RETURN_CODE 77)
+# the same cut without SYS_openat2, so every open runs through the openat walk (no mounts run: it does not refuse them)
+dserver_host_test(prefix_preinit_walk TEMP_DIR SOURCES ${host}/prefix_preinit_test.cpp ${gen}/prefix_preinit.inc)
+target_compile_definitions(dserver_prefix_preinit_walk_test PRIVATE PREFIX_PREINIT_INC="${gen}/prefix_preinit.inc" PREFIX_PREINIT_NO_OPENAT2)
+add_dependencies(dserver_prefix_preinit_walk_test dserver_prefix_preinit_inc)
 
 dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp ${gen}/launchd_handshake.inc)
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
