@@ -207,7 +207,7 @@ add_custom_command(
 add_custom_command(
 	OUTPUT ${gen}/exception_codes.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
-	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc
+	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc ${CMAKE_SYSTEM_PROCESSOR}
 	DEPENDS ${host}/exception-codes-inc.sh ${root}/duct-tape/src/thread.c
 	VERBATIM
 )

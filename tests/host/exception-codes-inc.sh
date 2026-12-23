@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: tests/host/exception-codes-inc.sh <source-root> <out.inc>
+# Usage: tests/host/exception-codes-inc.sh <source-root> <out.inc> [<processor the test is built for>]
 #
 # Writes the input of tests/host/exception_codes_test.c: the Mach and BSD constants taken from the imported
 # XNU headers, the LINUX_* constants of duct-tape/src/thread.c, and the real dtape_thread_process_signal()
@@ -11,6 +11,7 @@
 set -eu
 root=$1
 out=$2
+processor=${3:-$(uname -m)}
 xnu=$root/duct-tape/xnu
 src=$root/duct-tape/src/thread.c
 
@@ -29,7 +30,7 @@ cut_out() {
 	grep -hE '^#define[[:space:]]+EXC_(BAD_ACCESS|BAD_INSTRUCTION|ARITHMETIC|SOFTWARE|BREAKPOINT|SOFT_SIGNAL)[[:space:]]' "$xnu/osfmk/mach/exception_types.h"
 	grep -hE '^#define[[:space:]]+EXC_UNIX_[A-Z_]+[[:space:]]' "$xnu/bsd/sys/ux_exception.h"
 	grep -hE '^#define[[:space:]]+SIG(ILL|TRAP|ABRT|FPE|KILL|BUS|SEGV|SYS|PIPE|STOP|USR1|USR2)[[:space:]]' "$xnu/bsd/sys/signal.h"
-	if [ "$(uname -m)" = aarch64 ]; then
+	if [ "$processor" = aarch64 ] || [ "$processor" = arm64 ]; then
 		grep -hE '^#define[[:space:]]+(EXCEPTION_CODE_MAX|EXC_ARM_(DA_ALIGN|DA_DEBUG|UNDEFINED|BREAKPOINT))[[:space:]]' "$xnu/osfmk/mach/arm/exception.h"
 	else
 		grep -hE '^#define[[:space:]]+(EXCEPTION_CODE_MAX|EXC_I386_(ALIGNFLT|INVOP|BPT|SGL))[[:space:]]' "$xnu/osfmk/mach/i386/exception.h"
@@ -38,7 +39,7 @@ cut_out() {
 	echo
 	cut_out "$src" '^static kern_return_t dtape_thread_arm_hw_breakpoints[(]' '^};?$'
 	echo
-	if [ "$(uname -m)" = aarch64 ]; then
+	if [ "$processor" = aarch64 ] || [ "$processor" = arm64 ]; then
 		grep -hE '^#define[[:space:]]+DTAPE_ARM_' "$src"
 		echo
 		cut_out "$src" '^static bool dtape_thread_arm_debug_hit_codes[(]' '^};?$'
