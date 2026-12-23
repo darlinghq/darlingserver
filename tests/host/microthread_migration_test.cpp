@@ -9,6 +9,7 @@
 #include MICROTHREAD_INC
 
 using DarlingServer::Call;
+using DarlingServer::Server;
 using DarlingServer::Thread;
 
 class Gate {
@@ -186,11 +187,104 @@ static void runStaleContinuation() {
 	std::puts("PASS stale continuation is dropped");
 }
 
+// The reply of a running call reaches the guest before the worker finishes, so the guest's next call stores itself
+// and schedules a second worker while the first still has `_running` set. That worker must not lose the call.
+static void runCallDuringRun() {
+	auto thread = std::make_shared<Thread>();
+	int scheduled = 0;
+	bool secondRan = false;
+	Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread> t) {
+		check(t == thread, "the running thread is the one rescheduled");
+		++scheduled;
+	};
+	thread->_pendingCall = std::make_shared<Call>();
+	thread->_pendingCall->body = [&] {
+		{
+			std::unique_lock lock(thread->_rwlock);
+			thread->_pendingCall = std::make_shared<Call>();
+			thread->_pendingCall->body = [&] { secondRan = true; };
+		}
+		std::thread([&] { thread->doWork(); }).join();
+		check(!secondRan, "a second worker does not run a running microthread");
+	};
+	thread->doWork();
+	check(scheduled == 1, "the next call that arrived during the run is rescheduled");
+	thread->doWork();
+	check(secondRan, "the rescheduled worker runs the next call");
+	check(!thread->_rerunRequested, "the re-run request is consumed");
+	thread->doWork();
+	check(scheduled == 1, "a worker with nothing to do does not reschedule");
+	Server::sharedInstance().scheduler = nullptr;
+	std::puts("PASS a call arriving during a run is rescheduled");
+}
+
+// A resume scheduled while the call is still running bails out the same way; the call then suspends, and the
+// worker that finishes must reschedule it, or the resume is lost.
+static void runResumeDuringRun() {
+	auto thread = std::make_shared<Thread>();
+	int scheduled = 0;
+	bool resumed = false;
+	Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread> t) { ++scheduled; };
+	thread->_pendingCall = std::make_shared<Call>();
+	thread->_pendingCall->body = [&] {
+		std::thread([&] { thread->doWork(); }).join();
+		thread->suspend();
+		resumed = true;
+	};
+	thread->doWork();
+	check(thread->_suspended && !resumed, "the call suspends");
+	check(scheduled == 1, "a resume that arrived during the run is rescheduled");
+	thread->doWork();
+	check(resumed, "the rescheduled worker resumes the call");
+	Server::sharedInstance().scheduler = nullptr;
+	std::puts("PASS a resume arriving during a run is rescheduled");
+}
+
+// A suspended thread resumed with a pending call override keeps its pending call; suspending again must not
+// reschedule it (nothing asked for another run), and a pending interrupt must not replace a pending call.
+static void runOverrideResuspend() {
+	auto thread = std::make_shared<Thread>();
+	int scheduled = 0;
+	bool otherRan = false;
+	Server::sharedInstance().scheduler = [&](std::shared_ptr<Thread> t) { ++scheduled; };
+	thread->_pendingCall = std::make_shared<Call>();
+	thread->_pendingCall->body = [&] {
+		thread->suspend();
+		thread->suspend();
+	};
+	thread->doWork();
+	thread->_pendingCallOverride = true;
+	thread->_pendingCall = std::make_shared<Call>();
+	thread->_pendingCall->body = [&] { otherRan = true; };
+	thread->doWork();
+	check(thread->_suspended, "the call suspends again");
+	check(scheduled == 0, "suspending again with a pending call override does not reschedule");
+	check(thread->_pendingCall && !otherRan, "the pending call is kept");
+
+	auto interrupt = std::make_shared<Call>();
+	auto pending = std::make_shared<Call>();
+	// a call that finishes with another still pending leaves the pending call and the queued interrupt alone
+	auto busy = std::make_shared<Thread>();
+	busy->_pendingInterrupts.push(interrupt);
+	busy->_pendingCall = std::make_shared<Call>();
+	busy->_pendingCall->body = [&] {
+		busy->_pendingCall = pending;
+	};
+	busy->doWork();
+	check(scheduled == 0, "a pending call is not replaced by a pending interrupt");
+	check(busy->_pendingCall == pending && busy->_pendingInterrupts.size() == 1, "the interrupt waits behind the pending call");
+	Server::sharedInstance().scheduler = nullptr;
+	std::puts("PASS a pending call override does not reschedule");
+}
+
 int main() {
 	for (auto mode : {Mode::Call, Mode::Continuation, Mode::Syscall, Mode::Replacement,
 		Mode::Unlock, Mode::Interrupt, Mode::InterruptedContinuation})
 		run(mode);
 	runLockHandoff();
 	runStaleContinuation();
+	runCallDuringRun();
+	runResumeDuringRun();
+	runOverrideResuspend();
 	return 0;
 }
