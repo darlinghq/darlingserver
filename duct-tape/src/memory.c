@@ -545,11 +545,20 @@ void dtape_vm_map_destroy(vm_map_t map) {
 	free(map);
 };
 
+// A map is part of its task here: it is destroyed with the task (dtape_vm_map_destroy()), and what is done to it goes
+// through the task's process. A reference to the map other than the task's own therefore also holds the task, so that
+// the task, and the map with it, are destroyed only once every such reference is gone. (On XNU a map outlives its task.)
+// Without this, a call holding a map converted from a task port (mach_vm_region from ps, for example) while the task's
+// process died found its map destroyed under it.
+
 void vm_map_reference(vm_map_t map) {
 	if (map == VM_MAP_NULL) {
 		return;
 	}
 	os_ref_retain(&map->map_refcnt);
+	if (map->dtape_task) {
+		task_reference(&map->dtape_task->xnu_task);
+	}
 };
 
 void vm_map_deallocate(vm_map_t map) {
@@ -557,7 +566,12 @@ void vm_map_deallocate(vm_map_t map) {
 	if (map == VM_MAP_NULL) {
 		return;
 	}
+	dtape_task_t* task = map->dtape_task;
 	os_ref_release_live(&map->map_refcnt);
+	if (task) {
+		// the last reference to the task destroys it, and the map with it
+		task_deallocate(&task->xnu_task);
+	}
 };
 
 // TODO: zone-based allocations could be optimized to not just use malloc
