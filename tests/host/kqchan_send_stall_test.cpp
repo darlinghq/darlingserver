@@ -203,9 +203,10 @@ int main() {
 		int peer = channel->open();
 		server.pumpUntil([] { return false; }, 20);
 		failures_left = 0;
-		for (int i = 0; i < 3000; ++i) {
+		for (int i = 0; i < 3000 && channel->queued() == 0; ++i) {
 			channel->send('x');
 		}
+		channel->send('x'); // one more while it is full
 		server.pumpUntil([] { return false; }, 50);
 		CHECK(channel->queued() == 1 && server.monitorCount() == 1, "[EAGAIN] a full socket keeps the outbox and makes no retry timer");
 		close(peer);
