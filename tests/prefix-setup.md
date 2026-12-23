@@ -38,8 +38,8 @@ temporary directory. It checks:
   are never joined from their contents or timestamps. Unsupported links and groups
   beyond the bounded descriptor cache are copied independently. Incomplete groups
   with peers outside the copied tree do not exhaust a small descriptor limit;
-- where the destination supports `O_TMPFILE`, terminating an ordinary copier after
-  one byte leaves no partial file at the final name. A retry installs the complete
+- where the destination supports `O_TMPFILE`, terminating an ordinary copier, or one
+  that only adds what is missing, after one byte leaves no partial file at the final name. A retry installs the complete
   contents, mode and timestamp. This case reports SKIP on filesystems without
   unnamed temporary files, where the existing exclusive-create behavior remains;
 - reading the user's directories from an xdg-user-dirs `user-dirs.dirs` file: `$HOME` expansion,

@@ -428,25 +428,30 @@ static void testInterruptedCopy() {
 	}
 	close(probe);
 	writeFile("interrupted/lower/data", "complete", 04755, 2000);
-	// Stop the writer after one byte, before it can clean up a partial copy.
-	pid_t child = fork();
-	if (child == 0) {
-		const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
-		if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
-			setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
-		copyTree(lower, upper, false);
-		_exit(3);
+	// the ordinary copy and the one that only adds what is missing
+	bool (*const copies[])(int, int) = { [](int from, int to) { return copyTree(from, to, false); }, fillTree };
+	for (auto copy: copies) {
+		// Stop the writer after one byte, before it can clean up a partial copy.
+		pid_t child = fork();
+		if (child == 0) {
+			const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
+			if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
+				setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+			copy(lower, upper);
+			_exit(3);
+		}
+		int status = 0;
+		CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+			WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
+		struct stat st;
+		CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
+			"an interrupted copy leaves no partial installation name");
+		CHECK(copy(lower, upper) && readFile("interrupted/upper/data") == "complete" &&
+			modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
+			st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
+			"retry publishes complete contents and metadata with set-ID stripped");
+		CHECK(unlinkat(upper, "data", 0) == 0, "remove the copy");
 	}
-	int status = 0;
-	CHECK(child > 0 && waitpid(child, &status, 0) == child &&
-		WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
-	struct stat st;
-	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
-		"an interrupted copy leaves no partial installation name");
-	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "complete" &&
-		modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
-		st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
-		"retry publishes complete contents and metadata with set-ID stripped");
 	close(upper);
 	close(lower);
 }

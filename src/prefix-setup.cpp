@@ -345,7 +345,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 	// A partial file at the final name looks like a newer user file on retry.
 	// Publish ordinary prefix copies only after their contents and metadata are ready.
 	int staged = -1;
-	if (!keepOwners && !onlyMissing) {
+	if (!keepOwners) {
 		staged = openat(upperFd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
 		if (staged < 0 && errno != EOPNOTSUPP) {
 			return failed("stage", path);
