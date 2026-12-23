@@ -1083,6 +1083,7 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid) {
 			return false;
 		}
 		DarlingServer::PrefixSetup::mirrorDirectories(lowerFd, prefixFd);
+		DarlingServer::PrefixSetup::mirrorEditedFiles(lowerFd, prefixFd);
 		close(lowerFd);
 		return true;
 	});

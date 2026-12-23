@@ -665,6 +665,26 @@ void mirrorDirectories(int lowerFd, int upperFd) {
 	mirrorBelow(lowerFd, upperFd, "");
 }
 
+void mirrorEditedFiles(int lowerFd, int upperFd) {
+	const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+	Fd lowerPrivate(openat(lowerFd, "private", flags)), upperPrivate(openat(upperFd, "private", flags));
+	Fd lower(openat(lowerPrivate.get(), "etc", flags)), upper(openat(upperPrivate.get(), "etc", flags));
+	struct stat st;
+	if (!lower.ok() || !upper.ok() || fstat(upper.get(), &st) != 0 || st.st_uid != geteuid()) {
+		return;
+	}
+
+	keepOwners = false;
+	onlyMissing = true;
+	for (const char* name: { "hosts", "shells" }) {
+		if (fstatat(lower.get(), name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
+			copyEntry(lower.get(), upper.get(), name, std::string("private/etc/") + name, nullptr);
+		}
+	}
+	onlyMissing = false;
+	keepOwners = true;
+}
+
 bool copyTree(int lowerFd, int upperFd, bool giveLowerOwners) {
 	keepOwners = giveLowerOwners;
 	CopiedLinks links;
