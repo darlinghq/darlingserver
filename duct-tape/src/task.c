@@ -926,7 +926,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 			} else if (flavor == TASK_BASIC_INFO_64) {
 				struct task_basic_info_64* info = (void*)task_info_out;
 
@@ -943,7 +943,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 #ifdef TASK_BASIC_INFO_64_2
 			} else if (flavor == TASK_BASIC_INFO_64_2) {
 				struct task_basic_info_64_2* info = (void*)task_info_out;
@@ -961,7 +961,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 #endif
 			} else {
 				struct mach_task_basic_info* info = (void*)task_info_out;
@@ -979,7 +979,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 			}
 
 			return KERN_SUCCESS;
