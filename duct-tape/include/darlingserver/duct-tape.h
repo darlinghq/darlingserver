@@ -174,7 +174,8 @@ void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
 uint32_t dtape_task_pidversion(dtape_task_t* task);
 bool dtape_task_try_resume(dtape_task_t* task);
 /**
- * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
+ * Whether a thread of the task waits for a debugger to handle a signal exception, or went on because there was no handler
+ * for it, and no earlier call reported that.
  * Returns true at most once per stop and sets *bsd_signal_number to the signal.
  */
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);

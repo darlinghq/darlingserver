@@ -959,10 +959,18 @@ void dtape_thread_inherit_debug_state(dtape_thread_t* thread) {
 
 // delivers a signal to the task's exception handler as EXC_SOFTWARE and waits for the reply; the task counts as stopped
 // meanwhile, which wait4(2) of its debugger reports (see dtape_task_take_sigexc_stop())
-static void signal_exception(dtape_task_t* task, mach_exception_data_type_t* codes) {
-	dtape_task_sigexc_stop_begin(task, (int)codes[1]);
-	bsd_exception(EXC_SOFTWARE, codes, 2);
-	dtape_task_sigexc_stop_end(task);
+static void signal_exception(dtape_thread_t* thread, dtape_task_t* task, mach_exception_data_type_t* codes) {
+	int signal = (int)codes[1];
+
+	dtape_task_sigexc_stop_begin(task, signal);
+	bool taken = bsd_exception(EXC_SOFTWARE, codes, 2) == KERN_SUCCESS;
+
+	// without a handler that takes it, the thread goes on with the signal and wait4(2) can still report the stop, as on
+	// macOS 26.7.3. SIGSTOP, which an attach sends, stops nothing there, and SIGCONT is how PT_CONTINUE resumes here
+	if (!taken && signal != SIGSTOP && signal != SIGCONT) {
+		dtape_hooks->thread_set_pending_signal(thread->context, signal);
+	}
+	dtape_task_sigexc_stop_end(task, !taken && signal != SIGCONT);
 };
 
 void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, int linux_signal_number, int code, uintptr_t signal_address) {
@@ -980,7 +988,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 		if (task->has_sigexc) {
 			codes[0] = EXC_SOFT_SIGNAL;
 			codes[1] = bsd_signal_number;
-			signal_exception(task, codes);
+			signal_exception(thread, task, codes);
 		} else {
 			dtape_hooks->thread_set_pending_signal(thread->context, bsd_signal_number);
 		}
@@ -1069,7 +1077,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 				if (codes[0] == 0)
 					codes[0] = EXC_SOFT_SIGNAL;
 				codes[1] = bsd_signal_number;
-				signal_exception(task, codes);
+				signal_exception(thread, task, codes);
 			} else {
 				dtape_hooks->thread_set_pending_signal(thread->context, bsd_signal_number);
 			}
