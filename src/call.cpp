@@ -55,6 +55,9 @@
 #include <optional>
 #include <map>
 #include <mutex>
+#include <sys/stat.h>
+#include <algorithm>
+#include <tuple>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
@@ -2927,6 +2930,80 @@ void DarlingServer::Call::CsMarkSandboxed::processCall() {
 	_sendReply(code);
 };
 
+namespace {
+	/**
+	 * What CsVerifyImage read about an image under the `off` code signing policy, by the identity of the file.
+	 *
+	 * A loader asks about every library it loads, in every process, and the simulator's loader asks about each of the
+	 * hundreds of libraries of its runtime once more in each process it starts; reading their signatures again each
+	 * time costs about a millisecond per library. A file that is written to or replaced gets a new change time or a
+	 * new inode, so its next query reads it again. The trust store can change meanwhile, so the answers it gave are
+	 * kept and asked again; when one differs, the image is read again.
+	 */
+	class VerifiedImageCache {
+	public:
+		using CDHash = std::array<uint8_t, 20>;
+
+		struct Key {
+			dev_t device;
+			ino_t inode;
+			off_t size;
+			int64_t modified;
+			int64_t changed;
+			uint64_t imageOffset;
+
+			bool operator<(const Key& other) const {
+				return std::tie(device, inode, size, modified, changed, imageOffset) <
+					std::tie(other.device, other.inode, other.size, other.modified, other.changed, other.imageOffset);
+			}
+		};
+
+		struct Entry {
+			DarlingServer::CodeSigning::Image image;
+			bool inSharedCache = false;
+			std::vector<std::pair<CDHash, bool>> trustAnswers;
+		};
+
+		static std::optional<Key> keyFor(int fd, uint64_t imageOffset) {
+			struct stat st;
+			if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+				return std::nullopt;
+			}
+			return Key { st.st_dev, st.st_ino, st.st_size,
+				static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec,
+				static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000 + st.st_ctim.tv_nsec, imageOffset };
+		}
+
+		std::optional<Entry> find(const Key& key) {
+			std::scoped_lock lock(_mutex);
+			auto it = _entries.find(key);
+			if (it == _entries.end()) {
+				return std::nullopt;
+			}
+			return it->second;
+		}
+
+		void insert(const Key& key, Entry entry) {
+			std::scoped_lock lock(_mutex);
+			if (_entries.size() >= maxEntries) {
+				// a cheap bound: forgetting everything costs one more read of each image still in use
+				_entries.clear();
+			}
+			_entries.insert_or_assign(key, std::move(entry));
+		}
+
+	private:
+		static constexpr size_t maxEntries = 8192;
+		std::mutex _mutex;
+		std::map<Key, Entry> _entries;
+	};
+
+	VerifiedImageCache& verifiedImageCache() {
+		static VerifiedImageCache cache;
+		return cache;
+	}
+}
+
 void DarlingServer::Call::CsVerifyImage::processCall() {
 	int code = 0;
 	uint32_t status = dserver_cs_status_invalid;
@@ -2949,10 +3026,39 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 	auto library = std::make_shared<CodeSigning::Image>();
 	auto inSharedCache = std::make_shared<bool>(false);
 	Thread::runBlocking([call = std::move(call), library, inSharedCache, policy] {
+		auto checks = CodeSigning::checksForPolicy(policy);
+		std::optional<VerifiedImageCache::Key> key;
+		if (checks == CodeSigning::Checks::Signature) {
+			key = VerifiedImageCache::keyFor(call->_body.image, call->_body.image_offset);
+		}
+		if (key) {
+			if (auto entry = verifiedImageCache().find(*key)) {
+				bool trustUnchanged = std::all_of(entry->trustAnswers.begin(), entry->trustAnswers.end(), [](const auto& answer) {
+					return trustStoreContains(answer.first.data()) == answer.second;
+				});
+				if (trustUnchanged) {
+					*inSharedCache = entry->inSharedCache;
+					*library = std::move(entry->image);
+					return;
+				}
+			}
+		}
+
+		std::vector<std::pair<VerifiedImageCache::CDHash, bool>> trustAnswers;
+		auto trusted = [&trustAnswers](const uint8_t* cdhash) {
+			bool answer = trustStoreContains(cdhash);
+			VerifiedImageCache::CDHash hash;
+			memcpy(hash.data(), cdhash, hash.size());
+			trustAnswers.emplace_back(hash, answer);
+			return answer;
+		};
 		auto sharedCache = CodeSigning::verifySharedCache(call->_body.image, call->_body.image_offset);
 		*inSharedCache = sharedCache.has_value();
 		*library = sharedCache ? std::move(*sharedCache) :
-			CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains);
+			CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, checks, trusted);
+		if (key) {
+			verifiedImageCache().insert(*key, { *library, *inSharedCache, std::move(trustAnswers) });
+		}
 	});
 
 	thread = _thread.lock();
