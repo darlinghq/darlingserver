@@ -31,6 +31,9 @@ typedef struct arm_debug_state64 {
 	uint64_t wcr[16];
 	uint64_t mdscr_el1;
 } arm_debug_state64_t;
+// the Mach ARM64 thread state (<mach/arm/_structs.h>)
+typedef struct { uint64_t x[29]; uint64_t fp, lr, sp, pc; uint32_t cpsr, flags; } dtape_arm64_thread_state_t;
+#include <darlingserver/duct-tape/arm64-step.h>
 #define thread_lock(thread) ((void)(thread))
 #define thread_unlock(thread) ((void)(thread))
 #endif
@@ -43,12 +46,23 @@ typedef struct dtape_thread {
 	uint64_t debug_state[8];
 #if defined(__aarch64__)
 	arm_debug_state64_t arm_debug_state;
+	uint64_t step_targets[2];
+	unsigned step_target_count;
+	bool step_armed;
 #endif
 } dtape_thread_t;
 #define dtape_mutex_lock(mutex) ((void)(mutex))
 #define dtape_mutex_unlock(mutex) ((void)(mutex))
 #define dtape_condvar_signal(condvar, count) ((void)(condvar), (void)(count))
-typedef struct dtape_task { bool has_sigexc; } dtape_task_t;
+typedef struct dtape_task {
+	bool has_sigexc;
+	int sigexc_stop_lock;
+	unsigned sigexc_stops;
+	int sigexc_stop_signal;
+	bool sigexc_stop_unreported;
+} dtape_task_t;
+#define libsimple_lock_lock(lock) ((void)(lock))
+#define libsimple_lock_unlock(lock) ((void)(lock))
 
 static dtape_task_t task;
 static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) { (void)thread; return &task; }
@@ -65,13 +79,15 @@ static void exception_triage_thread(exception_type_t exception, mach_exception_d
 	raised_codes[1] = count > 1 ? codes[1] : 0;
 }
 
-static void bsd_exception(exception_type_t exception, mach_exception_data_type_t* codes, mach_msg_type_number_t count) {
+// what the debugger's exception handler answers, and the signal its wait4() reports while it holds the exception
+static kern_return_t handler_result;
+static int reported_while_held;
+static int reported_stop(void);
+static kern_return_t bsd_exception(exception_type_t exception, mach_exception_data_type_t* codes, mach_msg_type_number_t count) {
 	exception_triage_thread(exception, codes, count, NULL);
+	reported_while_held = reported_while_held == -1 ? reported_stop() : 0;
+	return handler_result;
 }
-
-// the stop a debugger's wait4() reports while a signal exception is handled; no case here raises one
-static void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) { (void)task; (void)bsd_signal_number; }
-static void dtape_task_sigexc_stop_end(dtape_task_t* task) { (void)task; }
 
 static int pending_signal;
 static void set_pending_signal(void* context, int signal) { (void)context; pending_signal = signal; }
@@ -94,6 +110,17 @@ static const typeof(hooks)* dtape_hooks = &hooks;
 
 #define dtape_log_debug(...) ((void)0)
 #define dtape_log_warning(...) ((void)0)
+#define dtape_log_error(...) ((void)0)
+
+// the guest's memory as copyin() reads it: one instruction at insn_address, nothing else mapped
+static uint64_t insn_address;
+static uint32_t insn;
+static int copyin(uint64_t address, void* out, size_t size) {
+	if (address != insn_address || size != sizeof(insn))
+		return 14; // EFAULT
+	memcpy(out, &insn, size);
+	return 0;
+}
 #define dtape_stub(...) ((void)0)
 
 #include EXCEPTION_CODES_INC
@@ -132,7 +159,56 @@ static void check(const char* what, int linux_signal, int si_code, uintptr_t add
 	check_thread(NULL, what, linux_signal, si_code, address, exception, code, subcode, bsd_signal);
 }
 
+static int reported_stop(void) {
+	int signal = 0;
+	return dtape_task_take_sigexc_stop(&task, &signal) ? signal : 0;
+}
+
 #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL: " __VA_ARGS__); printf("\n"); failures++; } } while (0)
+
+// a signal sent to a process attached with PT_ATTACHEXC; returns the signal its thread goes on with
+static int send_signal(int signal) {
+	dtape_thread_t thread = {0};
+	raised = pending_signal = 0;
+	dtape_thread_process_signal(&thread, signal, 0, LINUX_SI_USER, 0);
+	CHECK(raised == 1 && raised_exception == EXC_SOFTWARE && raised_codes[0] == EXC_SOFT_SIGNAL && raised_codes[1] == signal,
+		"signal %d raised exception %d with codes %lld, %lld", signal, raised_exception, (long long)raised_codes[0], (long long)raised_codes[1]);
+	return pending_signal;
+}
+
+static void test_signal_stops(void) {
+	dtape_task_set_sigexc_enabled(&task, true);
+
+	// a debugger that takes the exceptions: the stop is there while it holds one, once, and over with its reply
+	handler_result = KERN_SUCCESS;
+	reported_while_held = -1;
+	CHECK(send_signal(SIGUSR1) == 0, "a signal the debugger took was delivered");
+	CHECK(reported_while_held == SIGUSR1 && reported_stop() == 0, "held exception: stop %d reported, or reported again", reported_while_held);
+	send_signal(SIGUSR1);
+	CHECK(reported_stop() == 0, "a stop the debugger ended is still reported");
+
+	// no handler, as on macOS 26.7.3: the signal is delivered, and the last stop reported once
+	handler_result = KERN_FAILURE;
+	CHECK(send_signal(SIGSTOP) == 0, "the SIGSTOP of an attach was delivered");
+	int stop = reported_stop();
+	CHECK(stop == SIGSTOP && reported_stop() == 0, "attach: stop %d reported, or reported twice", stop);
+	CHECK(send_signal(SIGUSR1) == SIGUSR1, "SIGUSR1 was not delivered");
+	CHECK(send_signal(SIGUSR2) == SIGUSR2, "SIGUSR2 was not delivered");
+	stop = reported_stop();
+	CHECK(stop == SIGUSR2 && reported_stop() == 0, "two signals: stop %d reported, or reported twice", stop);
+
+	// a detach ends a stop nobody waited for
+	send_signal(SIGUSR1);
+	dtape_task_set_sigexc_enabled(&task, false);
+	CHECK(reported_stop() == 0, "a stop is reported after a detach");
+	// PT_ATTACHEXC sends its SIGSTOP before it enables the exceptions, which are still on if the last tracer just ended
+	dtape_task_set_sigexc_enabled(&task, true);
+	send_signal(SIGSTOP);
+	dtape_task_set_sigexc_enabled(&task, true);
+	CHECK(reported_stop() == SIGSTOP, "the stop of an attach is lost when it comes before the enabling");
+	dtape_task_set_sigexc_enabled(&task, false);
+	CHECK(task.sigexc_stops == 0, "%u stops left", task.sigexc_stops);
+}
 
 #if !defined(__aarch64__)
 // dr7 for one slot: local enable, condition (R/W bits) and length bits
@@ -260,9 +336,112 @@ static void test_arm64_debug_traps(void) {
 	dtape_thread_process_signal(&thread, 0, LINUX_SIGTRAP, TRAP_PERF_, 0x8000);
 	CHECK(raised == 0, "an unclaimed hardware breakpoint trap raised an exception");
 }
+
+// MDSCR_EL1.SS: execute breakpoints on the successors of the instruction at pc in the registers the debugger leaves
+// free, then one EXC_BREAKPOINT {EXC_ARM_BREAKPOINT, 0} at either, which clears SS as XNU's handle_sw_step_debug() does
+static void test_arm64_single_step(void) {
+	enum { TRAP_PERF_ = 6 };
+	dtape_thread_t thread = {0};
+	dtape_arm64_thread_state_t state = {0};
+	// the debugger's breakpoint register 0 at 0x4000, as in test_arm64_debug_traps()
+	thread.arm_debug_state.bvr[0] = 0x4000;
+	thread.arm_debug_state.bcr[0] = 0x1e0 | (2 << 1) | 1;
+	thread.arm_debug_state.mdscr_el1 = 1;
+	// b.eq .+12 at 0x4000: taken 0x400c, fall-through 0x4004
+	state.pc = insn_address = 0x4000;
+	insn = 0x54000060;
+
+	arm_calls = 0;
+	arm_result = 0;
+	dtape_thread_arm_step(&thread, &state);
+	CHECK(arm_calls == 1 && thread.step_armed && thread.step_target_count == 2, "step not armed: %d calls, armed %d, %u targets",
+		arm_calls, thread.step_armed, thread.step_target_count);
+	CHECK(armed[0].enabled && armed[0].address == 0x4000, "the debugger's breakpoint 0 was not kept");
+	CHECK(armed[1].enabled && armed[1].condition == dtape_hw_breakpoint_execute && armed[1].length == 4 && armed[1].address == 0x400c
+		&& armed[2].enabled && armed[2].address == 0x4004 && !armed[3].enabled,
+		"step slots: %d %#llx, %d %#llx", armed[1].enabled, (unsigned long long)armed[1].address, armed[2].enabled,
+		(unsigned long long)armed[2].address);
+
+	// leaving user code disarms the step slots and keeps the debugger's
+	dtape_thread_arm_debug_slots(&thread, false);
+	CHECK(armed[0].enabled && !armed[1].enabled && !armed[2].enabled, "step slots still armed in the handler");
+
+	// an S2C interrupt's handler uploads no thread state: the remembered targets are armed again
+	dtape_thread_arm_step(&thread, NULL);
+	CHECK(arm_calls == 3 && thread.step_target_count == 2 && armed[1].address == 0x400c && armed[2].address == 0x4004,
+		"step not re-armed without a thread state: %d calls, %u targets", arm_calls, thread.step_target_count);
+	dtape_thread_arm_debug_slots(&thread, false);
+
+	// the debugger's breakpoint at 0x4000 is no step target; a step target that is also a debugger breakpoint is a step
+	check_thread(&thread, "breakpoint while stepping", LINUX_SIGTRAP, TRAP_PERF_, 0x4000, EXC_BREAKPOINT, EXC_ARM_BREAKPOINT, 0x4000, SIGTRAP);
+	CHECK(thread.arm_debug_state.mdscr_el1 == 1, "SS cleared by a breakpoint hit");
+	thread.step_targets[0] = 0x4000;
+	check_thread(&thread, "step onto a breakpoint", LINUX_SIGTRAP, TRAP_PERF_, 0x4000, EXC_BREAKPOINT, EXC_ARM_BREAKPOINT, 0, SIGTRAP);
+	CHECK(thread.arm_debug_state.mdscr_el1 == 0 && thread.step_target_count == 0, "SS %llu, %u targets after the step",
+		(unsigned long long)thread.arm_debug_state.mdscr_el1, thread.step_target_count);
+	// forgotten: the next hit there is the debugger's breakpoint
+	check_thread(&thread, "breakpoint after the step", LINUX_SIGTRAP, TRAP_PERF_, 0x4000, EXC_BREAKPOINT, EXC_ARM_BREAKPOINT, 0x4000, SIGTRAP);
+
+	thread.arm_debug_state.mdscr_el1 = 1;
+	dtape_thread_arm_step(&thread, &state);
+	check_thread(&thread, "step to the fall-through", LINUX_SIGTRAP, TRAP_PERF_, 0x4004, EXC_BREAKPOINT, EXC_ARM_BREAKPOINT, 0, SIGTRAP);
+	CHECK(thread.arm_debug_state.mdscr_el1 == 0, "SS still set after the step");
+
+	// a branch to itself: armed on pc when taken (it fires at once, as running it would report), else on pc+4 only
+	thread.arm_debug_state.mdscr_el1 = 1;
+	insn = 0x54000001; // b.ne .
+	dtape_thread_arm_step(&thread, &state);
+	CHECK(thread.step_target_count == 1 && armed[1].address == 0x4000 && !armed[2].enabled, "taken b.ne . armed %#llx",
+		(unsigned long long)armed[1].address);
+	state.cpsr = 0x40000000; // Z
+	dtape_thread_arm_step(&thread, &state);
+	CHECK(thread.step_target_count == 1 && armed[1].address == 0x4004 && !armed[2].enabled, "untaken b.ne . armed %#llx",
+		(unsigned long long)armed[1].address);
+	state.cpsr = 0;
+	insn = 0x54000060;
+	thread.arm_debug_state.mdscr_el1 = 0;
+
+	// without SS nothing is armed or remembered
+	arm_calls = 0;
+	thread.step_targets[0] = 0x4004;
+	thread.step_target_count = 1;
+	dtape_thread_arm_step(&thread, &state);
+	CHECK(arm_calls == 0 && thread.step_target_count == 0, "armed without SS");
+
+	// without a thread state and with no step in progress there is nothing to arm
+	thread.arm_debug_state.mdscr_el1 = 1;
+	arm_calls = 0;
+	dtape_thread_arm_step(&thread, NULL);
+	CHECK(arm_calls == 0 && thread.step_target_count == 0, "armed with no thread state and no remembered step");
+
+	// the host refuses, or the instruction cannot be read: SS stays set and no step is remembered to be reported
+	thread.arm_debug_state.mdscr_el1 = 1;
+	thread.step_armed = false;
+	arm_result = -28; // ENOSPC
+	dtape_thread_arm_step(&thread, &state);
+	CHECK(!thread.step_armed && thread.step_target_count == 0 && thread.arm_debug_state.mdscr_el1 == 1, "a refused step was kept");
+	arm_result = 0;
+	state.pc = 0x8000;
+	dtape_thread_arm_step(&thread, &state);
+	CHECK(!thread.step_armed && thread.step_target_count == 0, "a step at an unreadable pc was armed");
+	raised = 0;
+	dtape_thread_process_signal(&thread, 0, LINUX_SIGTRAP, TRAP_PERF_, 0x8004);
+	CHECK(raised == 0, "a trap at a step target that was never armed raised an exception");
+
+	// every breakpoint register taken by the debugger: no space for the step
+	for (int i = 0; i < 16; i++) {
+		thread.arm_debug_state.bvr[i] = 0x10000 + 4 * i;
+		thread.arm_debug_state.bcr[i] = 0x1e0 | (2 << 1) | 1;
+	}
+	state.pc = 0x4000;
+	arm_calls = 0;
+	dtape_thread_arm_step(&thread, &state);
+	CHECK(arm_calls == 0 && !thread.step_armed && thread.step_target_count == 0, "a step with no free register was armed");
+}
 #endif
 
 int main(void) {
+	test_signal_stops();
 	const uintptr_t a = 0x7f0012345000;
 
 	// observed on macOS 27 (x86_64 under Rosetta, and arm64) with a thread exception port and a
@@ -286,6 +465,7 @@ int main(void) {
 	test_debug_traps();
 #else
 	test_arm64_debug_traps();
+	test_arm64_single_step();
 #endif
 
 	if (failures == 0)

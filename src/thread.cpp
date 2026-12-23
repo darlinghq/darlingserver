@@ -642,8 +642,10 @@ void DarlingServer::Thread::doWork() {
 	}
 
 	if (_running) {
-		// this is probably an error
+		// the reply of the running call can reach the guest before the running worker finishes, so the guest's next
+		// call can schedule us here; the running worker reschedules us in `doneWorking`
 		microthreadLog.warning() << _tid << "(" << _nstid << "): attempt to re-run already running microthread on another thread" << microthreadLog.endLog;
+		_rerunRequested = true;
 		_rwlock.unlock();
 		return;
 	}
@@ -797,6 +799,7 @@ doneWorking:
 		currentThreadVar = nullptr;
 		_running = false;
 	}
+	bool rerunRequested = std::exchange(_rerunRequested, false);
 	bool canRelease = false;
 	if (_dead) {
 		threadLog.debug() << *this << ": dead thread returning. active call? " << (!!_activeCall ? "true" : "false") << " terminating? " << (_terminating ? "true" : "false") << threadLog.endLog;
@@ -815,16 +818,13 @@ doneWorking:
 	} else {
 		// the flag survives a re-suspension under the override, which would otherwise schedule a resume that spins
 		bool runStoredCall = !_pendingCallOverride && std::exchange(_runPendingCallAfterOverride, false);
-		if (runStoredCall && _pendingCall && !_terminating && !_dead) {
-			// pending interrupts follow once that call finishes or suspends
+		if (!_terminating && !_dead && (rerunRequested || (runStoredCall && _pendingCall))) {
+			// a call or resume was scheduled while we were running and bailed out, or a call stored under
+			// the override had its schedule spent resuming the interrupted call; pending interrupts follow
+			// once it finishes
 			Server::sharedInstance().scheduleThread(shared_from_this());
-		} else if (!_terminating && !_dead && !_pendingInterrupts.empty()) {
-			// if we have any pending interrupts, schedule them to be processed now
-			// (we've just finished or suspended a call, so now's the time to handle interrupts)
-			if (_pendingCall) {
-				throw std::runtime_error("Need to schedule interrupt for processing, but thread has pending call");
-			}
-
+		} else if (!_terminating && !_dead && !_pendingCall && !_pendingInterrupts.empty()) {
+			// we've just finished or suspended a call, so now's the time to handle interrupts
 			_pendingCall = _pendingInterrupts.front();
 			_pendingInterrupts.pop();
 

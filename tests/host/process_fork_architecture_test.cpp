@@ -25,6 +25,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <darlingserver/utility.hpp>
+#include "../../src/linux-syscalls.h"
 
 static bool failNextAllocation = false;
 static bool allocationFailureObserved = false;

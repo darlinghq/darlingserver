@@ -29,3 +29,7 @@ Darling delivers the same codes and signals for these accesses.
 Pass a checkout, or a `git archive` of another revision, to run the same test against it. Before the
 codes followed `si_code`, every `SIGSEGV` gave `KERN_INVALID_ADDRESS` and every `SIGBUS` the alignment
 code without an address, and the test fails.
+
+The test also sends signals to a process attached with `PT_ATTACHEXC` and checks which signal its thread goes on with and
+which stop `wait4` can report. The results without an exception port are those of macOS 26.7.3; `tests/attach-no-handler.c`
+is a guest test for them, which also runs on macOS (as root).

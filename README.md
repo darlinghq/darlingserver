@@ -29,3 +29,17 @@ Detailed documentation on `darlingserver`'s internals is available in the [Darli
 - [kqueue channels](https://docs.darlinghq.org/internals/darlingserver/kqchannels.html)
 - [Interrupt/signal handling](https://docs.darlinghq.org/internals/darlingserver/interrupts.html)
 - [Event loop](https://docs.darlinghq.org/internals/darlingserver/event-loop.html)
+
+## Building
+
+`darlingserver` is built as part of [Darling](https://github.com/darlinghq/darling), where it's the `src/external/darlingserver` submodule. It needs OpenSSL 3 and libxml2. See the [build instructions](https://docs.darlinghq.org/build-instructions.html).
+
+## Testing
+
+The host unit tests in `tests/host` are built along with the server. Run them from Darling's build directory:
+
+```sh
+ctest -R '^darlingserver_' --output-on-failure
+```
+
+You can also build and run one of them without a Darling build, for example `tests/run-host.sh registry`. The other scripts in `tests` say in their header comments what they need; some need an installed Darling.

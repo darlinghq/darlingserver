@@ -14,5 +14,6 @@ trap 'rm -rf "$work"' EXIT
 "$here/host/exception-codes-inc.sh" "$root" "$work/fns.inc"
 
 ${CC:-cc} -std=gnu11 -g -O0 -Wall -Wno-unused-variable -fsanitize="${SANITIZE:-address,undefined}" -fno-sanitize-recover=undefined \
-	-DEXCEPTION_CODES_INC="\"$work/fns.inc\"" -o "$work/t" "$here/host/exception_codes_test.c"
+	-I"$root/duct-tape/include" -I"$root/duct-tape/internal-include" \
+	-DEXCEPTION_CODES_INC="\"$work/fns.inc\"" -o "$work/t" "$here/host/exception_codes_test.c" "$root/duct-tape/src/arm64-step.c"
 "$work/t"

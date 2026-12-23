@@ -566,11 +566,14 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 		*old_gid = task->xnu_task.audit_token.val[2];
 	}
 	// -1 leaves an id unchanged. other negative values are real ids (e.g. -2 is `nobody`), since uid_t and gid_t are unsigned.
+	// A Darling process has one user and one group ID, so they are its effective (1, 2) and its real (3, 4) IDs alike.
 	if (new_uid != -1) {
 		task->xnu_task.audit_token.val[1] = new_uid;
+		task->xnu_task.audit_token.val[3] = new_uid;
 	}
 	if (new_gid != -1) {
 		task->xnu_task.audit_token.val[2] = new_gid;
+		task->xnu_task.audit_token.val[4] = new_gid;
 	}
 	task_unlock(&task->xnu_task);
 
@@ -622,6 +625,11 @@ void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task)
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
 	// FIXME: we should probably have a lock for this
 	task->has_sigexc = enabled;
+	if (!enabled) {
+		libsimple_lock_lock(&task->sigexc_stop_lock);
+		task->sigexc_stop_unreported = false;
+		libsimple_lock_unlock(&task->sigexc_stop_lock);
+	}
 };
 
 void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
@@ -632,9 +640,9 @@ void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
 	libsimple_lock_unlock(&task->sigexc_stop_lock);
 };
 
-void dtape_task_sigexc_stop_end(dtape_task_t* task) {
+void dtape_task_sigexc_stop_end(dtape_task_t* task, bool keep_report) {
 	libsimple_lock_lock(&task->sigexc_stop_lock);
-	if (task->sigexc_stops > 0 && --task->sigexc_stops == 0) {
+	if (task->sigexc_stops > 0 && --task->sigexc_stops == 0 && !keep_report) {
 		task->sigexc_stop_unreported = false;
 	}
 	libsimple_lock_unlock(&task->sigexc_stop_lock);
@@ -644,7 +652,7 @@ bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number) {
 	bool stopped;
 
 	libsimple_lock_lock(&task->sigexc_stop_lock);
-	stopped = task->sigexc_stops > 0 && task->sigexc_stop_unreported;
+	stopped = task->sigexc_stop_unreported;
 	if (stopped) {
 		task->sigexc_stop_unreported = false;
 		*bsd_signal_number = task->sigexc_stop_signal;
@@ -923,7 +931,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 			} else if (flavor == TASK_BASIC_INFO_64) {
 				struct task_basic_info_64* info = (void*)task_info_out;
 
@@ -940,7 +948,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 #ifdef TASK_BASIC_INFO_64_2
 			} else if (flavor == TASK_BASIC_INFO_64_2) {
 				struct task_basic_info_64_2* info = (void*)task_info_out;
@@ -958,7 +966,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 #endif
 			} else {
 				struct mach_task_basic_info* info = (void*)task_info_out;
@@ -976,7 +984,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 			}
 
 			return KERN_SUCCESS;

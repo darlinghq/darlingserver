@@ -77,6 +77,18 @@ int main(int, char** argv) {
 	setsockopt(server, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one));
 	if (bind(server, (sockaddr*)&serverAddr, sizeof(serverAddr)) != 0) { std::perror("bind"); return 2; }
 	int client = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	// The cases below queue up to 21 datagrams before receiving, but the kernel lets a sender queue only
+	// net.unix.max_dgram_qlen of them (10 in a new network namespace, e.g. a container) and then blocks it,
+	// unless the receiving socket is connected to the sender.
+	sockaddr_un clientAddr{};
+	clientAddr.sun_family = AF_UNIX;
+	socklen_t clientAddrLength = sizeof(clientAddr);
+	if (bind(client, (sockaddr*)&clientAddr, sizeof(sa_family_t)) != 0 // a free abstract address
+			|| getsockname(client, (sockaddr*)&clientAddr, &clientAddrLength) != 0
+			|| connect(server, (sockaddr*)&clientAddr, clientAddrLength) != 0) {
+		std::perror("connecting the listener to the sender");
+		return 2;
+	}
 	size_t descs = 0;
 
 	{

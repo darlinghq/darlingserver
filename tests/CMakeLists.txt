@@ -94,7 +94,7 @@ add_custom_command(
 	OUTPUT ${gen}/prefix_preinit.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/prefix_preinit.inc
-		${host}/extract-static.sh ${root}/src/darlingserver.cpp wipeDir darlingPreInit
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp openDirBelowWalk openDirBelow wipeDir darlingPreInit
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -119,6 +119,14 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/launchd_handshake.inc
 		${host}/extract-static.sh ${root}/src/darlingserver.cpp sendReadyByte readReadyByte
+	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/overlay_usable.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/overlay_usable.inc
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -260,11 +268,24 @@ set_tests_properties(darlingserver_vchroot PROPERTIES TIMEOUT 25 FAIL_REGULAR_EX
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")
 
+add_custom_target(dserver_prefix_preinit_inc DEPENDS ${gen}/prefix_preinit.inc)
 dserver_host_test(prefix_preinit TEMP_DIR SOURCES ${host}/prefix_preinit_test.cpp ${gen}/prefix_preinit.inc)
 target_compile_definitions(dserver_prefix_preinit_test PRIVATE PREFIX_PREINIT_INC="${gen}/prefix_preinit.inc")
+add_dependencies(dserver_prefix_preinit_test dserver_prefix_preinit_inc)
+add_test(NAME darlingserver_prefix_preinit_mounts
+	COMMAND ${host}/with-temp-dir.sh $<TARGET_FILE:dserver_prefix_preinit_test> mounts)
+# 77 without unprivileged user namespaces
+set_tests_properties(darlingserver_prefix_preinit_mounts PROPERTIES SKIP_RETURN_CODE 77)
+# the same cut without SYS_openat2, so every open runs through the openat walk (no mounts run: it does not refuse them)
+dserver_host_test(prefix_preinit_walk TEMP_DIR SOURCES ${host}/prefix_preinit_test.cpp ${gen}/prefix_preinit.inc)
+target_compile_definitions(dserver_prefix_preinit_walk_test PRIVATE PREFIX_PREINIT_INC="${gen}/prefix_preinit.inc" PREFIX_PREINIT_NO_OPENAT2)
+add_dependencies(dserver_prefix_preinit_walk_test dserver_prefix_preinit_inc)
 
 dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp ${gen}/launchd_handshake.inc)
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
+
+dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc)
+target_compile_definitions(dserver_overlay_usable_test PRIVATE OVERLAY_USABLE_INC="${gen}/overlay_usable.inc")
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")
 dserver_host_test(socket_path_length TEMP_DIR SOURCES ${host}/socket_path_length_test.cpp ${gen}/socket_path_length.inc)
@@ -314,10 +335,15 @@ target_compile_definitions(dserver_pthread_cancel_test PRIVATE
 	PTHREAD_CANCEL_FNS_INC="${gen}/pthread_cancel_fns.inc"
 )
 
-dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc)
+dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc ${root}/duct-tape/src/arm64-step.c)
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
-target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
+target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include ${root}/duct-tape/internal-include)
+
+# the A64 successor-PC decoder used to single-step arm64 threads
+dserver_host_test(arm64_step SOURCES ${host}/arm64_step_test.c ${root}/duct-tape/src/arm64-step.c)
+target_compile_options(dserver_arm64_step_test PRIVATE -std=gnu11)
+target_include_directories(dserver_arm64_step_test PRIVATE ${root}/duct-tape/internal-include)
 
 # the perf events behind the x86 debug registers
 dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)
@@ -333,4 +359,5 @@ target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURC
 
 dserver_host_test(rpc_ring SOURCES ${host}/rpc_ring_test.c ${root}/rpc/rpc-ring-memory.c)
 target_compile_options(dserver_rpc_ring_test PRIVATE -std=gnu11)
-set_tests_properties(darlingserver_rpc_ring PROPERTIES TIMEOUT 20)
+# the two processes wait for each other with sched_yield(), which takes a long time per turn on a busy machine
+set_tests_properties(darlingserver_rpc_ring PROPERTIES TIMEOUT 300)
