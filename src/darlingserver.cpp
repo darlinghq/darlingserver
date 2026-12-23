@@ -367,6 +367,16 @@ static char* evidenceNumber(char* end, long v) {
 	return end;
 }
 
+static const char* signalAbbreviation(int sig) {
+#ifdef __GLIBC_PREREQ
+	#if __GLIBC_PREREQ(2, 32)
+	if (const char* name = sigabbrev_np(sig))
+		return name;
+	#endif
+#endif
+	return "?";
+}
+
 static void evidenceLine(const char* what, int sig, const siginfo_t* si) {
 	char a[24], b[24], c[24], d[24];
 	struct timespec ts;
@@ -380,7 +390,7 @@ static void evidenceLine(const char* what, int sig, const siginfo_t* si) {
 	evidenceWrite(" ");
 	evidenceWrite(evidenceNumber(a + sizeof(a), sig));
 	evidenceWrite(" (");
-	evidenceWrite(sigabbrev_np(sig) ? sigabbrev_np(sig) : "?");
+	evidenceWrite(signalAbbreviation(sig));
 	evidenceWrite(") code ");
 	evidenceWrite(evidenceNumber(b + sizeof(b), si ? si->si_code : 0));
 	if (si && si->si_code <= 0) {
