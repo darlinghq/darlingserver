@@ -40,7 +40,7 @@ struct dtape_task {
 	// (bsd/kern/kern_sig.c issignal(), bsd/kern/kern_exit.c wait1continue()): `sigexc_stop_unreported` is the inverse of the P_LWAITED
 	// bit, set when a stop starts and cleared by dtape_task_take_sigexc_stop(). The stop ends when the debugger replies
 	// to the exception; XNU ends it at PT_CONTINUE/PT_THUPDATE (bsd/kern/mach_process.c), a little later. A stop that no
-	// handler took is over at once, but stays unreported until wait4(2) asks, PT_CONTINUE (its SIGCONT) or a detach
+	// handler took is over at once, but stays unreported until wait4(2) asks, PT_CONTINUE takes it, or a detach
 	libsimple_lock_t sigexc_stop_lock;
 	unsigned sigexc_stops;
 	int sigexc_stop_signal;

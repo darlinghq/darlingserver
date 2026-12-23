@@ -966,11 +966,11 @@ static void signal_exception(dtape_thread_t* thread, dtape_task_t* task, mach_ex
 	bool taken = bsd_exception(EXC_SOFTWARE, codes, 2) == KERN_SUCCESS;
 
 	// without a handler that takes it, the thread goes on with the signal and wait4(2) can still report the stop, as on
-	// macOS 26.7.3. SIGSTOP, which an attach sends, stops nothing there, and SIGCONT is how PT_CONTINUE resumes here
-	if (!taken && signal != SIGSTOP && signal != SIGCONT) {
+	// macOS 26.7.3. The SIGSTOP of an attach stops nothing there
+	if (!taken && signal != SIGSTOP) {
 		dtape_hooks->thread_set_pending_signal(thread->context, signal);
 	}
-	dtape_task_sigexc_stop_end(task, !taken && signal != SIGCONT);
+	dtape_task_sigexc_stop_end(task, !taken);
 };
 
 void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, int linux_signal_number, int code, uintptr_t signal_address) {

@@ -28,7 +28,7 @@ cut_out() {
 	grep -hE '^#define[[:space:]]+(KERN_SUCCESS|KERN_INVALID_ADDRESS|KERN_PROTECTION_FAILURE|KERN_MEMORY_ERROR|KERN_INVALID_ARGUMENT|KERN_FAILURE|KERN_NO_SPACE|KERN_NOT_SUPPORTED|KERN_TERMINATED)[[:space:]]' "$xnu/osfmk/mach/kern_return.h"
 	grep -hE '^#define[[:space:]]+EXC_(BAD_ACCESS|BAD_INSTRUCTION|ARITHMETIC|SOFTWARE|BREAKPOINT|SOFT_SIGNAL)[[:space:]]' "$xnu/osfmk/mach/exception_types.h"
 	grep -hE '^#define[[:space:]]+EXC_UNIX_[A-Z_]+[[:space:]]' "$xnu/bsd/sys/ux_exception.h"
-	grep -hE '^#define[[:space:]]+SIG(ILL|TRAP|ABRT|FPE|KILL|BUS|SEGV|SYS|PIPE|STOP|CONT|USR1|USR2)[[:space:]]' "$xnu/bsd/sys/signal.h"
+	grep -hE '^#define[[:space:]]+SIG(ILL|TRAP|ABRT|FPE|KILL|BUS|SEGV|SYS|PIPE|STOP|USR1|USR2)[[:space:]]' "$xnu/bsd/sys/signal.h"
 	if [ "$(uname -m)" = aarch64 ]; then
 		grep -hE '^#define[[:space:]]+(EXCEPTION_CODE_MAX|EXC_ARM_(DA_ALIGN|DA_DEBUG|UNDEFINED|BREAKPOINT))[[:space:]]' "$xnu/osfmk/mach/arm/exception.h"
 	else

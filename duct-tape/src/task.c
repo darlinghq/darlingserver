@@ -620,13 +620,12 @@ void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task)
 };
 
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
+	// a stop that an earlier tracer left unreported is not for the next one
+	libsimple_lock_lock(&task->sigexc_stop_lock);
+	task->sigexc_stop_unreported = false;
+	libsimple_lock_unlock(&task->sigexc_stop_lock);
 	// FIXME: we should probably have a lock for this
 	task->has_sigexc = enabled;
-	if (!enabled) {
-		libsimple_lock_lock(&task->sigexc_stop_lock);
-		task->sigexc_stop_unreported = false;
-		libsimple_lock_unlock(&task->sigexc_stop_lock);
-	}
 };
 
 void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
