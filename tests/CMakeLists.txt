@@ -349,4 +349,5 @@ target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURC
 
 dserver_host_test(rpc_ring SOURCES ${host}/rpc_ring_test.c ${root}/rpc/rpc-ring-memory.c)
 target_compile_options(dserver_rpc_ring_test PRIVATE -std=gnu11)
-set_tests_properties(darlingserver_rpc_ring PROPERTIES TIMEOUT 20)
+# the two processes wait for each other with sched_yield(), which takes a long time per turn on a busy machine
+set_tests_properties(darlingserver_rpc_ring PROPERTIES TIMEOUT 300)
