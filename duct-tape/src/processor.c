@@ -1,4 +1,5 @@
 #include <darlingserver/duct-tape/stubs.h>
+#include <darlingserver/duct-tape.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
 
 #include <kern/processor.h>
