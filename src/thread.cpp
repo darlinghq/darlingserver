@@ -723,6 +723,11 @@ void DarlingServer::Thread::doWork() {
 		if (_suspended && (_pendingCallOverride || !_pendingCall)) {
 			if (_pendingCallOverride) {
 				microthreadLog.info() << _tid << "(" << _nstid << "): thread was suspended with a pending call override and is now resuming with a pending call" << microthreadLog.endLog;
+				if (_pendingCall) {
+					// this schedule is used up resuming the interrupted call, not running the stored one (a nested
+					// interrupt); `doneWorking` schedules it once the override is gone
+					_runPendingCallAfterOverride = true;
+				}
 			}
 			// we were in the middle of processing a call and we need to resume now
 			_suspended = false;
@@ -811,15 +816,25 @@ doneWorking:
 		_rwlock.unlock();
 		notifyDead();
 	} else {
-		if (!_terminating && !_dead && rerunRequested) {
-			// a call or resume was scheduled while we were running and bailed out; pending interrupts follow once it finishes
+		// the flag survives a re-suspension under the override, which would otherwise schedule a resume that spins
+		bool runStoredCall = !_pendingCallOverride && std::exchange(_runPendingCallAfterOverride, false);
+		if (!_terminating && !_dead && (rerunRequested || (runStoredCall && _pendingCall))) {
+			// a call or resume was scheduled while we were running and bailed out, or a call stored under
+			// the override had its schedule spent resuming the interrupted call; pending interrupts follow
+			// once it finishes
 			Server::sharedInstance().scheduleThread(shared_from_this());
 		} else if (!_terminating && !_dead && !_pendingCall && !_pendingInterrupts.empty()) {
 			// we've just finished or suspended a call, so now's the time to handle interrupts
 			_pendingCall = _pendingInterrupts.front();
 			_pendingInterrupts.pop();
 
-			Server::sharedInstance().scheduleThread(shared_from_this());
+			if (_pendingCallOverride) {
+				// the interrupted call is still suspended under the override; scheduling now would
+				// spuriously resume it instead of running the interrupt, so defer until the override clears
+				_runPendingCallAfterOverride = true;
+			} else {
+				Server::sharedInstance().scheduleThread(shared_from_this());
+			}
 		}
 
 		_rwlock.unlock();

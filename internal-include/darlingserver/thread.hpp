@@ -127,6 +127,9 @@ namespace DarlingServer {
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
+		// a call stored under the override (a nested interrupt_enter) had its schedule used up resuming the interrupted
+		// call; `doneWorking` schedules it once after the override clears
+		bool _runPendingCallAfterOverride = false;
 		dtape_semaphore_t* _s2cPerformSempahore = nullptr;
 		dtape_semaphore_t* _s2cReplySempahore = nullptr;
 		std::optional<Message> _s2cReply = std::nullopt;
