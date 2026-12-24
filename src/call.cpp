@@ -38,6 +38,7 @@
 #include <darlingserver/mach-sq.h>
 #include <darlingserver/rpc-ring-lane.hpp>
 #include <darlingserver/kernel-control.hpp>
+#include <darlingserver/route-socket.hpp>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/platform-identity.hpp>
@@ -3356,6 +3357,28 @@ void DarlingServer::Call::KernelControlOpen::processCall() {
 		}
 	}
 	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::RouteSocketOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = RouteSocket::openSocket(client, process->nsid());
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::KernelControlAttachNetsrc::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int status = process ? KernelControl::attachNetSource(_body.socket) : -ESRCH;
+	_sendReply(status);
 }
 
 void DarlingServer::Call::KernelControlQuery::processCall() {
