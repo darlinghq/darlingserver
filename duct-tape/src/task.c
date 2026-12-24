@@ -344,6 +344,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->sigexc_stop_unreported = false;
 	task->category_role = TASK_UNSPECIFIED;
 	task->sq_region = NULL;
+	task->guard_violations_logged = 0;
 	libsimple_lock_init(&task->debug_state_lock);
 	task->debug_state_set = false;
 	memset(task->debug_state, 0, sizeof(task->debug_state));

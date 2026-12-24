@@ -156,10 +156,15 @@ void waitq_set__CALLING_PREPOST_HOOK__(waitq_set_prepost_hook_t* kq_hook) {
 	dtape_stub();
 };
 
+// The flavors darlingserver's XNU code asks for (the timer code: latency QoS and background state), answered from the
+// thread's effective policy as XNU's osfmk/kern/thread_policy.c does. Nothing in darlingserver updates that policy, so
+// threads are never in the background and have no latency QoS tier.
 int proc_get_effective_thread_policy(thread_t thread, int flavor) {
 	switch (flavor) {
+		case TASK_POLICY_DARWIN_BG:
+			return thread->effective_policy.thep_darwinbg ? 1 : 0;
 		case TASK_POLICY_LATENCY_QOS:
-			return 0;
+			return thread->effective_policy.thep_latency_qos;
 		default:
 			dtape_stub("unimplemented flavor");
 			return -1;
