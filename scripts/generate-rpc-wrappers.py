@@ -1264,6 +1264,40 @@ calls = [
 	('route_socket_sync', [
 		('socket', '@fd'),
 	], []),
+
+	# NECP client and session descriptors. Appended so existing call numbers
+	# stay stable.
+	('necp_open', [
+		('flags', 'uint32_t'),
+	], [
+		('fd', '@fd'),
+	]),
+
+	('necp_client_action', [
+		('socket', '@fd'),
+		('action', 'uint32_t'),
+		('client_id', 'uint8_t*', 'uint64_t'),
+		('client_id_length', 'uint64_t'),
+		('buffer', 'uint8_t*', 'uint64_t'),
+		('buffer_size', 'uint64_t'),
+	], [
+		('result', 'int64_t'),
+	]),
+
+	('necp_session_open', [
+		('flags', 'uint32_t'),
+	], [
+		('fd', '@fd'),
+	]),
+
+	('necp_session_action', [
+		('socket', '@fd'),
+		('action', 'uint32_t'),
+		('input', 'const uint8_t*', 'uint64_t'),
+		('input_length', 'uint64_t'),
+		('output', 'uint8_t*', 'uint64_t'),
+		('output_length', 'uint64_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

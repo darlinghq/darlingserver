@@ -38,6 +38,7 @@
 #include <darlingserver/mach-sq.h>
 #include <darlingserver/rpc-ring-lane.hpp>
 #include <darlingserver/kernel-control.hpp>
+#include <darlingserver/necp.hpp>
 #include <darlingserver/route-socket.hpp>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/system-config.hpp>
@@ -3349,6 +3350,67 @@ void DarlingServer::Call::IosurfacePortUseCount::processCall() {
 	}
 	_sendReply(code, count);
 };
+
+void DarlingServer::Call::NecpOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = Necp::openClients(_body.flags, client);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::NecpClientAction::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int64_t result = 0;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = Necp::clientAction(*process, _body.socket, _body.action, _body.client_id,
+				_body.client_id_length, _body.buffer, _body.buffer_size, result);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, result);
+}
+
+void DarlingServer::Call::NecpSessionOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = Necp::openSession(_body.flags, client);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::NecpSessionAction::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = Necp::sessionAction(*process, _body.socket, _body.action, _body.input,
+				_body.input_length, _body.output, _body.output_length);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status);
+}
 
 void DarlingServer::Call::KernelControlOpen::processCall() {
 	auto thread = _thread.lock();

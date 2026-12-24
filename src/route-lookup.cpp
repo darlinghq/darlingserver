@@ -80,8 +80,8 @@ namespace DarlingServer::RouteLookup {
             return true;
         }
 
-        // Linux takes 0.0.0.0 as a destination for this host, while a BSD
-        // routing table lookup of it finds the default route. The default
+        // Linux takes 0.0.0.0 (and ::) as a destination for this host, while a
+        // BSD routing table lookup of it finds the default route. The default
         // route of the main table with the lowest metric is that route.
         int lookupDefault(int family, unsigned scope, Route& route) {
             FD netlink(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE));
@@ -143,11 +143,11 @@ namespace DarlingServer::RouteLookup {
     int lookup(const Address& destination, unsigned scope, bool entry, Route& route) {
         if (destination.family != AF_INET && destination.family != AF_INET6)
             return -EAFNOSUPPORT;
-        if (destination.family == AF_INET && unspecified(destination)) {
-            int status = lookupDefault(AF_INET, scope, route);
+        if (unspecified(destination)) {
+            int status = lookupDefault(destination.family, scope, route);
             // The address used toward the default router is the source of the route.
             Route resolved;
-            if (!status && !entry && route.gateway.family == AF_INET &&
+            if (!status && !entry && route.gateway.family == destination.family &&
                     lookup(route.gateway, route.interface, false, resolved) == 0)
                 route.source = resolved.source;
             return status;
