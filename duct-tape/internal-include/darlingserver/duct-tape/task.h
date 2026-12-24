@@ -45,6 +45,8 @@ struct dtape_task {
 	unsigned sigexc_stops;
 	int sigexc_stop_signal;
 	bool sigexc_stop_unreported;
+	// the kinds of guard violations already logged as warnings for this task (see thread_guard_violation())
+	uint64_t guard_violations_logged;
 	struct task xnu_task;
 };
 

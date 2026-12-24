@@ -16,6 +16,7 @@
 #include <bank/bank_internal.h>
 #include <kern/sched_urgency.h>
 #include <kern/work_interval.h>
+#include <kern/exc_guard.h>
 #include <mach/thread_act.h>
 #if defined(__aarch64__)
 #include <mach/arm/thread_status.h>
@@ -2190,8 +2191,23 @@ thread_qos_t thread_user_promotion_qos_for_pri(int priority) {
 	return THREAD_QOS_DEFAULT;
 };
 
+// XNU records a guard violation on the thread and raises EXC_GUARD when the thread returns to user space: a fatal one
+// ends the process, the others only produce a report. darlingserver raises no EXC_GUARD, so the violation has no effect
+// on the process. It is logged as a warning the first time a task commits each kind of violation and at debug level
+// after that, so that a program repeating one violation in a loop does not flood the log.
 void thread_guard_violation(thread_t thread, mach_exception_data_type_t code, mach_exception_data_type_t subcode, boolean_t fatal) {
-	dtape_stub();
+	dtape_task_t* task = dtape_task_for_xnu_task(thread->task);
+	unsigned int type = (unsigned int)EXC_GUARD_DECODE_GUARD_TYPE(code);
+	unsigned int flavor = (unsigned int)EXC_GUARD_DECODE_GUARD_FLAVOR(code);
+	uint64_t target = EXC_GUARD_DECODE_GUARD_TARGET(code);
+	// Mach port flavors are single bits; other guard types share the upper half of the mask
+	unsigned int index = (type == GUARD_TYPE_MACH_PORT && flavor != 0) ? (__builtin_ctz(flavor) & 31) : (32 + (type & 31));
+	uint64_t bit = 1ULL << index;
+	bool first = !task || !(__atomic_fetch_or(&task->guard_violations_logged, bit, __ATOMIC_RELAXED) & bit);
+
+	dtape_log(first ? dtape_log_level_warning : dtape_log_level_debug,
+		"guard violation (EXC_GUARD not delivered): type %u, flavor 0x%x, target 0x%llx, subcode 0x%llx%s",
+		type, flavor, (unsigned long long)target, (unsigned long long)subcode, fatal ? ", fatal on macOS" : "");
 };
 
 void thread_port_with_flavor_notify(mach_msg_header_t* msg) {
