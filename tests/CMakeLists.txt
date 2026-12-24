@@ -294,6 +294,18 @@ target_compile_definitions(dserver_socket_path_length_test PRIVATE SOCKET_PATH_L
 dserver_host_test(thread_discovery SOURCES ${host}/thread_discovery_test.cpp ${gen}/thread_discovery.inc)
 target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVERY_INC="${gen}/thread_discovery.inc")
 
+add_custom_command(
+	OUTPUT ${gen}/thread_id_lookup.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "grep '^#define THREAD_ID_PROBE_WINDOW ' \"$1\" > \"$0\" && \"$2\" \"$1\" readInnermostNSpid probeThreadByNSID scanThreadByNSID >> \"$0\""
+		${gen}/thread_id_lookup.inc ${root}/src/thread.cpp ${host}/extract-static.sh
+	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+dserver_host_test(thread_id_lookup SOURCES ${host}/thread_id_lookup_test.cpp ${gen}/thread_id_lookup.inc)
+target_compile_definitions(dserver_thread_id_lookup_test PRIVATE THREAD_ID_LOOKUP_INC="${gen}/thread_id_lookup.inc")
+set_tests_properties(darlingserver_thread_id_lookup PROPERTIES TIMEOUT 20)
+
 dserver_host_test(kernel_sync SOURCES ${host}/kernel_sync_test.cpp ${gen}/kernel_sync.inc)
 target_compile_definitions(dserver_kernel_sync_test PRIVATE KERNEL_SYNC_INC="${gen}/kernel_sync.inc")
 set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
