@@ -1258,6 +1258,12 @@ calls = [
 	('kernel_control_attach_netsrc', [
 		('socket', '@fd'),
 	], []),
+
+	# Answers the messages written to a PF_ROUTE socket so far. Appended so
+	# existing call numbers stay stable.
+	('route_socket_sync', [
+		('socket', '@fd'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

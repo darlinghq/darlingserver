@@ -3380,6 +3380,13 @@ void DarlingServer::Call::RouteSocketOpen::processCall() {
 	_sendReply(status, client.extract());
 }
 
+void DarlingServer::Call::RouteSocketSync::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int status = process ? RouteSocket::sync(_body.socket) : -ESRCH;
+	_sendReply(status);
+}
+
 void DarlingServer::Call::KernelControlAttachNetsrc::processCall() {
 	auto thread = _thread.lock();
 	auto process = thread ? thread->process() : nullptr;
