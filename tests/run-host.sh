@@ -46,6 +46,8 @@
 #              children that make their own user namespaces, and the libexec override rule.
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
+#   thread_id_lookup  includes readInnermostNSpid(), probeThreadByNSID() and scanThreadByNSID() cut out of
+#              <source-root>/src/thread.cpp and looks up the threads of a child in its own PID namespace.
 #   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
 #              checks native early completion and controlled notification lifetime ordering.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
@@ -182,6 +184,11 @@ case $test in
 	run_mode)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
 		$cxx $flags -I"$work" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/run-mode.cpp"
+		;;
+	thread_id_lookup)
+		grep '^#define THREAD_ID_PROBE_WINDOW ' "$root/src/thread.cpp" > "$work/thread_id_lookup.inc"
+		"$here/host/extract-static.sh" "$root/src/thread.cpp" readInnermostNSpid probeThreadByNSID scanThreadByNSID >> "$work/thread_id_lookup.inc"
+		$cxx $flags -pthread -DTHREAD_ID_LOOKUP_INC="\"$work/thread_id_lookup.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"
