@@ -135,6 +135,9 @@ add_executable(darlingserver
 	src/utility.cpp
 	src/kqchan.cpp
 	src/kernel-control.cpp
+	src/netsrc.cpp
+	src/route-lookup.cpp
+	src/route-socket.cpp
 	src/network-authority.cpp
 	src/async-writer.cpp
 	src/stack-pool.cpp

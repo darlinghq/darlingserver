@@ -1247,6 +1247,17 @@ calls = [
 		('behavior', 'int32_t'),
 		('flavor', 'int32_t'),
 	], []),
+
+	# Opens a PF_ROUTE socket. Appended so existing call numbers stay stable.
+	('route_socket_open', [], [
+		('fd', '@fd'),
+	]),
+
+	# Connects a kernel-control socket to the source-address control
+	# (com.apple.netsrc). Appended so existing call numbers stay stable.
+	('kernel_control_attach_netsrc', [
+		('socket', '@fd'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
