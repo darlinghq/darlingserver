@@ -508,14 +508,14 @@ kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t inf
 kern_return_t vm_stats(void* info, unsigned int* count) {
 	vm_statistics64_t stat = (vm_statistics64_t)info;
 
-	if (*count < HOST_VM_INFO64_COUNT)
+	// like XNU: answer in the newest revision that fits into the caller's buffer
+	if (*count < HOST_VM_INFO64_REV0_COUNT)
 		return (KERN_FAILURE);
 
-	memset(stat, 0, sizeof(*stat));
+	*count = *count >= HOST_VM_INFO64_REV1_COUNT ? HOST_VM_INFO64_REV1_COUNT : HOST_VM_INFO64_REV0_COUNT;
+	memset(stat, 0, *count * sizeof(integer_t));
 
 	linux_vm_page_counts(&stat->free_count, &stat->active_count, &stat->wire_count);
-
-	*count = HOST_VM_INFO64_COUNT;
 
 	return KERN_SUCCESS;
 };
