@@ -61,6 +61,8 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 typedef struct dtape_spawn_port_actions dtape_spawn_port_actions_t;
 int dtape_spawn_port_actions_prepare(const uint32_t* names, uint32_t bootstrap_count,
 	uint32_t registered_count, dtape_spawn_port_actions_t** prepared);
+int dtape_spawn_port_actions_add_exception(dtape_spawn_port_actions_t* actions, uint32_t mask, uint32_t name,
+	int32_t behavior, int32_t flavor);
 int dtape_spawn_port_actions_apply(dtape_task_t* child, dtape_spawn_port_actions_t* actions);
 void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions);
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context);
@@ -174,7 +176,8 @@ void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
 uint32_t dtape_task_pidversion(dtape_task_t* task);
 bool dtape_task_try_resume(dtape_task_t* task);
 /**
- * Whether a thread of the task waits for a debugger to handle a signal exception that no earlier call reported.
+ * Whether a thread of the task waits for a debugger to handle a signal exception, or went on because there was no handler
+ * for it, and no earlier call reported that.
  * Returns true at most once per stop and sets *bsd_signal_number to the signal.
  */
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);

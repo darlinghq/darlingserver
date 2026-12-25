@@ -30,6 +30,7 @@
 #include <sys/utsname.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <pwd.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -39,6 +40,11 @@
 #include <sys/syscall.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
+#if !defined(__ANDROID__) && !defined(__BIONIC__) && defined(__has_include)
+	#if __has_include(<linux/openat2.h>)
+		#include <linux/openat2.h>
+	#endif
+#endif
 #include <filesystem>
 #include <climits>
 #include <string>
@@ -216,26 +222,75 @@ void setupCoredumpPattern(void)
 	}
 }
 
-static void wipeDir(const char* dirpath)
+// Walks the relative `path` below `parentFd` one component at a time, refusing links but not mounts.
+static int openDirBelowWalk(int parentFd, const char* path)
 {
-	char path[4096];
-	struct dirent* ent;
-	DIR* dir = opendir(dirpath);
+	int fd = fcntl(parentFd, F_DUPFD_CLOEXEC, 0);
+	for (std::string rest = path; fd >= 0 && !rest.empty();)
+	{
+		size_t slash = rest.find('/');
+		int next = openat(fd, rest.substr(0, slash).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		int error = errno;
+		close(fd);
+		errno = error;
+		fd = next;
+		rest.erase(0, (slash == std::string::npos) ? slash : slash + 1);
+	}
+	return fd;
+}
+
+// Opens the directory at the relative `path` below `parentFd` without following
+// a symbolic link or, on Linux hosts with openat2(), entering another mount.
+static int openDirBelow(int parentFd, const char* path)
+{
+#if !defined(__ANDROID__) && !defined(__BIONIC__) && defined(SYS_openat2) && defined(RESOLVE_BENEATH)
+	struct open_how how = {};
+	how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+	how.resolve = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS;
+	int fd = syscall(SYS_openat2, parentFd, path, &how, sizeof(how));
+	// kernels before 5.6 (ENOSYS) and seccomp filters (EPERM) lack openat2()
+	if (fd >= 0 || (errno != ENOSYS && errno != EPERM))
+		return fd;
+#endif
+	// Android's app seccomp filter can kill on openat2(), and an app cannot
+	// mount anything, so only links are refused
+	return openDirBelowWalk(parentFd, path);
+}
+
+// Empties the directory `name` below `parentFd`, staying within Darling's own files.
+// Directories it could not empty are counted in `skipped`; `reason` keeps why the first was.
+static void wipeDir(int parentFd, const char* name, int depth, int& skipped, const char*& reason)
+{
+	// one descriptor and one stack frame per level; runtime state is shallow
+	if (depth >= 64)
+	{
+		if (skipped++ == 0)
+			reason = "nested too deeply";
+		return;
+	}
+
+	int fd = openDirBelow(parentFd, name);
+	DIR* dir = (fd < 0) ? NULL : fdopendir(fd);
 
 	if (!dir)
+	{
+		if (errno != ENOENT && skipped++ == 0)
+			reason = strerror(errno);
+		if (fd >= 0)
+			close(fd);
 		return;
+	}
 
+	struct dirent* ent;
 	while ((ent = readdir(dir)) != NULL)
 	{
 		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
 			continue;
 
-		snprintf(path, sizeof(path), "%s/%s", dirpath, ent->d_name);
-
 		if (ent->d_type == DT_DIR)
 		{
-			wipeDir(path);
-			rmdir(path);
+			wipeDir(fd, ent->d_name, depth + 1, skipped, reason);
+			unlinkat(fd, ent->d_name, AT_REMOVEDIR);
 		}
 		else if (ent->d_type == DT_SOCK)
 		{
@@ -249,31 +304,25 @@ static void wipeDir(const char* dirpath)
 			 * after this runs. */
 		}
 		else
-			unlink(path);
+			unlinkat(fd, ent->d_name, 0);
 	}
 
 	closedir(dir);
 }
 
-static void darlingPreInit(const char* prefix)
+static void darlingPreInit(int prefixFd)
 {
 	// TODO: Run /usr/libexec/makewhatis
 	// Clear runtime state, not /var/tmp files that applications may need
 	// across separate server invocations using the same prefix.
-	const char* dirs[] = {
-		"/var/run"
-	};
-
-	char fullpath[4096];
-	strcpy(fullpath, prefix);
-	const size_t prefixLen = strlen(fullpath);
-
-	for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); i++)
-	{
-		fullpath[prefixLen] = 0;
-		strcat(fullpath, dirs[i]);
-		wipeDir(fullpath);
-	}
+	// var is a link to private/var, except in a prefix the launcher has not converted
+	struct stat st;
+	bool plainVar = fstatat(prefixFd, "var", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
+	int skipped = 0;
+	const char* reason = NULL;
+	wipeDir(prefixFd, plainVar ? "var/run" : "private/var/run", 0, skipped, reason);
+	if (skipped)
+		fprintf(stderr, "Not emptying all of /var/run in the prefix (%d skipped): %s\n", skipped, reason);
 }
 
 static void detachStdio(void)
@@ -318,6 +367,16 @@ static char* evidenceNumber(char* end, long v) {
 	return end;
 }
 
+static const char* signalAbbreviation(int sig) {
+#ifdef __GLIBC_PREREQ
+	#if __GLIBC_PREREQ(2, 32)
+	if (const char* name = sigabbrev_np(sig))
+		return name;
+	#endif
+#endif
+	return "?";
+}
+
 static void evidenceLine(const char* what, int sig, const siginfo_t* si) {
 	char a[24], b[24], c[24], d[24];
 	struct timespec ts;
@@ -331,7 +390,7 @@ static void evidenceLine(const char* what, int sig, const siginfo_t* si) {
 	evidenceWrite(" ");
 	evidenceWrite(evidenceNumber(a + sizeof(a), sig));
 	evidenceWrite(" (");
-	evidenceWrite(sigabbrev_np(sig) ? sigabbrev_np(sig) : "?");
+	evidenceWrite(signalAbbreviation(sig));
 	evidenceWrite(") code ");
 	evidenceWrite(evidenceNumber(b + sizeof(b), si ? si->si_code : 0));
 	if (si && si->si_code <= 0) {
@@ -983,6 +1042,27 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	return mergedFd;
 };
 
+// A mounted overlay can still be unusable: the kernel mounts it read-only when it cannot use the work
+// directory, and opening proc through it has been seen to fail in a virtual machine.
+static bool overlayIsUsable(int mergedFd) {
+	struct statvfs st;
+	if (fstatvfs(mergedFd, &st) != 0) {
+		fprintf(stderr, "Cannot check the overlay: %s\n", strerror(errno));
+		return false;
+	}
+	if (st.f_flag & ST_RDONLY) {
+		fprintf(stderr, "The kernel mounted the overlay read-only: it cannot use the overlay's work directory (check free space too)\n");
+		return false;
+	}
+	int procFd = openat(mergedFd, "proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (procFd < 0) {
+		fprintf(stderr, "Cannot open proc through the overlay: %s\n", strerror(errno));
+		return false;
+	}
+	close(procFd);
+	return true;
+};
+
 // Unlike the kernel's overlayfs, fuse-overlayfs does not place restrictions on the filesystem holding the upper layer.
 // It takes paths, and resolves them again after starting, so it gets paths in root's setup directory,
 // where the prefix and the work directory are bind-mounted (through their descriptors) for as long as
@@ -1061,6 +1141,7 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid) {
 			return false;
 		}
 		DarlingServer::PrefixSetup::mirrorDirectories(lowerFd, prefixFd);
+		DarlingServer::PrefixSetup::mirrorEditedFiles(lowerFd, prefixFd);
 		close(lowerFd);
 		return true;
 	});
@@ -1445,6 +1526,14 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "Cannot mount %s onto %s\n", (fsMode == FsMode::Overlayfs) ? "an overlay" : "fuse-overlayfs", prefix);
 			exit(EX_UNAVAILABLE);
 		}
+		// Not EX_UNAVAILABLE: this is typically a prefix that has been used, and the other mode the
+		// client would then record changes such a prefix for good.
+		if (fsMode == FsMode::Overlayfs && !overlayIsUsable(mergedFd)) {
+			fprintf(stderr, "Cannot use the overlay on %s. Use this prefix where it last worked, or another DPREFIX here.\n"
+				"Writing \"copy\" into %s/.darling-fsmode avoids the overlay, but cannot be undone: files you\n"
+				"changed can then be replaced by newer ones of the Darling image.\n", prefix, prefix);
+			exit(1);
+		}
 	} else {
 		mergedFd = copyIntoPrefix(prefixFd);
 		if (mergedFd < 0) {
@@ -1457,7 +1546,7 @@ int main(int argc, char** argv) {
 
 	// temporarily drop privileges and do some prefix work
 	temp_drop_privileges(originalUID, originalGID);
-	darlingPreInit(prefix);
+	darlingPreInit(mergedFd);
 	regain_privileges();
 
 	// Tell the parent we're ready
@@ -1505,7 +1594,12 @@ int main(int argc, char** argv) {
 		if (runMode != DarlingServer::RunMode::Mode::NonRoot)
 		{
 			int procFd = openat(mergedFd, "proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-			if (procFd < 0 || mount("proc", procFdPath(procFd).c_str(), "proc", 0, "") != 0)
+			if (procFd < 0)
+			{
+				fprintf(stderr, "Cannot open the prefix's /proc: %s\n", strerror(errno));
+				exit(1);
+			}
+			if (mount("proc", procFdPath(procFd).c_str(), "proc", 0, "") != 0)
 			{
 				fprintf(stderr, "Cannot mount procfs: %s\n", strerror(errno));
 				exit(1);

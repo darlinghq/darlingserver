@@ -60,6 +60,12 @@ namespace DarlingServer::PrefixSetup {
 	// reported and skipped.
 	void mirrorDirectories(int lowerFd, int upperFd);
 
+	// Gives the prefix its own copy of the files in /private/etc that administrators and package scripts
+	// change in place (hosts and shells), so that they are the user's like the mirrored directories: the
+	// guest's root keeps the user's real ids and cannot write to a file of the image. A copy that exists
+	// stays as it is, and so does an /etc that is a link or not the user's.
+	void mirrorEditedFiles(int lowerFd, int upperFd);
+
 	// Copies the tree below lowerFd into upperFd (the copy mode). A file or symbolic link replaces an
 	// older one of the same kind, gets the attributes of the lower one when both have the same
 	// modification time, and is left alone when it is newer or of a different kind. A new directory

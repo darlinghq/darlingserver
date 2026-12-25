@@ -1350,7 +1350,9 @@ ledger_ast(thread_t thread)
 {
 	struct ledger   *l = thread->t_ledger;
 	struct ledger   *thl;
+#if CONFIG_COALITIONS
 	struct ledger   *coalition_ledger;
+#endif
 	uint32_t        block;
 	uint64_t        now;
 	uint8_t         task_flags;
@@ -1434,11 +1436,13 @@ top:
 	}
 	block |= ledger_check_needblock(l, now);
 
+#if CONFIG_COALITIONS
 	coalition_ledger = coalition_ledger_get_from_task(task);
 	if (LEDGER_VALID(coalition_ledger)) {
 		block |= ledger_check_needblock(coalition_ledger, now);
 	}
 	ledger_dereference(coalition_ledger);
+#endif
 	/*
 	 * If we are supposed to block on the availability of one or more
 	 * resources, find the first entry in deficit for which we should wait.

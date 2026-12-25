@@ -71,6 +71,7 @@ extern char    *itoa(int, char *);
 
 extern void     free(void *);
 extern void     *malloc(size_t);
+extern void     *calloc(size_t, size_t);
 extern void     *realloc(void *, size_t);
 
 extern char     *getenv(const char *);

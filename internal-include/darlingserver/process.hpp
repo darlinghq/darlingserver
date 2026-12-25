@@ -179,6 +179,9 @@ namespace DarlingServer {
 		bool _spawnPortsEligible = false;
 		bool _startSuspended = false;
 		bool _stoppedAtStart = false;
+		// what the parent's wait4/waitid has not been told yet of the stop at start-up and the resume from it
+		bool _stopAtStartUnreported = false;
+		bool _continuedFromStartUnreported = false;
 		// Process-scoped I/O policy, inherited at fork and kept across exec.
 		bool _materializeDatalessFiles = true;
 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
@@ -288,6 +291,19 @@ namespace DarlingServer {
 		void setStartSuspended(bool startSuspended);
 		bool stoppedAtStart() const;
 		void setStoppedAtStart(bool stoppedAtStart);
+
+		// A process started suspended waits without being stopped by Linux, so its parent's wait4/waitid gets the
+		// stop (and the resume after it) from here rather than from Linux.
+		enum class StartStopEvent {
+			None = 0,
+			Stopped = 1,
+			Continued = 2,
+		};
+		// The event a wait for stopped (`stopped`) and/or continued (`continued`) children would report for this
+		// process; `consume` marks it as reported.
+		StartStopEvent startStopEvent(bool stopped, bool continued, bool consume);
+		// Whether such an event may still come: the process is about to stop at its start, or is stopped there.
+		bool startStopPending(bool stopped, bool continued) const;
 		bool datalessMaterialization() const;
 		void setDatalessMaterialization(bool allowed);
 

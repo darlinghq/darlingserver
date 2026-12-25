@@ -38,6 +38,8 @@
 #include <darlingserver/mach-sq.h>
 #include <darlingserver/rpc-ring-lane.hpp>
 #include <darlingserver/kernel-control.hpp>
+#include <darlingserver/necp.hpp>
+#include <darlingserver/route-socket.hpp>
 #include <darlingserver/kqchan.hpp>
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/platform-identity.hpp>
@@ -59,8 +61,15 @@
 #include <optional>
 #include <map>
 #include <mutex>
+#include <sys/stat.h>
+#include <algorithm>
+#include <tuple>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
+
+#ifndef F_SEAL_FUTURE_WRITE
+	#define F_SEAL_FUTURE_WRITE 0x0010 // Linux 5.1; older C libraries do not name it
+#endif
 
 static DarlingServer::Log callLog("calls");
 
@@ -664,13 +673,12 @@ void DarlingServer::Call::SpawnPortsPrepare::processCall() {
 	auto prepare = [&]() -> int {
 		// A 16 KiB Darwin port-action block holds at most 682 action records.
 		std::array<uint32_t, 682> names;
-		if (_body.bootstrap_count > names.size() || _body.registered_count > names.size() - _body.bootstrap_count ||
-				(_body.bootstrap_count == 0 && _body.registered_count == 0)) {
+		if (_body.bootstrap_count > names.size() || _body.registered_count > names.size() - _body.bootstrap_count) {
 			return -EINVAL;
 		}
 		const uint32_t count = _body.bootstrap_count + _body.registered_count;
 		const size_t size = count * sizeof(names[0]);
-		if (_body.names == 0 || _body.names > UINTPTR_MAX - (size - 1)) {
+		if (count != 0 && (_body.names == 0 || _body.names > UINTPTR_MAX - (size - 1))) {
 			return -EFAULT;
 		}
 
@@ -735,6 +743,35 @@ void DarlingServer::Call::SpawnPortsPrepare::processCall() {
 	_sendReply(result, ticket);
 };
 
+void DarlingServer::Call::SpawnPortsAddException::processCall() {
+	auto add = [&]() -> int {
+		auto thread = _thread.lock();
+		if (!thread) {
+			return -ESRCH;
+		}
+		// Copying a right can suspend this thread, which takes its lock, so the actions are taken out meanwhile.
+		std::optional<Thread::PendingSpawnPorts> pending;
+		{
+			std::unique_lock lock(thread->_rwlock);
+			if (!thread->_spawnPorts || thread->_spawnPorts->ticket != _body.ticket) {
+				return -ENOENT;
+			}
+			pending.swap(thread->_spawnPorts);
+		}
+		SpawnPorts actions(pending->actions, dtape_spawn_port_actions_destroy);
+		int result = dtape_spawn_port_actions_add_exception(actions.get(), _body.mask, _body.port, _body.behavior, _body.flavor);
+
+		std::unique_lock lock(thread->_rwlock);
+		if (thread->_dead) {
+			return -ESRCH;
+		}
+		actions.release();
+		thread->_spawnPorts.swap(pending);
+		return result;
+	};
+	_sendReply(add());
+};
+
 void DarlingServer::Call::SpawnPortsApply::processCall() {
 	auto apply = [&]() -> int {
 		if (_body.parent_tid <= 0 || _body.ticket == 0) {
@@ -780,10 +817,13 @@ void DarlingServer::Call::SpawnPortsApply::processCall() {
 			actions.reset(origin->_takeSpawnPortsLocked());
 		}
 
-		int result = dtape_spawn_port_actions_apply(child->_dtapeTask, actions.get());
-		if (result == 0) {
-			child->_spawnPortsEligible = false;
-		}
+		child->_spawnPortsEligible = false;
+		auto* task = child->_dtapeTask;
+		dtape_task_retain(task);
+		// Setting a port can suspend this thread, which must not hold the lock then.
+		childLock.unlock();
+		int result = dtape_spawn_port_actions_apply(task, actions.get());
+		dtape_task_release(task);
 		return result;
 	};
 	_sendReply(apply());
@@ -1029,6 +1069,61 @@ void DarlingServer::Call::StoppedAtStart::processCall() {
 	_sendReply(code, stopped);
 };
 
+void DarlingServer::Call::StartStopWait::processCall() {
+	int code = 0;
+	int32_t pid = 0;
+	int32_t event = 0;
+	bool pending = false;
+	const bool stopped = _body.flags & 1;
+	const bool continued = _body.flags & 2;
+	const bool consume = _body.flags & 4;
+	std::shared_ptr<Process> caller = nullptr;
+
+	if (auto thread = _thread.lock()) {
+		caller = thread->process();
+	}
+
+	if (!caller) {
+		code = -ESRCH;
+	} else if (_body.target > 0) {
+		auto maybeTarget = processRegistry().lookupEntryByNSID(_body.target);
+		if (maybeTarget && (*maybeTarget)->parentProcess() == caller) {
+			auto found = (*maybeTarget)->startStopEvent(stopped, continued, consume);
+			if (found != Process::StartStopEvent::None) {
+				pid = _body.target;
+				event = static_cast<int32_t>(found);
+			}
+			pending = (*maybeTarget)->startStopPending(stopped, continued);
+		}
+	} else {
+		// the caller's children in pid order, so that `after` can walk through them
+		std::vector<std::shared_ptr<Process>> children;
+		for (auto& process: processRegistry().copyEntries()) {
+			if (process->parentProcess() == caller) {
+				children.push_back(process);
+			}
+		}
+		std::sort(children.begin(), children.end(), [](const auto& a, const auto& b) {
+			return a->nsid() < b->nsid();
+		});
+		for (auto& child: children) {
+			if (child->startStopPending(stopped, continued)) {
+				pending = true;
+			}
+			if (pid != 0 || static_cast<int32_t>(child->nsid()) <= _body.after) {
+				continue;
+			}
+			auto found = child->startStopEvent(stopped, continued, consume);
+			if (found != Process::StartStopEvent::None) {
+				pid = child->nsid();
+				event = static_cast<int32_t>(found);
+			}
+		}
+	}
+
+	_sendReply(code, pid, event, pending);
+};
+
 void DarlingServer::Call::DatalessMaterialization::processCall() {
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
@@ -1267,7 +1362,10 @@ void DarlingServer::Call::KqchanMachPortOpen::processCall() {
 				code = -ESRCH;
 			}
 
-			process->registerKqchan(kqchan);
+			// a kqchan whose setup failed has no socket for anything to monitor, so nothing would ever unregister it
+			if (code == 0) {
+				process->registerKqchan(kqchan);
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -1295,7 +1393,10 @@ void DarlingServer::Call::KqchanProcOpen::processCall() {
 				code = -ESRCH;
 			}
 
-			process->registerKqchan(kqchan);
+			// a kqchan whose setup failed has no socket for anything to monitor, so nothing would ever unregister it
+			if (code == 0) {
+				process->registerKqchan(kqchan);
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -2961,6 +3062,80 @@ void DarlingServer::Call::CsMarkSandboxed::processCall() {
 	_sendReply(code);
 };
 
+namespace {
+	/**
+	 * What CsVerifyImage read about an image under the `off` code signing policy, by the identity of the file.
+	 *
+	 * A loader asks about every library it loads, in every process, and the simulator's loader asks about each of the
+	 * hundreds of libraries of its runtime once more in each process it starts; reading their signatures again each
+	 * time costs about a millisecond per library. A file that is written to or replaced gets a new change time or a
+	 * new inode, so its next query reads it again. The trust store can change meanwhile, so the answers it gave are
+	 * kept and asked again; when one differs, the image is read again.
+	 */
+	class VerifiedImageCache {
+	public:
+		using CDHash = std::array<uint8_t, 20>;
+
+		struct Key {
+			dev_t device;
+			ino_t inode;
+			off_t size;
+			int64_t modified;
+			int64_t changed;
+			uint64_t imageOffset;
+
+			bool operator<(const Key& other) const {
+				return std::tie(device, inode, size, modified, changed, imageOffset) <
+					std::tie(other.device, other.inode, other.size, other.modified, other.changed, other.imageOffset);
+			}
+		};
+
+		struct Entry {
+			DarlingServer::CodeSigning::Image image;
+			bool inSharedCache = false;
+			std::vector<std::pair<CDHash, bool>> trustAnswers;
+		};
+
+		static std::optional<Key> keyFor(int fd, uint64_t imageOffset) {
+			struct stat st;
+			if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+				return std::nullopt;
+			}
+			return Key { st.st_dev, st.st_ino, st.st_size,
+				static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec,
+				static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000 + st.st_ctim.tv_nsec, imageOffset };
+		}
+
+		std::optional<Entry> find(const Key& key) {
+			std::scoped_lock lock(_mutex);
+			auto it = _entries.find(key);
+			if (it == _entries.end()) {
+				return std::nullopt;
+			}
+			return it->second;
+		}
+
+		void insert(const Key& key, Entry entry) {
+			std::scoped_lock lock(_mutex);
+			if (_entries.size() >= maxEntries) {
+				// a cheap bound: forgetting everything costs one more read of each image still in use
+				_entries.clear();
+			}
+			_entries.insert_or_assign(key, std::move(entry));
+		}
+
+	private:
+		static constexpr size_t maxEntries = 8192;
+		std::mutex _mutex;
+		std::map<Key, Entry> _entries;
+	};
+
+	VerifiedImageCache& verifiedImageCache() {
+		static VerifiedImageCache cache;
+		return cache;
+	}
+}
+
 void DarlingServer::Call::CsVerifyImage::processCall() {
 	int code = 0;
 	uint32_t status = dserver_cs_status_invalid;
@@ -2983,10 +3158,39 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 	auto library = std::make_shared<CodeSigning::Image>();
 	auto inSharedCache = std::make_shared<bool>(false);
 	Thread::runBlocking([call = std::move(call), library, inSharedCache, policy] {
+		auto checks = CodeSigning::checksForPolicy(policy);
+		std::optional<VerifiedImageCache::Key> key;
+		if (checks == CodeSigning::Checks::Signature) {
+			key = VerifiedImageCache::keyFor(call->_body.image, call->_body.image_offset);
+		}
+		if (key) {
+			if (auto entry = verifiedImageCache().find(*key)) {
+				bool trustUnchanged = std::all_of(entry->trustAnswers.begin(), entry->trustAnswers.end(), [](const auto& answer) {
+					return trustStoreContains(answer.first.data()) == answer.second;
+				});
+				if (trustUnchanged) {
+					*inSharedCache = entry->inSharedCache;
+					*library = std::move(entry->image);
+					return;
+				}
+			}
+		}
+
+		std::vector<std::pair<VerifiedImageCache::CDHash, bool>> trustAnswers;
+		auto trusted = [&trustAnswers](const uint8_t* cdhash) {
+			bool answer = trustStoreContains(cdhash);
+			VerifiedImageCache::CDHash hash;
+			memcpy(hash.data(), cdhash, hash.size());
+			trustAnswers.emplace_back(hash, answer);
+			return answer;
+		};
 		auto sharedCache = CodeSigning::verifySharedCache(call->_body.image, call->_body.image_offset);
 		*inSharedCache = sharedCache.has_value();
 		*library = sharedCache ? std::move(*sharedCache) :
-			CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, CodeSigning::checksForPolicy(policy), trustStoreContains);
+			CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, checks, trusted);
+		if (key) {
+			verifiedImageCache().insert(*key, { *library, *inSharedCache, std::move(trustAnswers) });
+		}
 	});
 
 	thread = _thread.lock();
@@ -3236,6 +3440,67 @@ void DarlingServer::Call::IosurfacePortUseCount::processCall() {
 	_sendReply(code, count);
 };
 
+void DarlingServer::Call::NecpOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = Necp::openClients(_body.flags, client);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::NecpClientAction::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int64_t result = 0;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = Necp::clientAction(*process, _body.socket, _body.action, _body.client_id,
+				_body.client_id_length, _body.buffer, _body.buffer_size, result);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, result);
+}
+
+void DarlingServer::Call::NecpSessionOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = Necp::openSession(_body.flags, client);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::NecpSessionAction::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = Necp::sessionAction(*process, _body.socket, _body.action, _body.input,
+				_body.input_length, _body.output, _body.output_length);
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status);
+}
+
 void DarlingServer::Call::KernelControlOpen::processCall() {
 	auto thread = _thread.lock();
 	auto process = thread ? thread->process() : nullptr;
@@ -3249,6 +3514,35 @@ void DarlingServer::Call::KernelControlOpen::processCall() {
 		}
 	}
 	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::RouteSocketOpen::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	FD client;
+	int status = -ESRCH;
+	if (process) {
+		try {
+			status = RouteSocket::openSocket(client, process->nsid());
+		} catch (const std::bad_alloc&) {
+			status = -ENOMEM;
+		}
+	}
+	_sendReply(status, client.extract());
+}
+
+void DarlingServer::Call::RouteSocketSync::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int status = process ? RouteSocket::sync(_body.socket) : -ESRCH;
+	_sendReply(status);
+}
+
+void DarlingServer::Call::KernelControlAttachNetsrc::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	int status = process ? KernelControl::attachNetSource(_body.socket) : -ESRCH;
+	_sendReply(status);
 }
 
 void DarlingServer::Call::KernelControlQuery::processCall() {

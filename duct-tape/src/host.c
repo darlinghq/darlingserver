@@ -124,6 +124,78 @@ void dtape_host_set_memory_size(uint64_t memory_size) {
 	__atomic_store_n(&configured_memory_size, memory_size, __ATOMIC_RELAXED);
 };
 
+#if __x86_64__ || __i386__
+static void host_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
+	__asm__ volatile("cpuid" : "=a"(regs[0]), "=b"(regs[1]), "=c"(regs[2]), "=d"(regs[3]) : "a"(leaf), "c"(subleaf));
+};
+
+// XNU picks the subtype once at boot: the "Haswell feature subset" one (x86_64h) when the CPU has
+// every feature that such code may use (FMA, SSE4.2, MOVBE, POPCNT, AVX, LZCNT, BMI1, AVX2, BMI2),
+// otherwise CPU_SUBTYPE_X86_ARCH1
+static void cache_x86_cpu_subtype(void* context) {
+	cpu_subtype_t* subtype = context;
+	uint32_t regs[4];
+	uint32_t max_leaf;
+	uint32_t max_extended_leaf;
+	bool has_subset;
+
+	*subtype = CPU_SUBTYPE_X86_ARCH1;
+
+	host_cpuid(0, 0, regs);
+	max_leaf = regs[0];
+	host_cpuid(0x80000000, 0, regs);
+	max_extended_leaf = regs[0];
+	if (max_leaf < 7 || max_extended_leaf < 0x80000001) {
+		return;
+	}
+
+	host_cpuid(1, 0, regs);
+	has_subset = (regs[2] & (1u << 12)) // FMA
+		&& (regs[2] & (1u << 20)) // SSE4.2
+		&& (regs[2] & (1u << 22)) // MOVBE
+		&& (regs[2] & (1u << 23)) // POPCNT
+		&& (regs[2] & (1u << 28)); // AVX
+
+	host_cpuid(0x80000001, 0, regs);
+	has_subset = has_subset && (regs[2] & (1u << 5)); // LZCNT
+
+	host_cpuid(7, 0, regs);
+	has_subset = has_subset
+		&& (regs[1] & (1u << 3)) // BMI1
+		&& (regs[1] & (1u << 5)) // AVX2
+		&& (regs[1] & (1u << 8)); // BMI2
+
+	if (has_subset) {
+		*subtype = CPU_SUBTYPE_X86_64_H;
+	}
+};
+#endif
+
+cpu_type_t dtape_host_cpu_type(void) {
+#if __x86_64__ || __i386__
+	// without the 64-bit ABI bit, for 32-bit and 64-bit callers alike, as XNU
+	return CPU_TYPE_X86;
+#elif __aarch64__
+	return CPU_TYPE_ARM64;
+#else
+	#error Unknown CPU type
+#endif
+};
+
+cpu_subtype_t dtape_host_cpu_subtype(void) {
+#if __x86_64__ || __i386__
+	static libsimple_once_t once_token = LIBSIMPLE_ONCE_INITIALIZER;
+	static cpu_subtype_t cached_subtype;
+
+	libsimple_once(&once_token, cache_x86_cpu_subtype, &cached_subtype);
+	return cached_subtype;
+#elif __aarch64__
+	return CPU_SUBTYPE_ARM64_ALL;
+#else
+	#error Unknown CPU type
+#endif
+};
+
 kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_number_t* count) {
 	static libsimple_once_t once_token = LIBSIMPLE_ONCE_INITIALIZER;
 	static struct sysinfo cached_sysinfo;
@@ -151,19 +223,8 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
 			}
 
 			basic_info->memory_size = memsize;
-#if __x86_64__ || __i386__
-			basic_info->cpu_type = CPU_TYPE_X86;
-#if __x86_64__
-			basic_info->cpu_subtype = CPU_SUBTYPE_X86_64_ALL;
-#else
-			basic_info->cpu_subtype = CPU_SUBTYPE_I386_ALL;
-#endif
-#elif __aarch64__
-			basic_info->cpu_type = CPU_TYPE_ARM64;
-			basic_info->cpu_subtype = CPU_SUBTYPE_ARM64_ALL;
-#else
-			#error Unknown CPU type
-#endif
+			basic_info->cpu_type = dtape_host_cpu_type();
+			basic_info->cpu_subtype = dtape_host_cpu_subtype();
 			basic_info->max_cpus = sysconf(_SC_NPROCESSORS_CONF);
 			basic_info->avail_cpus = sysconf(_SC_NPROCESSORS_ONLN);
 
@@ -238,20 +299,9 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
 
 			user_arch_info = (void*)info;
 
-#if __x86_64__ || __i386__
-			user_arch_info->cpu_type = CPU_TYPE_X86;
-#if __x86_64__
-			user_arch_info->cpu_subtype = CPU_SUBTYPE_X86_64_ALL;
-#else
-			user_arch_info->cpu_subtype = CPU_SUBTYPE_I386_ALL;
-#endif
-#elif __aarch64__
-			// TODO: check whether this is actually what ARM64 macOS returns
-			user_arch_info->cpu_type = CPU_TYPE_ARM64;
-			user_arch_info->cpu_subtype = CPU_SUBTYPE_ARM64_ALL;
-#else
-			#error HOST_PREFERRED_USER_ARCH not implemented for this architecture
-#endif
+			// TODO: check whether this is what ARM64 macOS returns
+			user_arch_info->cpu_type = dtape_host_cpu_type();
+			user_arch_info->cpu_subtype = dtape_host_cpu_subtype();
 
 			return KERN_SUCCESS;
 		};
