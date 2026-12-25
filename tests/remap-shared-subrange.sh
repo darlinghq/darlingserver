@@ -63,7 +63,7 @@ typedef enum { dtape_memory_flag_none = 0, dtape_memory_flag_fixed = 1 << 0, dta
 /* Stand-ins for the shared-entry bookkeeping (an RB tree in darlingserver; a sorted array is enough here). */
 typedef struct { int refcount; int memfd; uint64_t size; } dtape_map_shared_descriptor_t;
 typedef struct dtape_map_shared_entry { uint64_t address, size, page_offset; dtape_map_shared_descriptor_t* descriptor; } dtape_map_shared_entry_t;
-struct entry_set { size_t count; dtape_map_shared_entry_t* entries[16]; };
+struct entry_set { size_t count; dtape_map_shared_entry_t* entries[32]; };
 #define RB_FOREACH(entry, name, set) for (size_t i_ = 0; i_ < (set)->count && ((entry) = (set)->entries[i_], 1); i_++)
 struct dtape_task { void* context; };
 typedef struct dtape_map { struct dtape_task* dtape_task; struct entry_set shared_entries; int shared_entry_lock; } dtape_map_t, *vm_map_t;
@@ -184,11 +184,17 @@ static uintptr_t hook_map_file(void* ctx, int fd, uint64_t page_count, int prot,
 static int hook_free_pages(void* ctx, uintptr_t address, size_t count) {
     return munmap((void*)address, count * page_size());
 }
+/* Set: this page changes protection while the pieces are being collected, as when another thread commits it. */
+static void* change_on_read;
 static bool hook_read_protected(void* ctx, uintptr_t address, void* to, size_t length) {
     (void)ctx;
     int fd = open("/proc/self/mem", O_RDONLY);
     CHECK(fd >= 0);
     bool done = pread(fd, to, length, address) == (ssize_t)length;
+    if (change_on_read) {
+        CHECK(mprotect(change_on_read, page_size(), PROT_READ) == 0);
+        change_on_read = NULL;
+    }
     close(fd);
     return done;
 }
@@ -381,6 +387,21 @@ int main(void) {
         CHECK(munmap(partial, 2 * ps) == 0);
     }
     puts("PASS: pages without read access are remapped with their contents");
+
+    /* The protection of a piece changes while it is being collected: the pieces are collected again. */
+    char* racing = mmap(NULL, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(racing != MAP_FAILED);
+    memset(racing, 'r', 2 * ps);
+    CHECK(mprotect(racing + ps, ps, PROT_NONE) == 0);
+    change_on_read = racing;
+    mach_vm_offset_t raced;
+    CHECK(remap(&map, &raced, 2 * ps, (uintptr_t)racing) == KERN_SUCCESS);
+    CHECK(hook_region_info(NULL, raced, &region) && region.protection == VM_PROT_READ);
+    CHECK(hook_region_info(NULL, (uintptr_t)racing, &region) && region.protection == VM_PROT_READ);
+    CHECK(((char*)raced)[0] == 'r');
+    CHECK(munmap((void*)raced, 2 * ps) == 0);
+    CHECK(munmap(racing, 2 * ps) == 0);
+    puts("PASS: a protection change while the pieces are collected makes them be collected again");
 
     CHECK(munmap((void*)alias, 2 * ps) == 0);
     CHECK(munmap(grown, ps) == 0);

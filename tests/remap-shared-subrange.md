@@ -23,3 +23,5 @@ tests/remap-shared-subrange.sh <rev>    # memory.c at <rev>
   satisfy the mask and retain write sharing.
 - A range with inaccessible pages (all of it, or the part not yet committed) can be
   remapped. The pages keep their protection and contents and are shared.
+- A protection change while the pieces are being collected makes them be collected
+  again with the new protection.
