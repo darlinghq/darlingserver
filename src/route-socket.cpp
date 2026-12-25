@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstring>
 #include <linux/rtnetlink.h>
+#include <map>
+#include <mutex>
 #include <net/if_arp.h>
 #include <sys/socket.h>
 #include <system_error>
@@ -28,9 +30,12 @@ using namespace DarlingServer::RouteLookup;
 // route and, when RTA_IFP was asked for, the interface and its address.
 //
 // Differences from the kernel:
-// - Messages are answered asynchronously. A request that fails still comes
-//   back with rtm_errno set, as it does on macOS, but write(2) itself does
-//   not fail.
+// - Messages are answered by the server, but before write(2) returns, as
+//   libsystem_kernel waits for the answer (RouteSocket::sync). A request
+//   that fails still comes back with rtm_errno set, as it does on macOS, but
+//   write(2) itself does not fail.
+// - RTM_GET_SILENT (a private variant of RTM_GET that the kernel answers
+//   only to the sender, as an RTM_GET) is answered like RTM_GET.
 // - Only the socket that wrote a message receives its answer, and no
 //   unsolicited messages (interface or address changes) are sent.
 // - rtm_pid is the process that opened the socket, also for messages written
@@ -51,6 +56,7 @@ namespace {
         constexpr uint8_t rtmChange = 3;
         constexpr uint8_t rtmGet = 4;
         constexpr uint8_t rtmLock = 8;
+        constexpr uint8_t rtmGetSilent = 0x11;
 
         constexpr int rtfUp = 0x1;
         constexpr int rtfGateway = 0x2;
@@ -337,8 +343,13 @@ namespace {
             error = Darwin::errnoInval;
         else if (header.version != Darwin::rtmVersion)
             error = Darwin::errnoProtoNoSupport;
-        else if (header.type == Darwin::rtmGet)
+        else if (header.type == Darwin::rtmGet || header.type == Darwin::rtmGetSilent) {
+            if (header.type == Darwin::rtmGetSilent) {
+                header.type = Darwin::rtmGet;
+                std::memcpy(message, &header, sizeof header);
+            }
             error = answerGet(message, length, reply.data(), replyLength);
+        }
         else if (header.type == Darwin::rtmAdd || header.type == Darwin::rtmDelete ||
                  header.type == Darwin::rtmChange || header.type == Darwin::rtmLock)
             error = Darwin::errnoPerm;
@@ -358,28 +369,61 @@ namespace {
         send(fd, out, replyLength, MSG_DONTWAIT | MSG_NOSIGNAL);
     }
 
-    void service(const std::shared_ptr<Monitor>& monitor, Monitor::Event events, int32_t sender) {
-        int fd = monitor->fd()->fd();
-        if (!!(events & Monitor::Event::Readable)) {
-            for (unsigned i = 0; i < batchSize; ++i) {
-                std::array<uint8_t, maxMessage> message;
-                ssize_t size = recv(fd, message.data(), message.size(), MSG_DONTWAIT | MSG_TRUNC);
-                if (size < 0) {
-                    if (errno == EINTR)
-                        continue;
-                    break;
-                }
-                if (size == 0) {
-                    events = events | Monitor::Event::HangUp;
-                    break;
-                }
-                if (static_cast<size_t>(size) > message.size())
-                    continue; // longer than any routing message
-                answer(fd, sender, message.data(), size);
+    // An open route socket. The server end is read both by the monitor and by
+    // sync() on behalf of a guest thread, one at a time, so that the answers
+    // keep the order of the messages.
+    struct Socket {
+        std::mutex lock;
+        int32_t sender;
+        uint64_t cookie = 0;
+        std::shared_ptr<FD> serverEnd;
+    };
+
+    std::mutex registryLock;
+    std::map<uint64_t, std::shared_ptr<Socket>> registry;
+
+    int socketCookie(int fd, uint64_t& cookie) {
+        socklen_t length = sizeof cookie;
+        if (getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &length) < 0)
+            return -errno;
+        return length == sizeof cookie ? 0 : -EINVAL;
+    }
+
+    // Answers what is waiting on the server end. Returns false when the guest
+    // end is gone.
+    bool drain(Socket& socket) {
+        std::lock_guard<std::mutex> guard(socket.lock);
+        int fd = socket.serverEnd->fd();
+        for (unsigned i = 0; i < batchSize; ++i) {
+            std::array<uint8_t, maxMessage> message;
+            ssize_t size = recv(fd, message.data(), message.size(), MSG_DONTWAIT | MSG_TRUNC);
+            if (size < 0) {
+                if (errno == EINTR)
+                    continue;
+                return true;
             }
+            if (size == 0)
+                return false;
+            if (static_cast<size_t>(size) > message.size())
+                continue; // longer than any routing message
+            answer(fd, socket.sender, message.data(), size);
         }
-        if (!!(events & (Monitor::Event::HangUp | Monitor::Event::Error)))
+        return true;
+    }
+
+    void forget(uint64_t cookie) {
+        std::lock_guard<std::mutex> guard(registryLock);
+        registry.erase(cookie);
+    }
+
+    void service(const std::shared_ptr<Monitor>& monitor, Monitor::Event events, const std::shared_ptr<Socket>& socket) {
+        bool open = true;
+        if (!!(events & Monitor::Event::Readable))
+            open = drain(*socket);
+        if (!open || !!(events & (Monitor::Event::HangUp | Monitor::Event::Error))) {
+            forget(socket->cookie);
             Server::sharedInstance().removeMonitor(monitor);
+        }
     }
 }
 
@@ -390,14 +434,43 @@ int DarlingServer::RouteSocket::openSocket(FD& client, pid_t sender) {
     FD serverEnd(pair[0]);
     FD guestEnd(pair[1]);
 
-    auto monitor = std::make_shared<Monitor>(std::make_shared<FD>(std::move(serverEnd)),
+    auto socket = std::make_shared<Socket>();
+    socket->sender = sender;
+    socket->serverEnd = std::make_shared<FD>(std::move(serverEnd));
+    int status = socketCookie(guestEnd.fd(), socket->cookie);
+    if (status < 0)
+        return status;
+
+    auto monitor = std::make_shared<Monitor>(socket->serverEnd,
         Monitor::Event::Readable | Monitor::Event::HangUp, false, false,
-        [sender](std::shared_ptr<Monitor> descriptor, Monitor::Event ready) { service(descriptor, ready, sender); });
+        [socket](std::shared_ptr<Monitor> descriptor, Monitor::Event ready) { service(descriptor, ready, socket); });
+    {
+        std::lock_guard<std::mutex> guard(registryLock);
+        registry[socket->cookie] = socket;
+    }
     try {
         Server::sharedInstance().addMonitor(monitor);
     } catch (const std::system_error& error) {
+        forget(socket->cookie);
         return -error.code().value();
     }
     client = std::move(guestEnd);
+    return 0;
+}
+
+int DarlingServer::RouteSocket::sync(int fd) {
+    uint64_t cookie;
+    if (socketCookie(fd, cookie) < 0)
+        return -ENOTSOCK;
+    std::shared_ptr<Socket> socket;
+    {
+        std::lock_guard<std::mutex> guard(registryLock);
+        auto entry = registry.find(cookie);
+        if (entry == registry.end())
+            return -ENOTSOCK;
+        socket = entry->second;
+    }
+    // A guest end that is gone is noticed by the monitor, which forgets it.
+    drain(*socket);
     return 0;
 }
