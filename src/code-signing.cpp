@@ -200,6 +200,24 @@ namespace {
 		return true;
 	}
 
+	// Whether Apple's certificate authorities issued the signing certificate, whichever kind it is
+	// (App Store, Developer ID, development). Validity dates are not checked: an application keeps
+	// working after its certificate expires.
+	bool issuedByApple(CMS_ContentInfo* cms, X509* signer) {
+		uint32_t usage = X509_get_extended_key_usage(signer);
+		static const auto store = appleSigningTrustStore();
+		OwnedCertificatesPointer intermediates(CMS_get1_certs(cms));
+		TrustContextPointer context(X509_STORE_CTX_new());
+		if (usage == UINT32_MAX || (usage & XKU_CODE_SIGN) == 0 || !store || !intermediates || !context ||
+				X509_STORE_CTX_init(context.get(), store.get(), signer, intermediates.get()) != 1) {
+			return false;
+		}
+		// Apple's leaf certificates have critical extensions of their own.
+		return X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(context.get()),
+				X509_V_FLAG_NO_CHECK_TIME | X509_V_FLAG_IGNORE_CRITICAL) == 1 &&
+			X509_verify_cert(context.get()) == 1;
+	}
+
 	// reads exactly `length` bytes at `offset`
 	bool readAt(int fd, uint64_t offset, void* buffer, size_t length) {
 		auto out = static_cast<uint8_t*>(buffer);
@@ -283,7 +301,10 @@ namespace {
 };
 
 int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
-		bool requireAppleSoftwareSignature, bool* appleSoftwareSigned, LaunchIdentity* launchIdentity) {
+		bool requireAppleSoftwareSignature, bool* appleSoftwareSigned, LaunchIdentity* launchIdentity, bool* appleIssued) {
+	if (appleIssued) {
+		*appleIssued = false;
+	}
 	if (appleSoftwareSigned) {
 		*appleSoftwareSigned = false;
 	}
@@ -349,6 +370,9 @@ int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::
 	}
 
 	X509* signer = sk_X509_value(certificates.get(), 0);
+	if (appleIssued) {
+		*appleIssued = issuedByApple(cms.get(), signer);
+	}
 	bool appleSoftware = false;
 	if (requireAppleSoftwareSignature || appleSoftwareSigned || launchIdentity) {
 		appleSoftware = verifyAppleSigner(cms.get(), signer, true);
@@ -385,7 +409,7 @@ int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::
 	return 0;
 };
 
-uint32_t DarlingServer::CodeSigning::statusFlags(const struct dc_cs_image& image, bool getTaskAllow, bool trusted) {
+uint32_t DarlingServer::CodeSigning::statusFlags(const struct dc_cs_image& image, bool getTaskAllow, bool trusted, bool entitlementsValidated) {
 	// QUIRK: a running process does not report CS_ADHOC in its status, even when its signature
 	// is ad-hoc; the other CodeDirectory flags in CS_ALLOWED_MACHO (e.g. CS_RUNTIME, CS_HARD,
 	// CS_KILL, CS_LINKER_SIGNED) are reported.
@@ -407,6 +431,14 @@ uint32_t DarlingServer::CodeSigning::statusFlags(const struct dc_cs_image& image
 
 	if (getTaskAllow) {
 		flags |= CS_GET_TASK_ALLOW;
+	}
+
+	// <kern/cs_blobs.h>: the entitlements were validated, which Security.framework requires before
+	// it grants what they claim (e.g. the keychain access group of the application identifier).
+	// macOS lets AMFI decide, by Apple's signature or a provisioning profile; Darling accepts any
+	// intact signature made with a certificate that Apple issued.
+	if (entitlementsValidated) {
+		flags |= CS_ENTITLEMENTS_VALIDATED;
 	}
 
 	// <kern/cs_blobs.h>: the dyld that loaded the process is a platform binary. Darling's dyld is
@@ -769,7 +801,9 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	// problems with the signed contents; fatal only under enforcement
 	std::string problem;
 
+	bool pagesUnchecked = false;
 	if (checkIntegrity && image.code_limit > maxVerifiedSize) {
+		pagesUnchecked = true;
 		problem = "the image is too large to verify";
 		checkIntegrity = false;
 	}
@@ -779,15 +813,17 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	}
 
 	bool appleSoftwareSigned = false;
+	bool appleIssued = false;
 	if (image.cms && image.cms_length > 0) {
 		std::string cmsProblem;
 		// The signer is identified whatever the checks: it decides whether the image is a platform
 		// binary (below). Without integrity checks, a CMS signature that does not verify only means
 		// that the signer is not known.
 		if (verifyCms(image, result.signerKey, cmsProblem, requireAppleSoftwareSignature,
-				&appleSoftwareSigned, launch ? &result.launchIdentity : nullptr) != 0) {
+				&appleSoftwareSigned, launch ? &result.launchIdentity : nullptr, &appleIssued) != 0) {
 			result.signerKey = {};
 			appleSoftwareSigned = false;
+			appleIssued = false;
 			if (checkIntegrity && problem.empty()) {
 				problem = cmsProblem;
 			}
@@ -825,7 +861,12 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	// by Apple Software Signing is reported as a platform binary wherever it is installed (e.g.
 	// the tools inside Xcode), not only what the trust cache lists.
 	bool platform = isTrusted || (appleSoftwareSigned && problem.empty());
-	result.state.flags = statusFlags(image, getTaskAllow, platform);
+	// The CodeDirectory that the CMS signature covers binds the entitlements. A code page that was
+	// found not to match voids them; pages too large to check at once do not (macOS checks them
+	// only as they are paged in).
+	bool entitlementsValidated = image.entitlements && appleIssued &&
+		(problem.empty() || pagesUnchecked);
+	result.state.flags = statusFlags(image, getTaskAllow, platform, entitlementsValidated);
 	result.state.darling_flags = isTrusted ? DSERVER_CS_TRUST_STORE : 0;
 	result.state.hash_type = image.hash_type;
 	result.state.platform = image.platform;
