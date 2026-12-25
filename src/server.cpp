@@ -291,6 +291,10 @@ struct DTapeHooks {
 		return thread->_takeReusableStaleMapping(length);
 	};
 
+	static bool dtape_hook_task_read_protected_memory(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length) {
+		return static_cast<DarlingServer::Process*>(task_context)->readProtectedMemory(remote_address, local_buffer, length);
+	};
+
 	static bool dtape_hook_task_read_memory(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length) {
 		return static_cast<DarlingServer::Process*>(task_context)->readMemory(remote_address, local_buffer, length);
 	};
@@ -612,6 +616,7 @@ struct DTapeHooks {
 
 		.task_read_memory = dtape_hook_task_read_memory,
 		.task_write_memory = dtape_hook_task_write_memory,
+		.task_read_protected_memory = dtape_hook_task_read_protected_memory,
 		.task_lookup = dtape_hook_task_lookup,
 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
 		.task_list = dtape_hook_task_list,

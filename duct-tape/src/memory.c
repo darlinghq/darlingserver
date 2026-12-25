@@ -2159,6 +2159,16 @@ static void dtape_remap_pieces_destroy(dtape_remap_piece_t* piece) {
 	}
 };
 
+// The contents of memory that is about to be replaced by a shared mapping. Pages without read access
+// (PROT_NONE reservations, execute-only code) have contents too and can be remapped like any other, and
+// other threads of the task may change the protection at any time, so the read does not depend on it.
+static kern_return_t dtape_remap_read(vm_map_t map, uintptr_t address, void* buffer, size_t length) {
+	if (map != kernel_map) {
+		return dtape_hooks->task_read_protected_memory(map->dtape_task->context, address, buffer, length) ? KERN_SUCCESS : KERN_FAILURE;
+	}
+	return copyinmap(map, address, buffer, length);
+};
+
 static kern_return_t dtape_remap_prepare_piece(vm_map_t map, dtape_remap_piece_t* piece, size_t page_size) {
 	uint64_t offset = 0;
 	dtape_map_shared_descriptor_t* descriptor =
@@ -2173,7 +2183,7 @@ static kern_return_t dtape_remap_prepare_piece(vm_map_t map, dtape_remap_piece_t
 		descriptor = dtape_memory_entry_descriptor_create(piece->size, &staging);
 		if (!descriptor)
 			return KERN_RESOURCE_SHORTAGE;
-		kr = copyinmap(map, piece->address, staging, piece->size);
+		kr = dtape_remap_read(map, piece->address, staging, piece->size);
 		munmap(staging, piece->size);
 		if (kr == KERN_SUCCESS) {
 			piece->source = dtape_map_shared_entry_create(piece->address, piece->size, 0, descriptor);
@@ -2191,14 +2201,18 @@ static kern_return_t dtape_remap_prepare_piece(vm_map_t map, dtape_remap_piece_t
 	return kr;
 };
 
+// Whether a piece still has the protection and backing it was prepared for. Only the piece itself counts:
+// the host mapping around it is split and merged whenever the task changes the protection of pages next to it.
 static bool dtape_remap_piece_unchanged(vm_map_t map, const dtape_remap_piece_t* piece) {
 	dtape_memory_region_info_t current;
 	const dtape_memory_region_info_t* original = &piece->region;
+	const size_t page_size = sysconf(_SC_PAGESIZE);
 	return dtape_hooks->task_get_memory_region_info(map->dtape_task->context, piece->address, &current) &&
-		current.start_address == original->start_address &&
-		current.page_count == original->page_count &&
-		current.map_offset == original->map_offset &&
+		current.start_address <= piece->address &&
+		current.start_address + current.page_count * page_size >= piece->address + piece->size &&
 		current.device == original->device && current.inode == original->inode &&
+		(!current.inode || current.map_offset + (piece->address - current.start_address) ==
+			original->map_offset + (piece->address - original->start_address)) &&
 		current.shared == original->shared && current.protection == original->protection;
 };
 
@@ -2219,38 +2233,50 @@ static kern_return_t mach_vm_remap_shared_pieces(vm_map_t target_map, mach_vm_of
 
 	// Collect all pieces before changing either map. Gaps and unsupported backing
 	// objects fail here, before any part of the destination can be replaced.
-	for (uintptr_t at = start; at < end;) {
-		dtape_remap_piece_t* piece = calloc(1, sizeof(*piece));
-		if (!piece) {
-			kr = KERN_RESOURCE_SHORTAGE;
-			goto out;
+	// Other threads of the task may change the protection of the range meanwhile
+	// (committing more of a reservation); the pieces are then collected again.
+	for (unsigned attempt = 1;; ++attempt) {
+		bool changed = false;
+		for (uintptr_t at = start; at < end;) {
+			dtape_remap_piece_t* piece = calloc(1, sizeof(*piece));
+			if (!piece) {
+				kr = KERN_RESOURCE_SHORTAGE;
+				goto out;
+			}
+			*next_piece = piece;
+			next_piece = &piece->next;
+			piece->address = at;
+			if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, at, &piece->region) ||
+					piece->region.start_address > at) {
+				kr = KERN_INVALID_ADDRESS;
+				goto out;
+			}
+			uint64_t last = piece->region.start_address + piece->region.page_count * page_size;
+			if (last <= at) {
+				kr = KERN_INVALID_ADDRESS;
+				goto out;
+			}
+			piece->size = (last < end ? last : end) - at;
+			kr = dtape_remap_prepare_piece(src_map, piece, page_size);
+			if (kr != KERN_SUCCESS)
+				goto out;
+			common_protection &= dtape_prot_from_region(piece->region.protection);
+			at += piece->size;
 		}
-		*next_piece = piece;
-		next_piece = &piece->next;
-		piece->address = at;
-		if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, at, &piece->region) ||
-				piece->region.start_address > at) {
-			kr = KERN_INVALID_ADDRESS;
-			goto out;
-		}
-		uint64_t last = piece->region.start_address + piece->region.page_count * page_size;
-		if (last <= at) {
-			kr = KERN_INVALID_ADDRESS;
-			goto out;
-		}
-		piece->size = (last < end ? last : end) - at;
-		kr = dtape_remap_prepare_piece(src_map, piece, page_size);
-		if (kr != KERN_SUCCESS)
-			goto out;
-		common_protection &= dtape_prot_from_region(piece->region.protection);
-		at += piece->size;
-	}
 
-	for (dtape_remap_piece_t* piece = pieces; piece; piece = piece->next) {
-		if (!dtape_remap_piece_unchanged(src_map, piece)) {
+		for (dtape_remap_piece_t* piece = pieces; piece && !changed; piece = piece->next) {
+			changed = !dtape_remap_piece_unchanged(src_map, piece);
+		}
+		if (!changed)
+			break;
+		if (attempt == 100) {
 			kr = KERN_INVALID_ADDRESS;
 			goto out;
 		}
+		dtape_remap_pieces_destroy(pieces);
+		pieces = NULL;
+		next_piece = &pieces;
+		common_protection = VM_PROT_ALL;
 	}
 
 	for (dtape_remap_piece_t* piece = pieces; piece; piece = piece->next) {
@@ -2407,9 +2433,25 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 	//        even if we refactor this code to perform the memfd creation and setup within the source process,
 	//        there would still be a race since we can't actually prevent other threads from accessing that memory.
 
-	kr = copyinmap(src_map, start_memaddr, mapped_addr, map_size);
+	kr = dtape_remap_read(src_map, start_memaddr, mapped_addr, map_size);
 	if (kr != KERN_SUCCESS) {
 		goto out;
+	}
+
+	// Reading a large range takes a while, and the task may have changed its protection meanwhile (committing
+	// part of a reservation). Replace the pages with the protection they have now; if it is no longer the same
+	// for the whole range, remap it piece by piece. A change after this point is still not noticed.
+	dtape_memory_region_info_t now;
+	if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, start_memaddr, &now) ||
+			now.start_address > start_memaddr ||
+			now.start_address + now.page_count * sysconf(_SC_PAGESIZE) < end_memaddr) {
+		kr = mach_vm_remap_shared_pieces(target_map, address, mask, flags, src_map,
+			start_memaddr, end_memaddr, memory_address - start_memaddr, cur_protection, max_protection);
+		goto out;
+	}
+	if (now.protection != region_info.protection) {
+		prot = dtape_linux_protection(dtape_prot_from_region(now.protection));
+		vm_prot = dtape_prot_from_region(now.protection);
 	}
 
 	if (dtape_hooks->task_map_file(src_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, start_memaddr, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != start_memaddr) {

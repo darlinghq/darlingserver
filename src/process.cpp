@@ -451,6 +451,30 @@ bool DarlingServer::Process::readMemory(uintptr_t remoteAddress, void* localBuff
 	return _readOrWriteMemory(false, remoteAddress, localBuffer, length, errorCode);
 };
 
+bool DarlingServer::Process::readProtectedMemory(uintptr_t remoteAddress, void* localBuffer, size_t length) const {
+	// process_vm_readv() respects the page protection; /proc/<pid>/mem, like a debugger's access, does not
+	if (isDead()) {
+		return false;
+	}
+	int fd = open(("/proc/" + std::to_string(id()) + "/mem").c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	size_t done = 0;
+	while (done < length) {
+		ssize_t count = pread(fd, static_cast<char*>(localBuffer) + done, length - done, static_cast<off_t>(remoteAddress + done));
+		if (count < 0 && errno == EINTR) {
+			continue;
+		}
+		if (count <= 0) {
+			break;
+		}
+		done += count;
+	}
+	close(fd);
+	return done == length;
+};
+
 bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode) const {
 	// the const_cast is safe; when writing to a process' memory, localBuffer is not modified
 	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
