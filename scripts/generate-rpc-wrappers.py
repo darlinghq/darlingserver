@@ -140,6 +140,19 @@ calls = [
 		('stopped', 'bool'),
 	]),
 
+	# For the caller's wait4/waitid: a child (`target`, or -1 for any child of the caller with a pid above `after`)
+	# with a stop at start-up (`flags` 1) or a resume from it (`flags` 2) not reported yet; `flags` 4 marks it as
+	# reported. `pid` is 0 if there is none; `pending` says whether such an event may still come from a child.
+	('start_stop_wait', [
+		('target', 'int32_t'),
+		('after', 'int32_t'),
+		('flags', 'uint32_t'),
+	], [
+		('pid', 'int32_t'),
+		('event', 'int32_t'),
+		('pending', 'bool'),
+	]),
+
 	('get_tracer', [], [
 		('tracer', 'int32_t'),
 	]),

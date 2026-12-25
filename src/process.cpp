@@ -327,7 +327,38 @@ bool DarlingServer::Process::stoppedAtStart() const {
 
 void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
 	std::unique_lock lock(_rwlock);
+	if (stoppedAtStart && !_stoppedAtStart) {
+		_stopAtStartUnreported = true;
+		_continuedFromStartUnreported = false;
+	} else if (!stoppedAtStart && _stoppedAtStart) {
+		_stopAtStartUnreported = false;
+		_continuedFromStartUnreported = true;
+	}
 	_stoppedAtStart = stoppedAtStart;
+};
+
+DarlingServer::Process::StartStopEvent DarlingServer::Process::startStopEvent(bool stopped, bool continued, bool consume) {
+	std::unique_lock lock(_rwlock);
+	if (stopped && _stoppedAtStart && _stopAtStartUnreported) {
+		if (consume)
+			_stopAtStartUnreported = false;
+		return StartStopEvent::Stopped;
+	}
+	if (continued && _continuedFromStartUnreported) {
+		if (consume)
+			_continuedFromStartUnreported = false;
+		return StartStopEvent::Continued;
+	}
+	return StartStopEvent::None;
+};
+
+bool DarlingServer::Process::startStopPending(bool stopped, bool continued) const {
+	std::shared_lock lock(_rwlock);
+	if (stopped && _startSuspended)
+		return true;
+	if (continued && _stoppedAtStart)
+		return true;
+	return false;
 };
 
 bool DarlingServer::Process::datalessMaterialization() const {

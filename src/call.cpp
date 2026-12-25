@@ -50,6 +50,7 @@
 #include <kern/cs_blobs.h>
 #include <limits.h>
 #include <endian.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -1033,6 +1034,61 @@ void DarlingServer::Call::StoppedAtStart::processCall() {
 	}
 
 	_sendReply(code, stopped);
+};
+
+void DarlingServer::Call::StartStopWait::processCall() {
+	int code = 0;
+	int32_t pid = 0;
+	int32_t event = 0;
+	bool pending = false;
+	const bool stopped = _body.flags & 1;
+	const bool continued = _body.flags & 2;
+	const bool consume = _body.flags & 4;
+	std::shared_ptr<Process> caller = nullptr;
+
+	if (auto thread = _thread.lock()) {
+		caller = thread->process();
+	}
+
+	if (!caller) {
+		code = -ESRCH;
+	} else if (_body.target > 0) {
+		auto maybeTarget = processRegistry().lookupEntryByNSID(_body.target);
+		if (maybeTarget && (*maybeTarget)->parentProcess() == caller) {
+			auto found = (*maybeTarget)->startStopEvent(stopped, continued, consume);
+			if (found != Process::StartStopEvent::None) {
+				pid = _body.target;
+				event = static_cast<int32_t>(found);
+			}
+			pending = (*maybeTarget)->startStopPending(stopped, continued);
+		}
+	} else {
+		// the caller's children in pid order, so that `after` can walk through them
+		std::vector<std::shared_ptr<Process>> children;
+		for (auto& process: processRegistry().copyEntries()) {
+			if (process->parentProcess() == caller) {
+				children.push_back(process);
+			}
+		}
+		std::sort(children.begin(), children.end(), [](const auto& a, const auto& b) {
+			return a->nsid() < b->nsid();
+		});
+		for (auto& child: children) {
+			if (child->startStopPending(stopped, continued)) {
+				pending = true;
+			}
+			if (pid != 0 || static_cast<int32_t>(child->nsid()) <= _body.after) {
+				continue;
+			}
+			auto found = child->startStopEvent(stopped, continued, consume);
+			if (found != Process::StartStopEvent::None) {
+				pid = child->nsid();
+				event = static_cast<int32_t>(found);
+			}
+		}
+	}
+
+	_sendReply(code, pid, event, pending);
 };
 
 void DarlingServer::Call::DatalessMaterialization::processCall() {
