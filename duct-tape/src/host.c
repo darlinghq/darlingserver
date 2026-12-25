@@ -6,6 +6,7 @@
 #include <libsimple/lock.h>
 
 #include <darlingserver/duct-tape/processor.h>
+#include <darlingserver/duct-tape/task.h>
 
 // Linux sysinfo (from the sysinfo man page)
 struct sysinfo {
@@ -171,7 +172,24 @@ static void cache_x86_cpu_subtype(void* context) {
 };
 #endif
 
+// QUIRK: the CPU type and subtype of the host are those of the architecture the asking program runs as, not of the
+// machine: a translated program sees a machine of its own architecture. Not documented. Evidence: black-box
+// observation on macOS 27.3 on Apple silicon (tier 2), where host_info() and the hw.cputype and hw.cpusubtype sysctls
+// answer ARM64/ARM64E to an arm64 program and X86/486 to an x86_64 one.
+// Test: tests/src/host_info_cpu_subtype.c in Darling
+static bool caller_is_translated_arm64(void) {
+#if __x86_64__ || __i386__
+	task_t task = current_task();
+	return task != TASK_NULL && dtape_task_for_xnu_task(task)->architecture == dserver_rpc_architecture_arm64;
+#else
+	return false;
+#endif
+};
+
 cpu_type_t dtape_host_cpu_type(void) {
+	if (caller_is_translated_arm64()) {
+		return CPU_TYPE_ARM64;
+	}
 #if __x86_64__ || __i386__
 	// without the 64-bit ABI bit, for 32-bit and 64-bit callers alike, as XNU
 	return CPU_TYPE_X86;
@@ -183,6 +201,9 @@ cpu_type_t dtape_host_cpu_type(void) {
 };
 
 cpu_subtype_t dtape_host_cpu_subtype(void) {
+	if (caller_is_translated_arm64()) {
+		return CPU_SUBTYPE_ARM64E;
+	}
 #if __x86_64__ || __i386__
 	static libsimple_once_t once_token = LIBSIMPLE_ONCE_INITIALIZER;
 	static cpu_subtype_t cached_subtype;
