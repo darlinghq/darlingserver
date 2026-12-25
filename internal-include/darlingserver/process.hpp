@@ -309,6 +309,7 @@ namespace DarlingServer {
 
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
+		bool readProtectedMemory(uintptr_t remoteAddress, void* localBuffer, size_t length) const;
 
 		/**
 		 * Handles a check-in from this process's image. `isFork` is set by a new child after fork();

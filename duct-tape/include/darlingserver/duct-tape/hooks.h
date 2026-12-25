@@ -61,6 +61,8 @@ typedef bool (*dtape_hook_current_thread_take_s2c_interrupted_f)(void);
 typedef uintptr_t (*dtape_hook_current_thread_take_stale_mapping_f)(size_t length);
 
 typedef bool (*dtape_hook_task_read_memory_f)(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length);
+// reads memory whatever its protection is (vm_remap() shares pages that the task itself cannot read)
+typedef bool (*dtape_hook_task_read_protected_memory_f)(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length);
 typedef bool (*dtape_hook_task_write_memory_f)(void* task_context, uintptr_t remote_address, const void* local_buffer, size_t length);
 typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool retain);
 typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
@@ -150,6 +152,7 @@ typedef struct dtape_hooks {
 
 	dtape_hook_task_read_memory_f task_read_memory;
 	dtape_hook_task_write_memory_f task_write_memory;
+	dtape_hook_task_read_protected_memory_f task_read_protected_memory;
 	dtape_hook_task_lookup_f task_lookup;
 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
 	dtape_hook_task_list_f task_list;
