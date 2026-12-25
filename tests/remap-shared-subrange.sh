@@ -403,6 +403,21 @@ int main(void) {
     CHECK(munmap(racing, 2 * ps) == 0);
     puts("PASS: a protection change while the pieces are collected makes them be collected again");
 
+    /* The same while a range with one protection is being copied. */
+    /* at an address no earlier case used: the stand-ins do not drop records of unmapped ranges */
+    char* uniform = mmap((void*)0x200000000000, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(uniform != MAP_FAILED);
+    memset(uniform, 'u', 2 * ps);
+    change_on_read = uniform + ps;
+    mach_vm_offset_t split;
+    CHECK(remap(&map, &split, 2 * ps, (uintptr_t)uniform) == KERN_SUCCESS);
+    CHECK(hook_region_info(NULL, (uintptr_t)uniform + ps, &region) && region.protection == VM_PROT_READ);
+    CHECK(hook_region_info(NULL, split + ps, &region) && region.protection == VM_PROT_READ);
+    CHECK(uniform[ps] == 'u' && ((char*)split)[ps] == 'u');
+    CHECK(munmap((void*)split, 2 * ps) == 0);
+    CHECK(munmap(uniform, 2 * ps) == 0);
+    puts("PASS: a protection change while a range is copied is kept");
+
     CHECK(munmap((void*)alias, 2 * ps) == 0);
     CHECK(munmap(grown, ps) == 0);
     CHECK(munmap((void*)first, ps) == 0);

@@ -25,3 +25,5 @@ tests/remap-shared-subrange.sh <rev>    # memory.c at <rev>
   remapped. The pages keep their protection and contents and are shared.
 - A protection change while the pieces are being collected makes them be collected
   again with the new protection.
+- A protection change while a range with a single protection is copied is kept in
+  both views.

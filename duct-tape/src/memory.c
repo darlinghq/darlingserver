@@ -2438,6 +2438,22 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 		goto out;
 	}
 
+	// Reading a large range takes a while, and the task may have changed its protection meanwhile (committing
+	// part of a reservation). Replace the pages with the protection they have now; if it is no longer the same
+	// for the whole range, remap it piece by piece. A change after this point is still not noticed.
+	dtape_memory_region_info_t now;
+	if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, start_memaddr, &now) ||
+			now.start_address > start_memaddr ||
+			now.start_address + now.page_count * sysconf(_SC_PAGESIZE) < end_memaddr) {
+		kr = mach_vm_remap_shared_pieces(target_map, address, mask, flags, src_map,
+			start_memaddr, end_memaddr, memory_address - start_memaddr, cur_protection, max_protection);
+		goto out;
+	}
+	if (now.protection != region_info.protection) {
+		prot = dtape_linux_protection(dtape_prot_from_region(now.protection));
+		vm_prot = dtape_prot_from_region(now.protection);
+	}
+
 	if (dtape_hooks->task_map_file(src_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, start_memaddr, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != start_memaddr) {
 		kr = KERN_FAILURE;
 		goto out;
