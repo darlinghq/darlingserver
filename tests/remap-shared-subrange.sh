@@ -22,6 +22,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat >"$work/harness.c" <<'C'
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -183,11 +184,20 @@ static uintptr_t hook_map_file(void* ctx, int fd, uint64_t page_count, int prot,
 static int hook_free_pages(void* ctx, uintptr_t address, size_t count) {
     return munmap((void*)address, count * page_size());
 }
+static bool hook_read_protected(void* ctx, uintptr_t address, void* to, size_t length) {
+    (void)ctx;
+    int fd = open("/proc/self/mem", O_RDONLY);
+    CHECK(fd >= 0);
+    bool done = pread(fd, to, length, address) == (ssize_t)length;
+    close(fd);
+    return done;
+}
 static struct {
+    bool (*task_read_protected_memory)(void*, uintptr_t, void*, size_t);
     bool (*task_get_memory_region_info)(void*, uintptr_t, dtape_memory_region_info_t*);
     uintptr_t (*task_map_file)(void*, int, uint64_t, int, uintptr_t, uint64_t, dtape_memory_flags_t);
     int (*task_free_pages)(void*, uintptr_t, size_t);
-} hooks = { hook_region_info, hook_map_file, hook_free_pages }, *dtape_hooks = &hooks;
+} hooks = { hook_read_protected, hook_region_info, hook_map_file, hook_free_pages }, *dtape_hooks = &hooks;
 static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_t* desc,
         size_t count, int prot, uintptr_t addr, uint64_t offset, dtape_memory_flags_t flags) {
     return hook_map_file(map->dtape_task->context, desc->memfd, count, prot, addr, offset, flags);
@@ -220,6 +230,7 @@ static kern_return_t mach_vm_map_external(vm_map_t map, mach_vm_offset_t* addres
 }
 static vm_prot_t dtape_prot_from_region(int prot) { return prot; }
 static int dtape_linux_protection(vm_prot_t prot) { return prot; }
+#define kernel_map ((vm_map_t)NULL)
 static kern_return_t copyinmap(vm_map_t map, uintptr_t from, void* to, size_t length) {
     (void)map;
     memcpy(to, (void*)from, length);
@@ -350,6 +361,26 @@ int main(void) {
         &map, (uintptr_t)grown, &cur, &max, VM_INHERIT_DEFAULT) == KERN_INVALID_ADDRESS);
     CHECK(unchanged == alias && alias_bytes[0] == 'd' && alias_bytes[ps] == 'f');
     puts("PASS: a hole in the source leaves a fixed destination intact");
+
+    /* A reservation that is only partly committed: pages the task cannot read are remapped like the
+       others, keep their protection and contents, and stay shared once they are made accessible. */
+    for (int committed = 0; committed <= 1; ++committed) {
+        char* partial = mmap(NULL, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(partial != MAP_FAILED);
+        memset(partial, 'p', 2 * ps);
+        CHECK(mprotect(partial + committed * ps, (2 - committed) * ps, PROT_NONE) == 0);
+        mach_vm_offset_t view;
+        CHECK(remap(&map, &view, 2 * ps, (uintptr_t)partial) == KERN_SUCCESS);
+        CHECK(hook_region_info(NULL, view + ps, &region) && region.protection == 0);
+        CHECK(mprotect(partial, 2 * ps, PROT_READ | PROT_WRITE) == 0);
+        CHECK(mprotect((void*)view, 2 * ps, PROT_READ | PROT_WRITE) == 0);
+        CHECK(partial[ps] == 'p' && ((char*)view)[ps] == 'p');
+        ((char*)view)[ps] = 'q';
+        CHECK(partial[ps] == 'q');
+        CHECK(munmap((void*)view, 2 * ps) == 0);
+        CHECK(munmap(partial, 2 * ps) == 0);
+    }
+    puts("PASS: pages without read access are remapped with their contents");
 
     CHECK(munmap((void*)alias, 2 * ps) == 0);
     CHECK(munmap(grown, ps) == 0);

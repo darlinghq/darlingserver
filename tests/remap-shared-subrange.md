@@ -21,3 +21,5 @@ tests/remap-shared-subrange.sh <rev>    # memory.c at <rev>
   reservation, preserve the source, and leave the destination result untouched.
 - A one-page shared remap with an alignment mask larger than a page must
   satisfy the mask and retain write sharing.
+- A range with inaccessible pages (all of it, or the part not yet committed) can be
+  remapped. The pages keep their protection and contents and are shared.

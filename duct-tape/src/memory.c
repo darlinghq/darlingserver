@@ -2159,6 +2159,15 @@ static void dtape_remap_pieces_destroy(dtape_remap_piece_t* piece) {
 	}
 };
 
+// The contents of memory that is about to be replaced by a shared mapping. Pages without read access
+// (PROT_NONE reservations, execute-only code) have contents too, and can be remapped like any other.
+static kern_return_t dtape_remap_read(vm_map_t map, uintptr_t address, void* buffer, size_t length, const dtape_memory_region_info_t* region) {
+	if (map != kernel_map && !(region->protection & dtape_memory_protection_read)) {
+		return dtape_hooks->task_read_protected_memory(map->dtape_task->context, address, buffer, length) ? KERN_SUCCESS : KERN_FAILURE;
+	}
+	return copyinmap(map, address, buffer, length);
+};
+
 static kern_return_t dtape_remap_prepare_piece(vm_map_t map, dtape_remap_piece_t* piece, size_t page_size) {
 	uint64_t offset = 0;
 	dtape_map_shared_descriptor_t* descriptor =
@@ -2173,7 +2182,7 @@ static kern_return_t dtape_remap_prepare_piece(vm_map_t map, dtape_remap_piece_t
 		descriptor = dtape_memory_entry_descriptor_create(piece->size, &staging);
 		if (!descriptor)
 			return KERN_RESOURCE_SHORTAGE;
-		kr = copyinmap(map, piece->address, staging, piece->size);
+		kr = dtape_remap_read(map, piece->address, staging, piece->size, &piece->region);
 		munmap(staging, piece->size);
 		if (kr == KERN_SUCCESS) {
 			piece->source = dtape_map_shared_entry_create(piece->address, piece->size, 0, descriptor);
@@ -2407,7 +2416,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 	//        even if we refactor this code to perform the memfd creation and setup within the source process,
 	//        there would still be a race since we can't actually prevent other threads from accessing that memory.
 
-	kr = copyinmap(src_map, start_memaddr, mapped_addr, map_size);
+	kr = dtape_remap_read(src_map, start_memaddr, mapped_addr, map_size, &region_info);
 	if (kr != KERN_SUCCESS) {
 		goto out;
 	}
