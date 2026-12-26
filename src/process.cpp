@@ -599,12 +599,9 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			mainThread->_s2cCallInFlight = false;
 			mainThread->_s2cSendFailed = false;
 			mainThread->_s2cSendFailedErrno = 0;
-			mainThread->_s2cStaleReplyPending = false;
-			mainThread->_s2cStaleReplyUsedInterrupt = false;
+			mainThread->_s2cStaleCalls.clear();
 			mainThread->_s2cInterruptAbandoned = 0;
 			mainThread->_s2cInterruptEntered = false;
-			mainThread->_s2cStaleMappingLength = 0;
-			mainThread->_s2cStaleMappingReusable = false;
 			mainThread->_s2cStaleMappings.clear();
 			mainThread->_s2cReusableStaleMappings.clear();
 		}

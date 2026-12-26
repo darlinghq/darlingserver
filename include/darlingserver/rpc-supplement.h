@@ -331,6 +331,9 @@ typedef enum dserver_s2c_msgnum dserver_s2c_msgnum_t;
 typedef struct dserver_s2c_callhdr {
 	int call_number;
 	dserver_s2c_msgnum_t s2c_number;
+	// names this call to this thread; the client copies it to the reply. A signal can interrupt the client while it
+	// performs a call, and the handler may then have to answer newer calls first (or never return).
+	uint32_t sequence;
 } dserver_s2c_callhdr_t;
 
 typedef struct dserver_s2c_replyhdr {
@@ -339,6 +342,7 @@ typedef struct dserver_s2c_replyhdr {
 	int tid;
 	int architecture;
 	dserver_s2c_msgnum_t s2c_number;
+	uint32_t sequence;
 } dserver_s2c_replyhdr_t;
 
 typedef struct dserver_s2c_call_mmap {

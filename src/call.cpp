@@ -188,29 +188,24 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if (header->number == dserver_callnum_s2c) {
 		// this is an S2C reply
 
-		bool stale = false;
-		bool staleUsedInterrupt = false;
-		size_t staleMappingLength = 0;
-		bool staleMappingReusable = false;
+		std::optional<Thread::S2CStaleCall> stale = std::nullopt;
 		bool accepted = false;
 
-		{
+		if (requestMessage.data().size() >= sizeof(dserver_s2c_replyhdr_t)) {
+			const uint32_t sequence = reinterpret_cast<const dserver_s2c_replyhdr_t*>(requestMessage.data().data())->sequence;
 			std::unique_lock lock(thread->_rwlock);
 
-			if (thread->_s2cStaleReplyPending) {
-				// no new call is sent while an abandoned one is unanswered, so this is the reply to the call
-				// whose wait was interrupted; nobody is waiting for it any more
-				stale = true;
-				staleUsedInterrupt = thread->_s2cStaleReplyUsedInterrupt;
-				staleMappingLength = thread->_s2cStaleMappingLength;
-				staleMappingReusable = thread->_s2cStaleMappingReusable;
-				thread->_s2cStaleReplyPending = false;
-				thread->_s2cStaleReplyUsedInterrupt = false;
-				thread->_s2cStaleMappingLength = 0;
-				thread->_s2cStaleMappingReusable = false;
-			} else if (thread->_s2cCallInFlight && !thread->_s2cReply) {
+			if (thread->_s2cCallInFlight && !thread->_s2cReply && sequence == thread->_s2cSequence) {
 				thread->_s2cReply = std::move(requestMessage);
 				accepted = true;
+			} else {
+				// a call whose wait was interrupted; nobody is waiting for its reply any more
+				auto& calls = thread->_s2cStaleCalls;
+				auto it = std::find_if(calls.begin(), calls.end(), [&](const auto& call) { return call.sequence == sequence; });
+				if (it != calls.end()) {
+					stale = *it;
+					calls.erase(it);
+				}
 			}
 		}
 
@@ -218,11 +213,11 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			dtape_semaphore_up(thread->_s2cReplySempahore);
 		} else if (stale) {
 			callLog.debug() << "Discarding reply to an abandoned S2C call" << callLog.endLog;
-			if (staleMappingLength > 0) {
+			if (stale->mappingLength > 0) {
 				// nobody will use the memory the abandoned mmap call mapped; it is unmapped before the next S2C call
-				thread->_s2cNoteStaleMapping(requestMessage, staleMappingLength, staleMappingReusable);
+				thread->_s2cNoteStaleMapping(requestMessage, stale->mappingLength, stale->mappingReusable);
 			}
-			if (staleUsedInterrupt) {
+			if (stale->usedInterrupt) {
 				// the client's S2C interrupt handler is waiting for us to let it go
 				dtape_semaphore_up(thread->_s2cInterruptExitSemaphore);
 			}
