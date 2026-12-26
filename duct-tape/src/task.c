@@ -345,6 +345,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->category_role = TASK_UNSPECIFIED;
 	task->sq_region = NULL;
 	task->guard_violations_logged = 0;
+	task->lost_receive_logged = false;
 	libsimple_lock_init(&task->debug_state_lock);
 	task->debug_state_set = false;
 	memset(task->debug_state, 0, sizeof(task->debug_state));
@@ -586,6 +587,7 @@ void dtape_task_destroy(dtape_task_t* task) {
 	bank_task_destroy(&task->xnu_task);
 	ledger_dereference(task->xnu_task.ledger);
 
+	dtape_map_forget_abandoned_receives(task->xnu_task.map);
 	dtape_vm_map_destroy(task->xnu_task.map);
 
 	is_release(task->xnu_task.itk_space);

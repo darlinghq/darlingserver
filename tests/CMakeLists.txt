@@ -29,6 +29,9 @@ endforeach()
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
+dserver_host_test(abandoned_receives SOURCES ${host}/abandoned_receives_test.c ${gen}/abandoned_receives.inc)
+target_include_directories(dserver_abandoned_receives_test PRIVATE ${gen})
+
 dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)
 if (DSERVER_ASAN OR DSERVER_UBSAN)
 	target_compile_options(dserver_stack_pool_test PRIVATE -fsanitize=${dserver_sanitizers})
@@ -83,6 +86,16 @@ add_custom_command(
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/arg_parse.inc
 		${host}/extract-static.sh ${root}/src/darlingserver.cpp parseNumericArgument parseIdArgument dropIdsMatch dropTookEffect
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/abandoned_receives.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/abandoned_receives.inc
+		${host}/extract-static.sh ${root}/duct-tape/xnu/osfmk/ipc/mach_msg.c
+		dtape_abandon_held_receive dtape_map_forget_abandoned_receives dtape_destroy_abandoned_receives
+		dtape_hold_receive dtape_take_held_receive
+	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/xnu/osfmk/ipc/mach_msg.c
 	VERBATIM
 )
 add_custom_command(

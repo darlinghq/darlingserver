@@ -1457,8 +1457,8 @@ DSERVER_RPC_WIRE_BEGIN
 
 public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
 public_header.write("enum dserver_callnum {\n")
-# "52ccall" -> "s2c call"
-public_header.write("\tdserver_callnum_s2c = 0x52cca11,\n")
+# DSERVER_S2C_CALL_NUMBER (rpc-supplement.h)
+public_header.write("\tdserver_callnum_s2c = 0x52cca12,\n")
 public_header.write("\tdserver_callnum_push_reply = 0xbadca11,\n")
 public_header.write("\tdserver_callnum_invalid = 0,\n")
 idx = 1

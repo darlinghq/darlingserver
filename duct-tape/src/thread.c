@@ -133,9 +133,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->receive_restart_allowed = false;
 	thread->client_frees_ool = false;
 	thread->ool_copied_in = false;
-	thread->pending_receive_kmsg = NULL;
-	thread->pending_receive_object = NULL;
-	thread->pending_receive_seqno = 0;
+	thread->held_receives = NULL;
 	thread->bank_cpu_sample_valid = false;
 	thread->sq_local_wait = false;
 	thread->sq_local_wait_result = false;
@@ -212,7 +210,7 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 
 	dtape_psynch_thread_destroy(thread);
 	dtape_thread_release_kept_descriptor(thread);
-	dtape_thread_abandon_pending_receive(thread);
+	dtape_thread_abandon_held_receives(thread);
 	dtape_work_interval_thread_dispose(&thread->xnu_thread);
 
 	// this next section uses code adapted from XNU's thread_deallocate_complete() in osfmk/kern/thread.c

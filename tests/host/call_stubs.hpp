@@ -4,6 +4,7 @@
 #pragma once
 #include <darlingserver/utility.hpp>
 #include <darlingserver/rpc-ring.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -45,6 +46,7 @@ typedef struct { dserver_rpc_callhdr_t header; struct {
 	uint32_t exception_trapno, exception_err;
 	bool has_exception_state;
 } body; } dserver_rpc_call_sigprocess_t;
+typedef struct { dserver_rpc_callhdr_t header; uint32_t s2c_number; uint32_t sequence; } dserver_s2c_replyhdr_t;
 typedef struct { dserver_rpc_callhdr_t header; uint64_t reply; uint64_t reply_size; } dserver_rpc_call_push_reply_t;
 
 static const char* dserver_callnum_to_string(uint32_t) { return "call"; }
@@ -138,8 +140,9 @@ namespace DarlingServer {
 		std::deque<Message> _pendingSavedReplies;
 		void* _s2cReplySempahore = nullptr;
 		bool _s2cCallInFlight = false;
-		bool _s2cStaleReplyPending = false;
-		bool _s2cStaleReplyUsedInterrupt = false;
+		uint32_t _s2cSequence = 0;
+		struct S2CStaleCall { uint32_t sequence; bool usedInterrupt; size_t mappingLength; bool mappingReusable; };
+		std::vector<S2CStaleCall> _s2cStaleCalls;
 		size_t _s2cInterruptAbandoned = 0;
 		bool _s2cInterruptEntered = false;
 		void* _s2cInterruptEnterSemaphore = nullptr;
@@ -158,8 +161,6 @@ namespace DarlingServer {
 			if (rejectPendingCall) throw std::runtime_error("a call is already pending");
 			_pendingCall = c;
 		}
-		size_t _s2cStaleMappingLength = 0;
-		bool _s2cStaleMappingReusable = false;
 		void _s2cNoteStaleMapping(const Message&, size_t, bool) {}
 		static void kernelAsync(std::function<void()>) {}
 	};
