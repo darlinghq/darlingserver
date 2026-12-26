@@ -18,7 +18,7 @@ trap 'rm -rf "$work"' EXIT
 python3 -I "$root/scripts/generate-rpc-wrappers.py" \
 	"$work/include/darlingserver/rpc.h" "$work/internal-include/darlingserver/rpc.internal.h" \
 	"$work/src/rpc.c" '"rpc_hooks.h"'
-${CC:-cc} -std=gnu11 -g -O0 -w $san \
+${CC:-cc} -std=gnu11 -g -O0 -w -Werror=int-conversion $san \
 	-I"$work/include" -I"$work/internal-include" -I"$root/include" -I"$here/host" \
 	-DRPC_GENERATED_SOURCE="\"$work/src/rpc.c\"" \
 	-o "$work/t" "$here/host/rpc_reply_fd_test.c"

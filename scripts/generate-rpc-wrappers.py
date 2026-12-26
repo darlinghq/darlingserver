@@ -190,11 +190,11 @@ calls = [
 		('linux_signal_number', 'int32_t'),
 		('sender_pid', 'int32_t'),
 		('code', 'int32_t'),
-		('signal_address', 'uint64_t'),
+		('signal_address', 'void*', 'uint64_t'),
 
 		# these are in/out pointers
-		('thread_state', 'uint64_t'),
-		('float_state', 'uint64_t'),
+		('thread_state', 'void*', 'uint64_t'),
+		('float_state', 'void*', 'uint64_t'),
 
 		# the hardware exception state of the signal frame (x86: trap number, error code and cr2), which
 		# thread_get_state() reports. callers from before these fields were added send a shorter call,
@@ -255,8 +255,8 @@ calls = [
 
 	('thread_suspended', [
 		# these are in/out pointers
-		('thread_state', 'uint64_t'),
-		('float_state', 'uint64_t'),
+		('thread_state', 'void*', 'uint64_t'),
+		('float_state', 'void*', 'uint64_t'),
 	], []),
 
 	('s2c_perform', [], []),

@@ -369,7 +369,7 @@ dserver_host_test(rpc_reply_fd SOURCES ${host}/rpc_reply_fd_test.c ${gen}/rpc/sr
 # rpc.c is included by the test rather than compiled on its own
 set_source_files_properties(${gen}/rpc/src/rpc.c PROPERTIES HEADER_FILE_ONLY TRUE)
 target_include_directories(dserver_rpc_reply_fd_test BEFORE PRIVATE ${gen}/rpc/include ${gen}/rpc/internal-include ${host})
-target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w)
+target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w -Werror=int-conversion)
 target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")
 
 dserver_host_test(rpc_ring SOURCES ${host}/rpc_ring_test.c ${root}/rpc/rpc-ring-memory.c)
