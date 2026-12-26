@@ -23,18 +23,28 @@ static int create_interval(user_addr_t address, uint64_t length)
 
 	uint32_t flags = params.wicp_create_flags;
 	uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
-	/* Restricted workloads require the process's work-interval entitlement. */
-	if (!(flags & WORK_INTERVAL_FLAG_UNRESTRICTED)) {
+	/*
+	 * CA_CLIENT needs no entitlement and takes no UNRESTRICTED. Every other type is
+	 * restricted unless created UNRESTRICTED. Observed on macOS 26.7.3 (x86_64) and
+	 * 27.3 (arm64) from a process without the work-interval entitlement.
+	 */
+	if (type == WORK_INTERVAL_TYPE_CA_CLIENT) {
+		if (flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
+			return EINVAL;
+		}
+	} else if (!(flags & WORK_INTERVAL_FLAG_UNRESTRICTED)) {
+		/* Restricted workloads require the process's work-interval entitlement. */
 		return EPERM;
-	}
-	if ((type == WORK_INTERVAL_TYPE_DEFAULT && !(flags & WORK_INTERVAL_FLAG_GROUP)) ||
-	    (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_CA_CLIENT &&
-	     type != WORK_INTERVAL_TYPE_COREAUDIO)) {
+	} else if ((type == WORK_INTERVAL_TYPE_DEFAULT && !(flags & WORK_INTERVAL_FLAG_GROUP)) ||
+	           (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_COREAUDIO)) {
 		return EINVAL;
 	}
-	if (flags & (WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN | WORK_INTERVAL_FLAG_ENABLE_DEFERRED_FINISH)) {
-		return ENOTSUP;
-	}
+	/*
+	 * The auto join and deferred finish flags are kept in the interval's flags and
+	 * do nothing: this scheduler has no auto join. macOS 26.7.3 on x86_64 accepts
+	 * them on CA_CLIENT and grouped intervals; on arm64 only grouped CoreAudio
+	 * intervals take them. The more permissive answer is given.
+	 */
 
 	struct kern_work_interval_create_args create = { .wica_create_flags = flags };
 	thread_t thread = current_thread();

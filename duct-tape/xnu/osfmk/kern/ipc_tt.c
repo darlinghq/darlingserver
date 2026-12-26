@@ -1604,7 +1604,12 @@ thread_set_special_port(
 		return KERN_INVALID_ARGUMENT;
 	}
 
+#ifdef __DARLING__
+	// only an immovable send right, as xnu-12377 (see task_set_special_port())
+	if (IP_VALID(port) && port->ip_immovable_send) {
+#else
 	if (IP_VALID(port) && (port->ip_immovable_receive || port->ip_immovable_send)) {
+#endif
 		return KERN_INVALID_RIGHT;
 	}
 
