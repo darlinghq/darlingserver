@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 Lubos Dolezel */
 #include <darlingserver/kernel-control.hpp>
 #include <darlingserver/network-authority.hpp>
+#include <darlingserver/netsrc.hpp>
 #include <darlingserver/server.hpp>
 
 #include <arpa/inet.h>
@@ -227,6 +228,8 @@ namespace {
         std::optional<Channel> channel;
         uint32_t unit = 0;
         bool closed = false;
+        // Connected to the source-address control rather than a tunnel.
+        bool netSource = false;
     };
 
     std::mutex registryLock;
@@ -292,6 +295,14 @@ namespace {
         std::lock_guard guard(connection->lock);
         if (connection->closed)
             return;
+        if (connection->netSource) {
+            bool open = !(events & (Monitor::Event::Error | Monitor::Event::HangUp));
+            if (!!(events & Monitor::Event::Readable))
+                open = DarlingServer::NetSource::serve(ready->fd()->fd()) && open;
+            if (!open)
+                closeConnection(*connection);
+            return;
+        }
         auto& link = connection->link;
         auto endpoint = connection->channel ? connection->channel->peer : connection->socketMonitor;
         if (link && endpoint && ready == endpoint && !!(events & Monitor::Event::HangUp)) {
@@ -420,6 +431,24 @@ int DarlingServer::KernelControl::attachUtun(int client, FD tunnel, uint32_t& un
     }
     connection->link = std::move(link);
     connection->unit = unit;
+    return 0;
+}
+
+int DarlingServer::KernelControl::attachNetSource(int client) {
+    auto connection = lookup(client);
+    if (!connection)
+        return -ENOTTY;
+    std::lock_guard guard(connection->lock);
+    if (connection->closed)
+        return -ENOTCONN;
+    if (connection->link || connection->netSource)
+        return -EISCONN;
+    try {
+        connection->socketMonitor->setEvents(Monitor::Event::Readable | Monitor::Event::HangUp);
+    } catch (const std::system_error& error) {
+        return -error.code().value();
+    }
+    connection->netSource = true;
     return 0;
 }
 

@@ -20,7 +20,9 @@
 // The perf events that stand for the x86 debug registers (src/hw-breakpoints.cpp): the event each kind of slot
 // becomes, and, where the host allows perf hardware breakpoint events, that an armed slot sends this thread a
 // SIGTRAP with si_code TRAP_PERF and the event's address, that re-arming an unchanged slot keeps its event, that a
-// cleared slot no longer fires, and that a slot can move while all four are in use.
+// cleared slot no longer fires, and that a slot can move while all four are in use. Where the host does not give
+// this user such events (kernel.perf_event_paranoid, a container's seccomp filter, no debug registers) the live
+// checks are skipped.
 #include <darlingserver/hw-breakpoints.hpp>
 
 #include <csignal>
@@ -28,6 +30,7 @@
 #include <cstdio>
 #include <linux/hw_breakpoint.h>
 #include <sys/syscall.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 static int failures;
@@ -42,6 +45,17 @@ static dtape_hw_breakpoint_t slot(dtape_hw_breakpoint_condition_t condition, uin
 	return s;
 }
 
+static bool userSigtrapEvent(const struct perf_event_attr& attr) {
+	using namespace DarlingServer::HardwareBreakpoints;
+#ifdef PERF_ATTR_SIZE_VER7
+	// headers that name the fields also check the bit numbers
+	if (!attr.sigtrap || !attr.remove_on_exec) {
+		return false;
+	}
+#endif
+	return (attrFlags(attr) & perfSigtrap) && (attrFlags(attr) & perfRemoveOnExec) && attr.exclude_kernel && attr.exclude_hv && attr.sample_period == 1;
+}
+
 static void test_describe() {
 	struct perf_event_attr attr;
 
@@ -54,8 +68,7 @@ static void test_describe() {
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 4, 0x1004), attr), "write, 4 bytes");
 	CHECK(attr.type == PERF_TYPE_BREAKPOINT && attr.bp_type == HW_BREAKPOINT_W && attr.bp_len == HW_BREAKPOINT_LEN_4 && attr.bp_addr == 0x1004,
 		"write, 4 bytes: type %u bp_type %u len %llu addr %llx", attr.type, attr.bp_type, (unsigned long long) attr.bp_len, (unsigned long long) attr.bp_addr);
-	CHECK(attr.sigtrap && attr.remove_on_exec && attr.exclude_kernel && attr.exclude_hv && attr.sample_period == 1,
-		"write: not a user-only synchronous SIGTRAP event");
+	CHECK(userSigtrapEvent(attr), "write: not a user-only synchronous SIGTRAP event");
 
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_read, 3, 0x2001), attr), "read, 3 bytes");
 	CHECK(attr.bp_type == HW_BREAKPOINT_R && attr.bp_len == HW_BREAKPOINT_LEN_3 && attr.bp_addr == 0x2001, "read, 3 bytes: bp_type %u len %llu addr %llx",
@@ -74,8 +87,7 @@ static void test_describe() {
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_write, 4, 0x1003), attr), "write, 4 bytes");
 	CHECK(attr.type == PERF_TYPE_BREAKPOINT && attr.bp_type == HW_BREAKPOINT_W && attr.bp_len == HW_BREAKPOINT_LEN_4 && attr.bp_addr == 0x1000,
 		"write, 4 bytes: type %u bp_type %u len %llu addr %llx", attr.type, attr.bp_type, (unsigned long long) attr.bp_len, (unsigned long long) attr.bp_addr);
-	CHECK(attr.sigtrap && attr.remove_on_exec && attr.exclude_kernel && attr.exclude_hv && attr.sample_period == 1,
-		"write: not a user-only synchronous SIGTRAP event");
+	CHECK(userSigtrapEvent(attr), "write: not a user-only synchronous SIGTRAP event");
 
 	CHECK(DarlingServer::HardwareBreakpoints::describe(slot(dtape_hw_breakpoint_read_write, 8, 0x2007), attr), "read/write, 8 bytes");
 	CHECK(attr.bp_type == HW_BREAKPOINT_RW && attr.bp_len == HW_BREAKPOINT_LEN_8 && attr.bp_addr == 0x2000, "read/write, 8 bytes: bp_type %u len %llu addr %llx",
@@ -97,6 +109,8 @@ static void test_describe() {
 
 	CHECK(DarlingServer::HardwareBreakpoints::explainFailure(EACCES).find("perf_event_paranoid") != std::string::npos,
 		"EACCES is not explained by perf_event_paranoid");
+	CHECK(DarlingServer::HardwareBreakpoints::explainFailure(EINVAL).find("Linux 5.13") != std::string::npos,
+		"EINVAL does not name the kernel the events need");
 }
 
 static volatile uint64_t watched[4] __attribute__((aligned(32)));
@@ -104,10 +118,21 @@ static volatile int hits;
 static volatile int last_code;
 static void* volatile last_address;
 
-static void on_trap(int, siginfo_t* info, void*) {
-	hits++;
+static void on_trap(int, siginfo_t* info, void* context) {
+	if (++hits > 32) {
+		static const char message[] = "FAIL: the same access traps again and again\n";
+		(void) !write(STDOUT_FILENO, message, sizeof(message) - 1);
+		_exit(1);
+	}
 	last_code = info->si_code;
 	last_address = info->si_addr;
+#if __aarch64__
+	// arm64 takes a watchpoint exception before the access, and the step the kernel would take over it is used up by
+	// this handler's first instruction: returning to the same instruction traps again, so skip it
+	static_cast<ucontext_t*>(context)->uc_mcontext.pc += 4;
+#else
+	(void) context;
+#endif
 }
 
 static void test_live() {
@@ -135,6 +160,11 @@ static void test_live() {
 
 	watched[1] = 1;
 	CHECK(hits == 1, "a write to the watched word: %d SIGTRAPs, want 1", hits);
+#if __aarch64__
+	CHECK(watched[1] == 0, "the store happened although the handler skipped it");
+#else
+	CHECK(watched[1] == 1, "x86 reports a data watchpoint after the access, but the store is missing");
+#endif
 	CHECK(last_code == 6 /* TRAP_PERF */, "si_code %d, want TRAP_PERF", last_code);
 	CHECK(last_address == (void*) &watched[1], "si_addr %p, want the event's address %p", last_address, (void*) &watched[1]);
 	(void) watched[1];
@@ -181,6 +211,8 @@ static void test_live() {
 }
 
 int main() {
+	// the SIGTRAP cap leaves through _exit(), which drops what stdio still holds
+	setvbuf(stdout, nullptr, _IOLBF, 0);
 	test_describe();
 	test_live();
 	if (failures == 0) {

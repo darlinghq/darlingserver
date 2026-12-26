@@ -16,6 +16,10 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 
+#ifndef TUNGETDEVNETNS
+	#define TUNGETDEVNETNS _IO('T', 227) // added after Linux 4.18; older kernel headers do not name it
+#endif
+
 namespace {
     using DarlingServer::FD;
 

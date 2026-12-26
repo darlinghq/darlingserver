@@ -34,6 +34,14 @@ saves the state, and, in separate cases, that a load and a save for a caller of
 the other architecture each make no copy and leave its sentinel-filled buffers
 byte for byte unchanged. On x86-64 it also runs the load and save with an ARM64
 task and caller, including a simulated state change between the two transfers.
+On every host it runs the same round trip for an x86_64 and an i386 task and
+caller (an x86 guest under FEX on an arm64 server keeps its own layouts in the
+saved state), and 1000 loads and saves for an architecture with no transfer,
+which must return ENOSYS and log at most once. On a host that is not x86 it also
+extracts the server's own x86 saved-state types and storage helpers
+(`dtape_thread_x86_state_set()`/`_get()`) and checks a round trip per flavor, the
+flavor numbers and sizes, and that a short count, the other width and an unknown
+flavor are refused.
 Each case prints `CASE: <name>` first, so a failure or
 ASan report is attributed to it.
 

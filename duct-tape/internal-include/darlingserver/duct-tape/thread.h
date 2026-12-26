@@ -40,6 +40,19 @@ typedef struct dtape_arm64_float_state {
 } dtape_arm64_float_state_t;
 #endif
 
+// The Mach x86 thread and FPU state layouts are guest ABI, even on an arm64 server.
+#if __x86_64__ || __i386__
+typedef x86_thread_state32_t dtape_x86_thread_state32_t;
+typedef x86_thread_state64_t dtape_x86_thread_state64_t;
+typedef x86_float_state32_t dtape_x86_float_state32_t;
+typedef x86_float_state64_t dtape_x86_float_state64_t;
+#else
+typedef struct { uint32_t r[16]; } dtape_x86_thread_state32_t;
+typedef struct { uint64_t r[21]; } dtape_x86_thread_state64_t;
+typedef struct { uint32_t r[131]; } dtape_x86_float_state32_t;
+typedef struct { uint32_t r[131]; } dtape_x86_float_state64_t;
+#endif
+
 typedef struct dtape_thread_user_state {
 	LIST_ENTRY(dtape_thread_user_state) link;
 
@@ -49,12 +62,26 @@ typedef struct dtape_thread_user_state {
 			x86_thread_state_t thread_state;
 			x86_float_state_t float_state;
 		};
+#else
+		struct {
+			union {
+				dtape_x86_thread_state32_t ts32;
+				dtape_x86_thread_state64_t ts64;
+			} x86_thread_state;
+			union {
+				dtape_x86_float_state32_t fs32;
+				dtape_x86_float_state64_t fs64;
+			} x86_float_state;
+		};
 #endif
 		struct {
 			dtape_arm64_thread_state_t arm_thread_state;
 			dtape_arm64_float_state_t arm_float_state;
 		};
 	};
+
+	// whether the arm64 thread state was set (an S2C interrupt's handler uploads none: it stays zero)
+	bool has_thread_state;
 
 	// the exception state of the signal frame, if the guest supplied it
 	bool has_exception_state;
@@ -166,6 +193,12 @@ struct dtape_thread {
 	// registers; the registers it enables are armed as perf events (thread_set_hw_breakpoints hook). All zero for a
 	// thread that has none armed.
 	arm_debug_state64_t arm_debug_state;
+
+	// MDSCR_EL1.SS: where the stepped instruction can go (arm64-step.c), armed as execute breakpoints while the thread
+	// runs user code (step_armed) and remembered until a trap at one of them reports the step
+	uint64_t step_targets[2];
+	unsigned step_target_count;
+	bool step_armed;
 #endif
 
 	struct thread xnu_thread;

@@ -7,6 +7,7 @@
 #include <darlingserver/duct-tape/psynch.h>
 #include <darlingserver/rpc-supplement.h>
 #include <darlingserver/duct-tape/memory.h>
+#include <darlingserver/duct-tape/arm64-step.h>
 
 #include <kern/thread.h>
 #include <kern/ipc_tt.h>
@@ -15,6 +16,7 @@
 #include <bank/bank_internal.h>
 #include <kern/sched_urgency.h>
 #include <kern/work_interval.h>
+#include <kern/exc_guard.h>
 #include <mach/thread_act.h>
 #if defined(__aarch64__)
 #include <mach/arm/thread_status.h>
@@ -69,6 +71,28 @@ enum {
 	DTAPE_ARM_THREAD_STATE64_COUNT = sizeof(dtape_arm64_thread_state_t) / sizeof(natural_t),
 	DTAPE_ARM_NEON_STATE64_COUNT = sizeof(dtape_arm64_float_state_t) / sizeof(natural_t),
 };
+
+// Mach x86 flavors from <mach/i386/thread_status.h>, likewise guest ABI on an arm64 server.
+enum {
+	DTAPE_X86_THREAD_STATE32 = 1,
+	DTAPE_X86_FLOAT_STATE32 = 2,
+	DTAPE_X86_THREAD_STATE64 = 4,
+	DTAPE_X86_FLOAT_STATE64 = 5,
+	DTAPE_X86_THREAD_STATE32_COUNT = sizeof(dtape_x86_thread_state32_t) / sizeof(natural_t),
+	DTAPE_X86_FLOAT_STATE32_COUNT = sizeof(dtape_x86_float_state32_t) / sizeof(natural_t),
+	DTAPE_X86_THREAD_STATE64_COUNT = sizeof(dtape_x86_thread_state64_t) / sizeof(natural_t),
+	DTAPE_X86_FLOAT_STATE64_COUNT = sizeof(dtape_x86_float_state64_t) / sizeof(natural_t),
+};
+_Static_assert(sizeof(dtape_x86_thread_state32_t) == 64, "Mach x86 32-bit general register layout");
+_Static_assert(sizeof(dtape_x86_thread_state64_t) == 168, "Mach x86 64-bit general register layout");
+_Static_assert(sizeof(dtape_x86_float_state32_t) == 524, "Mach x86 32-bit FPU register layout");
+_Static_assert(sizeof(dtape_x86_float_state64_t) == 524, "Mach x86 64-bit FPU register layout");
+#if __x86_64__ || __i386__
+_Static_assert(DTAPE_X86_THREAD_STATE32 == x86_THREAD_STATE32, "Mach x86 thread state flavor");
+_Static_assert(DTAPE_X86_FLOAT_STATE32 == x86_FLOAT_STATE32, "Mach x86 float state flavor");
+_Static_assert(DTAPE_X86_THREAD_STATE64 == x86_THREAD_STATE64, "Mach x86 thread state flavor");
+_Static_assert(DTAPE_X86_FLOAT_STATE64 == x86_FLOAT_STATE64, "Mach x86 float state flavor");
+#endif
 _Static_assert(sizeof(dtape_arm64_thread_state_t) == 272, "Mach ARM64 general register layout");
 _Static_assert(sizeof(dtape_arm64_float_state_t) == 528, "Mach ARM64 vector register layout");
 #if __aarch64__
@@ -305,6 +329,81 @@ static bool dtape_thread_user_state_matches_task(dtape_task_t* task, dserver_rpc
 	return false;
 };
 
+#if !(__x86_64__ || __i386__)
+// The x86 guest's saved registers on a server that is not x86: thread_set_state() and thread_get_state_internal()
+// copy only the four flavors that the load and save of the guest's state use.
+static kern_return_t dtape_thread_x86_state_set(dtape_thread_user_state_t* user_state, dserver_rpc_architecture_t architecture, int flavor, const void* state, mach_msg_type_number_t count) {
+	bool is64 = architecture == dserver_rpc_architecture_x86_64;
+	switch (flavor)
+	{
+		case DTAPE_X86_THREAD_STATE32:
+			if (is64 || count < DTAPE_X86_THREAD_STATE32_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->x86_thread_state.ts32, state, sizeof(user_state->x86_thread_state.ts32));
+			return KERN_SUCCESS;
+		case DTAPE_X86_THREAD_STATE64:
+			if (!is64 || count < DTAPE_X86_THREAD_STATE64_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->x86_thread_state.ts64, state, sizeof(user_state->x86_thread_state.ts64));
+			return KERN_SUCCESS;
+		case DTAPE_X86_FLOAT_STATE32:
+			if (is64 || count < DTAPE_X86_FLOAT_STATE32_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->x86_float_state.fs32, state, sizeof(user_state->x86_float_state.fs32));
+			return KERN_SUCCESS;
+		case DTAPE_X86_FLOAT_STATE64:
+			if (!is64 || count < DTAPE_X86_FLOAT_STATE64_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->x86_float_state.fs64, state, sizeof(user_state->x86_float_state.fs64));
+			return KERN_SUCCESS;
+		default:
+			return KERN_INVALID_ARGUMENT;
+	}
+};
+
+static kern_return_t dtape_thread_x86_state_get(dtape_thread_user_state_t* user_state, dserver_rpc_architecture_t architecture, int flavor, void* state, mach_msg_type_number_t* count) {
+	bool is64 = architecture == dserver_rpc_architecture_x86_64;
+	switch (flavor)
+	{
+		case DTAPE_X86_THREAD_STATE32:
+			if (is64 || *count < DTAPE_X86_THREAD_STATE32_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->x86_thread_state.ts32, sizeof(user_state->x86_thread_state.ts32));
+			*count = DTAPE_X86_THREAD_STATE32_COUNT;
+			return KERN_SUCCESS;
+		case DTAPE_X86_THREAD_STATE64:
+			if (!is64 || *count < DTAPE_X86_THREAD_STATE64_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->x86_thread_state.ts64, sizeof(user_state->x86_thread_state.ts64));
+			*count = DTAPE_X86_THREAD_STATE64_COUNT;
+			return KERN_SUCCESS;
+		case DTAPE_X86_FLOAT_STATE32:
+			if (is64 || *count < DTAPE_X86_FLOAT_STATE32_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->x86_float_state.fs32, sizeof(user_state->x86_float_state.fs32));
+			*count = DTAPE_X86_FLOAT_STATE32_COUNT;
+			return KERN_SUCCESS;
+		case DTAPE_X86_FLOAT_STATE64:
+			if (!is64 || *count < DTAPE_X86_FLOAT_STATE64_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->x86_float_state.fs64, sizeof(user_state->x86_float_state.fs64));
+			*count = DTAPE_X86_FLOAT_STATE64_COUNT;
+			return KERN_SUCCESS;
+		default:
+			return KERN_INVALID_ARGUMENT;
+	}
+};
+#endif
+
+// Logs once per architecture: a guest of an unsupported one hits this on every signal attempt.
+static void dtape_thread_log_unimplemented_state(const char* function, dserver_rpc_architecture_t architecture) {
+	static unsigned int logged = 0;
+	unsigned int bit = 1u << architecture;
+	if (!(__atomic_fetch_or(&logged, bit, __ATOMIC_RELAXED) & bit)) {
+		dtape_log_error("%s() unimplemented for architecture: %d", function, architecture);
+	}
+};
+
 int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_architecture_t caller_architecture, uintptr_t thread_state_address, uintptr_t float_state_address) {
 	dtape_task_t* task = dtape_task_for_thread(thread);
 
@@ -312,29 +411,33 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 		return 0;
 	}
 
-#if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
-		x86_thread_state64_t tstate;
-		x86_float_state64_t fstate;
+		dtape_x86_thread_state64_t tstate;
+		dtape_x86_float_state64_t fstate;
 
 		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, x86_THREAD_STATE64_COUNT);
-		thread_set_state(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, x86_FLOAT_STATE64_COUNT);
+		thread_t current = current_thread();
+		if (thread_set_state(current, DTAPE_X86_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_X86_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
+			thread_set_state(current, DTAPE_X86_FLOAT_STATE64, (thread_state_t) &fstate, DTAPE_X86_FLOAT_STATE64_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else if (task->architecture == dserver_rpc_architecture_i386) {
-		x86_thread_state32_t tstate;
-		x86_float_state32_t fstate;
+		dtape_x86_thread_state32_t tstate;
+		dtape_x86_float_state32_t fstate;
 
 		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 
-		thread_set_state(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, x86_THREAD_STATE32_COUNT);
-		thread_set_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, x86_FLOAT_STATE32_COUNT);
+		thread_t current = current_thread();
+		if (thread_set_state(current, DTAPE_X86_THREAD_STATE32, (thread_state_t) &tstate, DTAPE_X86_THREAD_STATE32_COUNT) != KERN_SUCCESS ||
+			thread_set_state(current, DTAPE_X86_FLOAT_STATE32, (thread_state_t) &fstate, DTAPE_X86_FLOAT_STATE32_COUNT) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 	} else
-#endif
 	if (task->architecture == dserver_rpc_architecture_arm64) {
 		dtape_arm64_thread_state_t tstate;
 		dtape_arm64_float_state_t fstate;
@@ -350,7 +453,7 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 		}
 	} else
 	{
-		dtape_log_error("dtape_thread_load_state_from_user() unimplemented for architecture: %d", task->architecture);
+		dtape_thread_log_unimplemented_state("dtape_thread_load_state_from_user", task->architecture);
 		return -LINUX_ENOSYS;
 	}
 
@@ -364,37 +467,45 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 		return 0;
 	}
 
-#if __x86_64__ || __i386__
 	if (task->architecture == dserver_rpc_architecture_x86_64) {
-		x86_thread_state64_t tstate;
-		x86_float_state64_t fstate;
+		dtape_x86_thread_state64_t tstate;
+		dtape_x86_float_state64_t fstate;
 		mach_msg_type_number_t count;
 
-		count = x86_THREAD_STATE64_COUNT;
-		thread_get_state(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, &count);
+		thread_t current = current_thread();
+		count = DTAPE_X86_THREAD_STATE64_COUNT;
+		if (thread_get_state(current, DTAPE_X86_THREAD_STATE64, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
-		count = x86_FLOAT_STATE64_COUNT;
-		thread_get_state(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, &count);
+		count = DTAPE_X86_FLOAT_STATE64_COUNT;
+		if (thread_get_state(current, DTAPE_X86_FLOAT_STATE64, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 	} else if (task->architecture == dserver_rpc_architecture_i386) {
-		x86_thread_state32_t tstate;
-		x86_float_state32_t fstate;
+		dtape_x86_thread_state32_t tstate;
+		dtape_x86_float_state32_t fstate;
 		mach_msg_type_number_t count;
 
-		count = x86_THREAD_STATE32_COUNT;
-		thread_get_state(current_thread(), x86_THREAD_STATE32, (thread_state_t) &tstate, &count);
+		thread_t current = current_thread();
+		count = DTAPE_X86_THREAD_STATE32_COUNT;
+		if (thread_get_state(current, DTAPE_X86_THREAD_STATE32, (thread_state_t) &tstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
-		count = x86_FLOAT_STATE32_COUNT;
-		thread_get_state(current_thread(), x86_FLOAT_STATE32, (thread_state_t) &fstate, &count);
+		count = DTAPE_X86_FLOAT_STATE32_COUNT;
+		if (thread_get_state(current, DTAPE_X86_FLOAT_STATE32, (thread_state_t) &fstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
 	} else
-#endif
 	if (task->architecture == dserver_rpc_architecture_arm64) {
 		dtape_arm64_thread_state_t tstate;
 		dtape_arm64_float_state_t fstate;
@@ -416,7 +527,7 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 		}
 	} else
 	{
-		dtape_log_error("dtape_thread_save_state_to_user() unimplemented for architecture: %d", task->architecture);
+		dtape_thread_log_unimplemented_state("dtape_thread_save_state_to_user", task->architecture);
 		return -LINUX_ENOSYS;
 	}
 
@@ -514,8 +625,9 @@ static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* s
 };
 
 // XNU's machine_thread_set_state() for ARM_DEBUG_STATE64: validate, mask the registers and keep them with the thread
-// (a state with nothing enabled is not kept: get then returns zeros). What is enabled is armed on the host; when that
-// fails, the previous state stays armed and kept.
+// (a state with nothing enabled, SS included, is not kept: get then returns zeros). What is enabled is armed on the
+// host; when that fails, the previous state stays armed and kept. SS is armed when the thread returns to user code
+// (dtape_thread_sigexc_exit()).
 static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, const arm_debug_state64_t* state) {
 	arm_debug_state64_t masked;
 	arm_debug_state64_t previous;
@@ -523,6 +635,8 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 	bool enabled = false;
 
 	memset(&masked, 0, sizeof(masked));
+	masked.mdscr_el1 = state->mdscr_el1 & DTAPE_ARM_MDSCR_SS;
+	enabled = masked.mdscr_el1 != 0;
 	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
 		// no context ID breakpoints and no linked breakpoints or watchpoints
 		if ((state->bcr[i] & DTAPE_ARM_DBGBCR_TYPE_MASK) || (state->bcr[i] & DTAPE_ARM_DBG_CR_LINKED_MASK) || (state->wcr[i] & DTAPE_ARM_DBG_CR_LINKED_MASK)) {
@@ -536,12 +650,6 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 		masked.bvr[i] = state->bvr[i] & DTAPE_ARM_DBG_VR_ADDRESS_MASK64;
 		masked.wcr[i] = (state->wcr[i] & (DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK | DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK | DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK | DTAPE_ARM_DBG_CR_ENABLE)) | DTAPE_ARM_DBG_CR_MODE_CONTROL_USER;
 		masked.wvr[i] = state->wvr[i] & DTAPE_ARM_DBG_VR_ADDRESS_MASK64;
-	}
-
-	// single-stepping needs a ptrace tracer, which is not implemented
-	if (state->mdscr_el1 & DTAPE_ARM_MDSCR_SS) {
-		dtape_stub("ARM_DEBUG_STATE64 MDSCR_EL1.SS");
-		return KERN_NOT_SUPPORTED;
 	}
 
 	if (!enabled) {
@@ -603,6 +711,112 @@ static bool dtape_thread_arm_debug_hit_codes(dtape_thread_t* thread, uint64_t ad
 	}
 
 	return false;
+};
+
+// A trap at a step target armed by dtape_thread_arm_step(): the step is done, so SS clears and the targets are
+// forgotten, as XNU's handle_sw_step_debug() (osfmk/arm64/sleh.c) does before it reports EXC_BREAKPOINT {1, 0}.
+static bool dtape_thread_arm_step_hit(dtape_thread_t* thread, uint64_t address) {
+	bool hit = false;
+
+	thread_lock(&thread->xnu_thread);
+	for (unsigned i = 0; i < thread->step_target_count; ++i) {
+		hit = hit || thread->step_targets[i] == address;
+	}
+	if (hit) {
+		thread->arm_debug_state.mdscr_el1 &= ~DTAPE_ARM_MDSCR_SS;
+		thread->step_target_count = 0;
+	}
+	thread_unlock(&thread->xnu_thread);
+
+	return hit;
+};
+
+// Arms the debugger's breakpoints and watchpoints and, with_step, execute breakpoints on the step targets in breakpoint
+// registers the debugger leaves free.
+static kern_return_t dtape_thread_arm_debug_slots(dtape_thread_t* thread, bool with_step) {
+	arm_debug_state64_t snapshot;
+	uint64_t targets[2];
+	unsigned count;
+	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
+
+	thread_lock(&thread->xnu_thread);
+	snapshot = thread->arm_debug_state;
+	count = with_step ? thread->step_target_count : 0;
+	memcpy(targets, thread->step_targets, sizeof(targets));
+	thread_unlock(&thread->xnu_thread);
+
+	kern_return_t kr = dtape_arm_debug_state_to_slots(&snapshot, slots);
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+	unsigned armed = 0;
+	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS && armed < count; ++i) {
+		if (!slots[DTAPE_ARM_BREAKPOINT_SLOT(i)].enabled) {
+			slots[DTAPE_ARM_BREAKPOINT_SLOT(i)] = (dtape_hw_breakpoint_t) {
+				.enabled = true, .condition = dtape_hw_breakpoint_execute, .address = targets[armed++], .length = 4,
+			};
+		}
+	}
+	if (armed < count) {
+		return KERN_NO_SPACE;
+	}
+	return dtape_thread_arm_hw_breakpoints(thread, slots);
+};
+
+// The thread returns to user code at `state`: with SS set, arm execute breakpoints on every address the instruction
+// at its pc can go to (on pc itself for a branch to itself that is taken: it fires at once, which is what running it
+// would report). Without a state (the handler uploaded none: an S2C interrupt) the remembered targets are re-armed.
+// When arming fails, SS stays set and nothing is remembered, so no step is reported that did not happen (debugserver
+// logs the step that never stops).
+static void dtape_thread_arm_step(dtape_thread_t* thread, const dtape_arm64_thread_state_t* state) {
+	uint64_t x[31];
+	uint64_t targets[2];
+	uint32_t insn;
+	bool step;
+	unsigned remembered;
+
+	thread_lock(&thread->xnu_thread);
+	step = (thread->arm_debug_state.mdscr_el1 & DTAPE_ARM_MDSCR_SS) != 0;
+	if (state != NULL || !step) {
+		thread->step_target_count = 0;
+	}
+	remembered = thread->step_target_count;
+	thread_unlock(&thread->xnu_thread);
+	if (!step) {
+		return;
+	}
+
+	if (state == NULL) {
+		if (remembered == 0) {
+			dtape_log_error("%llu: single step: no thread state and no step in progress", thread->xnu_thread.thread_id);
+			return;
+		}
+	} else if (copyin(state->pc, &insn, sizeof(insn)) != 0) {
+		dtape_log_error("%llu: single step: the instruction at %#llx cannot be read", thread->xnu_thread.thread_id, (unsigned long long) state->pc);
+		return;
+	} else {
+		memcpy(x, state->x, sizeof(state->x));
+		x[29] = state->fp;
+		x[30] = state->lr;
+		int count = dtape_arm64_step_targets(insn, state->pc, x, state->lr, state->cpsr, targets);
+
+		thread_lock(&thread->xnu_thread);
+		memcpy(thread->step_targets, targets, sizeof(targets));
+		thread->step_target_count = count;
+		thread_unlock(&thread->xnu_thread);
+	}
+
+	kern_return_t kr = dtape_thread_arm_debug_slots(thread, true);
+	thread_lock(&thread->xnu_thread);
+	if (kr == KERN_SUCCESS) {
+		thread->step_armed = true;
+	} else {
+		thread->step_target_count = 0;
+	}
+	thread_unlock(&thread->xnu_thread);
+	if (kr != KERN_SUCCESS) {
+		dtape_log_error("%llu: single step: the step breakpoints could not be armed: %d", thread->xnu_thread.thread_id, kr);
+	}
 };
 #endif
 
@@ -746,10 +960,19 @@ void dtape_thread_inherit_debug_state(dtape_thread_t* thread) {
 
 // delivers a signal to the task's exception handler as EXC_SOFTWARE and waits for the reply; the task counts as stopped
 // meanwhile, which wait4(2) of its debugger reports (see dtape_task_take_sigexc_stop())
-static void signal_exception(dtape_task_t* task, mach_exception_data_type_t* codes) {
-	dtape_task_sigexc_stop_begin(task, (int)codes[1]);
-	bsd_exception(EXC_SOFTWARE, codes, 2);
-	dtape_task_sigexc_stop_end(task);
+static void signal_exception(dtape_thread_t* thread, dtape_task_t* task, mach_exception_data_type_t* codes) {
+	int signal = (int)codes[1];
+
+	dtape_task_sigexc_stop_begin(task, signal);
+	bool taken = bsd_exception(EXC_SOFTWARE, codes, 2) == KERN_SUCCESS;
+
+	// without a handler that takes it, the thread goes on with the signal and wait4(2) can still report the stop, as on
+	// macOS 26.7.3. The SIGSTOP of an attach stops nothing there;
+	// one sent with kill() cannot be told from it
+	if (!taken && signal != SIGSTOP) {
+		dtape_hooks->thread_set_pending_signal(thread->context, signal);
+	}
+	dtape_task_sigexc_stop_end(task, !taken);
 };
 
 void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, int linux_signal_number, int code, uintptr_t signal_address) {
@@ -767,7 +990,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 		if (task->has_sigexc) {
 			codes[0] = EXC_SOFT_SIGNAL;
 			codes[1] = bsd_signal_number;
-			signal_exception(task, codes);
+			signal_exception(thread, task, codes);
 		} else {
 			dtape_hooks->thread_set_pending_signal(thread->context, bsd_signal_number);
 		}
@@ -819,8 +1042,11 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 #if defined(__aarch64__)
 			codes[0] = EXC_ARM_BREAKPOINT;
 
-			// a hardware breakpoint or watchpoint armed through ARM_DEBUG_STATE64; the host reports its address
-			if (code == LINUX_TRAP_PERF && !dtape_thread_arm_debug_hit_codes(thread, signal_address, codes)) {
+			// a single step's breakpoint (codes {1, 0}), or a hardware breakpoint or watchpoint armed through
+			// ARM_DEBUG_STATE64; the host reports its address
+			if (code == LINUX_TRAP_PERF && dtape_thread_arm_step_hit(thread, signal_address)) {
+				codes[1] = 0;
+			} else if (code == LINUX_TRAP_PERF && !dtape_thread_arm_debug_hit_codes(thread, signal_address, codes)) {
 				dtape_log_warning("dropping a hardware breakpoint trap at %#lx that no enabled breakpoint or watchpoint claims", (unsigned long) signal_address);
 				goto out;
 			}
@@ -853,7 +1079,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 				if (codes[0] == 0)
 					codes[0] = EXC_SOFT_SIGNAL;
 				codes[1] = bsd_signal_number;
-				signal_exception(task, codes);
+				signal_exception(thread, task, codes);
 			} else {
 				dtape_hooks->thread_set_pending_signal(thread->context, bsd_signal_number);
 			}
@@ -1022,11 +1248,24 @@ void dtape_thread_sigexc_enter2(dtape_thread_t* thread) {
 	thread->interrupt_deferred = false;
 	thread->wait_restart = false;
 	LIST_INSERT_HEAD(&thread->user_states, new_user_state, link);
+#if __aarch64__
+	bool step_armed = thread->step_armed;
+	thread->step_armed = false;
+#endif
 	thread_unlock(&thread->xnu_thread);
+
+#if __aarch64__
+	// no step breakpoint inside the handler; the targets stay remembered for the trap being handled
+	kern_return_t kr = step_armed ? dtape_thread_arm_debug_slots(thread, false) : KERN_SUCCESS;
+	if (kr != KERN_SUCCESS) {
+		dtape_log_error("%llu: the single step breakpoints could not be disarmed: %d", thread->xnu_thread.thread_id, kr);
+	}
+#endif
 };
 
 void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 	dtape_thread_user_state_t* user_state = NULL;
+	bool to_user_code = false;
 
 	thread_lock(&thread->xnu_thread);
 	user_state = LIST_FIRST(&thread->user_states);
@@ -1034,11 +1273,20 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 	// it must not be freed, and an exit without a matching enter2 has nothing allocated to pop
 	if (user_state != NULL && user_state != &thread->default_state) {
 		LIST_REMOVE(user_state, link);
+		to_user_code = LIST_FIRST(&thread->user_states) == &thread->default_state;
 	} else {
 		user_state = NULL;
 	}
 	thread_unlock(&thread->xnu_thread);
 
+#if __aarch64__
+	// the handler resumes the thread with this state (not a handler it interrupted)
+	if (to_user_code && dtape_task_for_thread(thread)->architecture == dserver_rpc_architecture_arm64) {
+		dtape_thread_arm_step(thread, user_state->has_thread_state ? &user_state->arm_thread_state : NULL);
+	}
+#else
+	(void) to_user_code;
+#endif
 	free(user_state);
 };
 
@@ -1514,6 +1762,12 @@ thread_set_state(
 		}
 	}
 #endif
+#if !(__x86_64__ || __i386__)
+	// the x86 guest's registers, kept as passed in by dtape_thread_load_state_from_user()
+	if (dtask->architecture == dserver_rpc_architecture_x86_64 || dtask->architecture == dserver_rpc_architecture_i386) {
+		return dtape_thread_x86_state_set(user_state, dtask->architecture, flavor, state, state_count);
+	}
+#endif
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
@@ -1525,6 +1779,7 @@ thread_set_state(
 				const dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
 
 				memcpy(&user_state->arm_thread_state, s, sizeof(*s));
+				user_state->has_thread_state = true;
 				return KERN_SUCCESS;
 			}
 			case DTAPE_ARM_NEON_STATE64:
@@ -1546,6 +1801,7 @@ thread_set_state(
 					return KERN_INVALID_ARGUMENT;
 
 				memcpy(&user_state->arm_thread_state, s64, sizeof(*s64));
+				user_state->has_thread_state = true;
 				return KERN_SUCCESS;
 			}
 			case ARM_DEBUG_STATE64:
@@ -1849,6 +2105,12 @@ thread_get_state_internal(
 		}
 	}
 #endif
+#if !(__x86_64__ || __i386__)
+	// the x86 guest's registers, as kept by thread_set_state()
+	if (dtask->architecture == dserver_rpc_architecture_x86_64 || dtask->architecture == dserver_rpc_architecture_i386) {
+		return dtape_thread_x86_state_get(user_state, dtask->architecture, flavor, state, state_count);
+	}
+#endif
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
@@ -1929,8 +2191,23 @@ thread_qos_t thread_user_promotion_qos_for_pri(int priority) {
 	return THREAD_QOS_DEFAULT;
 };
 
+// XNU records a guard violation on the thread and raises EXC_GUARD when the thread returns to user space: a fatal one
+// ends the process, the others only produce a report. darlingserver raises no EXC_GUARD, so the violation has no effect
+// on the process. It is logged as a warning the first time a task commits each kind of violation and at debug level
+// after that, so that a program repeating one violation in a loop does not flood the log.
 void thread_guard_violation(thread_t thread, mach_exception_data_type_t code, mach_exception_data_type_t subcode, boolean_t fatal) {
-	dtape_stub();
+	dtape_task_t* task = dtape_task_for_xnu_task(thread->task);
+	unsigned int type = (unsigned int)EXC_GUARD_DECODE_GUARD_TYPE(code);
+	unsigned int flavor = (unsigned int)EXC_GUARD_DECODE_GUARD_FLAVOR(code);
+	uint64_t target = EXC_GUARD_DECODE_GUARD_TARGET(code);
+	// Mach port flavors are single bits; other guard types share the upper half of the mask
+	unsigned int index = (type == GUARD_TYPE_MACH_PORT && flavor != 0) ? (__builtin_ctz(flavor) & 31) : (32 + (type & 31));
+	uint64_t bit = 1ULL << index;
+	bool first = !task || !(__atomic_fetch_or(&task->guard_violations_logged, bit, __ATOMIC_RELAXED) & bit);
+
+	dtape_log(first ? dtape_log_level_warning : dtape_log_level_debug,
+		"guard violation (EXC_GUARD not delivered): type %u, flavor 0x%x, target 0x%llx, subcode 0x%llx%s",
+		type, flavor, (unsigned long long)target, (unsigned long long)subcode, fatal ? ", fatal on macOS" : "");
 };
 
 void thread_port_with_flavor_notify(mach_msg_header_t* msg) {

@@ -24,6 +24,8 @@ typedef struct dtape_map_shared_descriptor {
 	uint64_t device;
 	uint64_t inode;
 	bool identified;
+	// the contents can't change any more (see dtape_copied_range_snapshot())
+	bool sealed;
 } dtape_map_shared_descriptor_t;
 
 typedef struct dtape_map_shared_entry {
@@ -38,6 +40,21 @@ typedef struct dtape_map_shared_entry {
 
 typedef RB_HEAD(dtape_map_shared_entry_head, dtape_map_shared_entry) dtape_map_shared_entry_head_t;
 
+#define DTAPE_COPIED_RANGE_COUNT 4
+
+typedef struct dtape_copied_range {
+	uint64_t address;
+	// 0 if this one is unused
+	uint64_t size;
+	// the contents, if they are kept for more entries
+	dtape_map_shared_descriptor_t* snapshot;
+	// how many more copies are made without a snapshot, and how many that is after the contents have changed
+	uint32_t copies_until_snapshot;
+	uint32_t copies_after_change;
+	// the higher, the later it was last used
+	uint64_t serial;
+} dtape_copied_range_t;
+
 struct _vm_map {
 	uint32_t dtape_page_shift;
 	uint64_t max_offset;
@@ -49,6 +66,10 @@ struct _vm_map {
 	size_t shared_entry_count;
 	// an insert that brings the count to this checks every entry (see dtape_map_insert_shared_entry())
 	size_t shared_entry_sweep_at;
+	// the large ranges that were last copied into memory entries (see dtape_copied_range_snapshot())
+	dtape_mutex_t copied_lock;
+	dtape_copied_range_t copied_ranges[DTAPE_COPIED_RANGE_COUNT];
+	uint64_t copied_serial;
 };
 
 typedef struct _vm_map dtape_map_t;

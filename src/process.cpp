@@ -46,6 +46,7 @@
 #include <string>
 #include <vector>
 
+#include "linux-syscalls.h"
 #include "procmap-query.h"
 
 static DarlingServer::Log processLog("process");
@@ -326,7 +327,38 @@ bool DarlingServer::Process::stoppedAtStart() const {
 
 void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
 	std::unique_lock lock(_rwlock);
+	if (stoppedAtStart && !_stoppedAtStart) {
+		_stopAtStartUnreported = true;
+		_continuedFromStartUnreported = false;
+	} else if (!stoppedAtStart && _stoppedAtStart) {
+		_stopAtStartUnreported = false;
+		_continuedFromStartUnreported = true;
+	}
 	_stoppedAtStart = stoppedAtStart;
+};
+
+DarlingServer::Process::StartStopEvent DarlingServer::Process::startStopEvent(bool stopped, bool continued, bool consume) {
+	std::unique_lock lock(_rwlock);
+	if (stopped && _stoppedAtStart && _stopAtStartUnreported) {
+		if (consume)
+			_stopAtStartUnreported = false;
+		return StartStopEvent::Stopped;
+	}
+	if (continued && _continuedFromStartUnreported) {
+		if (consume)
+			_continuedFromStartUnreported = false;
+		return StartStopEvent::Continued;
+	}
+	return StartStopEvent::None;
+};
+
+bool DarlingServer::Process::startStopPending(bool stopped, bool continued) const {
+	std::shared_lock lock(_rwlock);
+	if (stopped && _startSuspended)
+		return true;
+	if (continued && _stoppedAtStart)
+		return true;
+	return false;
 };
 
 bool DarlingServer::Process::datalessMaterialization() const {
@@ -417,6 +449,30 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 
 bool DarlingServer::Process::readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
 	return _readOrWriteMemory(false, remoteAddress, localBuffer, length, errorCode);
+};
+
+bool DarlingServer::Process::readProtectedMemory(uintptr_t remoteAddress, void* localBuffer, size_t length) const {
+	// process_vm_readv() respects the page protection; /proc/<pid>/mem, like a debugger's access, does not
+	if (isDead()) {
+		return false;
+	}
+	int fd = open(("/proc/" + std::to_string(id()) + "/mem").c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	size_t done = 0;
+	while (done < length) {
+		ssize_t count = pread(fd, static_cast<char*>(localBuffer) + done, length - done, static_cast<off_t>(remoteAddress + done));
+		if (count < 0 && errno == EINTR) {
+			continue;
+		}
+		if (count <= 0) {
+			break;
+		}
+		done += count;
+	}
+	close(fd);
+	return done == length;
 };
 
 bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode) const {
@@ -1564,14 +1620,14 @@ void DarlingServer::Process::freePages(uintptr_t address, size_t pageCount) {
 	return thread->freePages(address, pageCount);
 };
 
-uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite) {
+uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool copyOnWrite) {
 	auto thread = _pickS2CThread();
 
 	if (!thread) {
 		throw std::system_error(ESRCH, std::generic_category());
 	}
 
-	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite);
+	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite, copyOnWrite);
 };
 
 void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable) {
@@ -1629,6 +1685,18 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
 	}
 
 	return thread->syncMemory(address, size, sync_flags);
+};
+
+bool DarlingServer::Process::hasLockedMemory() const {
+	std::ifstream status("/proc/" + std::to_string(_pid) + "/status");
+	std::string line;
+
+	while (std::getline(status, line)) {
+		if (line.compare(0, 6, "VmLck:") == 0) {
+			return std::strtoull(line.c_str() + 6, nullptr, 10) != 0;
+		}
+	}
+	return true;
 };
 
 int DarlingServer::Process::openMappedFile(uint64_t device, uint64_t inode, bool writable, uint64_t& size) const {
