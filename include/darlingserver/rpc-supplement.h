@@ -318,6 +318,11 @@ typedef struct dserver_kqchan_reply_proc_read {
 // server-to-client RPC calls
 //
 
+// The call number of these calls and their replies ("52ccall" -> "s2c call"). Before they had a sequence number it was
+// 0x52cca11: a client and a server that disagree about that report an unexpected message, instead of one of them
+// waiting for a reply the other doesn't recognize.
+#define DSERVER_S2C_CALL_NUMBER 0x52cca12
+
 enum dserver_s2c_msgnum {
 	dserver_s2c_msgnum_invalid = 0,
 	dserver_s2c_msgnum_mmap,

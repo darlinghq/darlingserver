@@ -1446,6 +1446,8 @@ void DarlingServer::Thread::setPendingCallOverride(bool pendingCallOverride) {
 
 static DarlingServer::Log s2cLog("s2c");
 
+static_assert(dserver_callnum_s2c == DSERVER_S2C_CALL_NUMBER);
+
 //
 // S2C calls and the death of the thread they are made on
 //
