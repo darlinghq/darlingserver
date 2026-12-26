@@ -160,6 +160,7 @@ namespace DarlingServer {
 		std::deque<Event> _events;
 		std::weak_ptr<DarlingServer::Process> _targetProcess;
 		bool _attached = false;
+		bool _ready = false; // its socket is set up: events can be announced
 
 		void _modify(uint32_t flags);
 		void _read();

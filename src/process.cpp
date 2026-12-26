@@ -746,10 +746,15 @@ bool DarlingServer::Process::waitForChildAfterFork() {
 	return dtape_semaphore_down_simple(_dtapeForkWaitSemaphore);
 };
 
-void DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {
+bool DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {
 	std::unique_lock lock(_rwlock);
+	if (_dead) {
+		// its exit has been announced already (or is being, to those registered before)
+		return false;
+	}
 	uintptr_t id = static_cast<std::shared_ptr<Kqchan>>(kqchan)->_idForProcess();
 	_listeningKqchannels[id] = kqchan;
+	return true;
 };
 
 void DarlingServer::Process::unregisterListeningKqchan(uintptr_t kqchanID) {

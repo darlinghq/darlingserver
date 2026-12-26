@@ -854,14 +854,24 @@ int DarlingServer::Kqchan::Process::setup() {
 
 	_targetProcess = targetProcess;
 
-	int fd = Kqchan::setup();
-
 	{
 		std::unique_lock lock(_mutex);
 		if (!_attached) {
-			targetProcess->registerListeningKqchan(shared_from_this());
+			// The process may have died since we looked it up. Its exit has then been announced, and nobody would tell
+			// us of it: it is as gone as one we don't find.
+			if (!targetProcess->registerListeningKqchan(shared_from_this())) {
+				throw std::system_error(ESRCH, std::generic_category());
+			}
 			_attached = true;
 		}
+	}
+
+	int fd = Kqchan::setup();
+
+	{
+		// (an event that came meanwhile waited for the socket to be ready)
+		std::unique_lock lock(_mutex);
+		_ready = true;
 		if (!_events.empty()) {
 			_sendNotification();
 		}
@@ -1068,7 +1078,7 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
 
 			auto newKqchan = std::make_shared<Process>(listeningProcess, data & NOTE_PDATAMASK, _flags);
 
-			child->registerListeningKqchan(newKqchan);
+			bool alive = child->registerListeningKqchan(newKqchan);
 			{
 				std::unique_lock newLock(newKqchan->_mutex);
 				newKqchan->_targetProcess = child;
@@ -1078,6 +1088,9 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
 			auto childParent = child->parentProcess();
 
 			newKqchan->_notify(NOTE_CHILD, (childParent ? childParent->nsid() : 0) & NOTE_PDATAMASK);
+			if (!alive) {
+				newKqchan->_notify(NOTE_EXIT, 0);
+			}
 
 			newEvent.newKqchan = newKqchan;
 		}
@@ -1086,7 +1099,7 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
 	{
 		std::unique_lock lock(_mutex);
 		_events.push_back(std::move(newEvent));
-		if (_socket) {
+		if (_ready) {
 			_sendNotification();
 		}
 	}
@@ -1099,6 +1112,7 @@ void DarlingServer::Kqchan::Process::_checkForEventsAsync() {
 			return;
 		}
 		// if we have more events ready, tell our peer
+		std::unique_lock lock(self->_mutex);
 		if (!self->_events.empty()) {
 			self->_sendNotification();
 		}
