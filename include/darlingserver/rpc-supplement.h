@@ -38,9 +38,13 @@ DSERVER_RPC_WIRE_BEGIN
 // Like Linux's ERESTARTSYS (the same value), it never reaches the application: the RPC wrapper retries.
 #define DSERVER_RPC_RESTART 512
 
-// The same for a mach_msg_overwrite that sends and receives, once its message has been sent: only the receive
-// must be made again (the call without MACH_SEND_MSG), directly to the server, which holds the message for it.
+// The answer to a mach_msg_overwrite whose receive took a message that a signal kept the server from delivering
+// (it maps the message's out-of-line memory in the caller). The server holds the message for the calling thread.
+// The call must be made again after the signal, directly to the server, with DSERVER_MACH_RCV_HELD, the same
+// receive buffer, and without MACH_SEND_MSG: what it had to send has been sent. The option is a bit a user can
+// never pass (MACH_SEND_KERNEL, with a meaning of its own for calls that send: see below).
 #define DSERVER_RPC_RESTART_RECEIVE 513
+#define DSERVER_MACH_RCV_HELD 0x00400000
 
 // mach_msg_overwrite with out-of-line memory the sender deallocates (MIG's
 // [dealloc] data). Removing that memory from the sender is a server-to-client

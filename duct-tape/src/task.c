@@ -586,6 +586,7 @@ void dtape_task_destroy(dtape_task_t* task) {
 	bank_task_destroy(&task->xnu_task);
 	ledger_dereference(task->xnu_task.ledger);
 
+	dtape_map_forget_abandoned_receives(task->xnu_task.map);
 	dtape_vm_map_destroy(task->xnu_task.map);
 
 	is_release(task->xnu_task.itk_space);
