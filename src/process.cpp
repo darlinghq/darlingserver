@@ -801,7 +801,7 @@ struct ProcStat {
 	// in clock ticks
 	unsigned long long userTime;
 	unsigned long long systemTime;
-	// x86Sim: the state (field 3) and, from Linux 3.5, the exit code (field 52: the wait status of a process that has
+	// the state (field 3) and, from Linux 3.5, the exit code (field 52: the wait status of a process that has
 	// exited, readable until it is reaped)
 	char state;
 	bool hasExitCode;
@@ -848,7 +848,7 @@ static bool readProcStat(const std::string& path, ProcStat& stat) {
 	return true;
 };
 
-// x86Sim: a Linux signal number as Darwin numbers it (0 for one Darwin doesn't have)
+// a Linux signal number as Darwin numbers it (0 for one Darwin doesn't have)
 static int darwinSignal(int linuxSignal) {
 	static const unsigned char darwin[32] = {
 		0, 1, 2, 3, 4, 5, 6, 10 /* BUS */, 8, 9, 30 /* USR1 */, 11, 31 /* USR2 */, 13, 14, 15,
@@ -858,7 +858,7 @@ static int darwinSignal(int linuxSignal) {
 	return (linuxSignal > 0 && linuxSignal < 32) ? darwin[linuxSignal] : 0;
 };
 
-// x86Sim: the wait status of the process once it has exited, as XNU keeps it in p_xstat for NOTE_EXITSTATUS (the same
+// the wait status of the process once it has exited, as XNU keeps it in p_xstat for NOTE_EXITSTATUS (the same
 // layout as Linux's: the exit code << 8, or the signal | 0x80 for a core dump), or -1 if it isn't known. Linux 6.15+
 // gives it through the pidfd once the process is reaped (PIDFD_INFO_EXIT); before that /proc has it while the process
 // is a zombie. Read through the process's own /proc directory, so a reused PID can't answer.
@@ -1892,7 +1892,7 @@ void DarlingServer::Process::notifyDead() {
 	// a dead process holds no IOSurfaces
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
 
-	// x86Sim: with the wait status for NOTE_EXITSTATUS, as XNU's proc_exit() (NOTE_EXIT | p_xstat); without it when
+	// with the wait status for NOTE_EXITSTATUS, as XNU's proc_exit() (NOTE_EXIT | p_xstat); without it when
 	// it isn't known, rather than a made-up exit(0)
 	int waitStatus = _exitWaitStatus();
 	_notifyListeningKqchannels(waitStatus < 0 ? NOTE_EXIT : (NOTE_EXIT | NOTE_EXITSTATUS), waitStatus < 0 ? 0 : waitStatus);

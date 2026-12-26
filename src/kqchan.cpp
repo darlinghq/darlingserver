@@ -988,7 +988,7 @@ void DarlingServer::Kqchan::Process::_read() {
 
 			reply->data = event.data;
 			reply->fflags = event.events & savedFlags;
-			// x86Sim: as XNU's filt_procevent(), an exit's data is its wait status for a listener that asked for
+			// as XNU's filt_procevent(), an exit's data is its wait status for a listener that asked for
 			// NOTE_EXITSTATUS, and 0 otherwise
 			if ((event.events & NOTE_EXIT) && !(reply->fflags & NOTE_EXITSTATUS)) {
 				reply->data = 0;

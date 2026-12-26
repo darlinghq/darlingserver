@@ -1605,7 +1605,7 @@ thread_set_special_port(
 	}
 
 #ifdef __DARLING__
-	// x86Sim: only an immovable send right, as xnu-12377 (see task_set_special_port())
+	// only an immovable send right, as xnu-12377 (see task_set_special_port())
 	if (IP_VALID(port) && port->ip_immovable_send) {
 #else
 	if (IP_VALID(port) && (port->ip_immovable_receive || port->ip_immovable_send)) {
