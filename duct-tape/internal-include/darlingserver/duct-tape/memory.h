@@ -55,6 +55,16 @@ typedef struct dtape_copied_range {
 	uint64_t serial;
 } dtape_copied_range_t;
 
+#define DTAPE_RANGE_ORIGIN_COUNT 8
+
+// `size` bytes at `address` were copied from `source` within the task; anything may have happened to either since
+typedef struct dtape_range_origin {
+	uint64_t address;
+	uint64_t source;
+	// 0 if this one is unused
+	uint64_t size;
+} dtape_range_origin_t;
+
 struct _vm_map {
 	uint32_t dtape_page_shift;
 	uint64_t max_offset;
@@ -70,6 +80,9 @@ struct _vm_map {
 	dtape_mutex_t copied_lock;
 	dtape_copied_range_t copied_ranges[DTAPE_COPIED_RANGE_COUNT];
 	uint64_t copied_serial;
+	// the last large copies within the task, in turn (see dtape_note_range_origin())
+	dtape_range_origin_t range_origins[DTAPE_RANGE_ORIGIN_COUNT];
+	size_t next_range_origin;
 };
 
 typedef struct _vm_map dtape_map_t;

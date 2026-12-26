@@ -153,6 +153,8 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
 	dtape_mutex_init(&map->copied_lock);
 	memset(map->copied_ranges, 0, sizeof(map->copied_ranges));
 	map->copied_serial = 0;
+	memset(map->range_origins, 0, sizeof(map->range_origins));
+	map->next_range_origin = 0;
 
 	return map;
 };
@@ -1081,6 +1083,48 @@ static dtape_copied_range_t* dtape_find_copied_range_locked(vm_map_t map, uint64
 	return NULL;
 };
 
+// where the contents of the range were copied from, or the range's own address if that is not known
+static uint64_t dtape_range_origin_locked(vm_map_t map, uint64_t address, uint64_t size) {
+	for (size_t i = 0; i < DTAPE_RANGE_ORIGIN_COUNT; ++i) {
+		const dtape_range_origin_t* origin = &map->range_origins[i];
+		if (address >= origin->address && size <= origin->size && address - origin->address <= origin->size - size) {
+			return origin->source + (address - origin->address);
+		}
+	}
+	return address;
+};
+
+static void dtape_forget_range_origin_locked(vm_map_t map, uint64_t address, uint64_t size) {
+	for (size_t i = 0; i < DTAPE_RANGE_ORIGIN_COUNT; ++i) {
+		dtape_range_origin_t* origin = &map->range_origins[i];
+		if (address < origin->address + origin->size && origin->address < address + size) {
+			*origin = (dtape_range_origin_t) { 0 };
+		}
+	}
+};
+
+/*
+ * Remembers a copy within the task (mach_vm_copy()). A task may serve a large range by copying it to a new address each
+ * time and making an entry for the copy: the entries are then counted for the range the copies came from.
+ *
+ * This is only a hint. The server doesn't see it when either side is written, unmapped or replaced, so the contents of
+ * the range an entry is made for are what is compared, always.
+ */
+static void dtape_note_range_origin(vm_map_t map, uint64_t source, uint64_t size, uint64_t address) {
+	if (size < DTAPE_COPY_SNAPSHOT_MIN || size > DTAPE_COPY_SNAPSHOT_MAX) {
+		return;
+	}
+	dtape_mutex_lock(&map->copied_lock);
+	// a copy of a copy comes from where the first one did
+	source = dtape_range_origin_locked(map, source, size);
+	dtape_forget_range_origin_locked(map, address, size);
+	if (source != address) {
+		map->range_origins[map->next_range_origin] = (dtape_range_origin_t) { .address = address, .source = source, .size = size };
+		map->next_range_origin = (map->next_range_origin + 1) % DTAPE_RANGE_ORIGIN_COUNT;
+	}
+	dtape_mutex_unlock(&map->copied_lock);
+};
+
 /*
  * The memory for an entry that holds a copy of the task's range (MAP_MEM_VM_COPY). A task that serves the same large range to many others makes such an entry for each of them. On
  * macOS all of these share the pages of the range, copy-on-write. Here the entries share one snapshot, as long as the
@@ -1089,14 +1133,17 @@ static dtape_copied_range_t* dtape_find_copied_range_locked(vm_map_t map, uint64
  * Returns the snapshot (retained), or NULL if the range is to be copied into memory of the entry's own. The first
  * entry for a range makes no snapshot, as most ranges are only copied once. When the contents have changed, the
  * snapshot is dropped, and twice as many copies as the last time go by before the next one is made: memory that changes
- * all the time is copied as if there were no snapshots. The task's last few ranges are remembered.
+ * all the time is copied as if there were no snapshots. The task's last few ranges are remembered, a range that was
+ * copied from another one within the task as that one (see dtape_note_range_origin()).
  */
 static dtape_map_shared_descriptor_t* dtape_copied_range_snapshot(vm_map_t map, uint64_t address, uint64_t size) {
 	dtape_map_shared_descriptor_t* snapshot;
 	dtape_copied_range_t* range;
+	uint64_t origin;
 
 	dtape_mutex_lock(&map->copied_lock);
-	range = dtape_find_copied_range_locked(map, address, size);
+	origin = dtape_range_origin_locked(map, address, size);
+	range = dtape_find_copied_range_locked(map, origin, size);
 	if (!range) {
 		// the task may have moved what it serves: another range of this size may have the same contents
 		for (size_t i = 0; i < DTAPE_COPIED_RANGE_COUNT; ++i) {
@@ -1120,7 +1167,7 @@ static dtape_map_shared_descriptor_t* dtape_copied_range_snapshot(vm_map_t map, 
 			}
 		}
 		snapshot = range->snapshot;
-		*range = (dtape_copied_range_t) { .address = address, .size = size, .copies_after_change = 1, .serial = ++map->copied_serial };
+		*range = (dtape_copied_range_t) { .address = origin, .size = size, .copies_after_change = 1, .serial = ++map->copied_serial };
 		dtape_mutex_unlock(&map->copied_lock);
 		if (snapshot) {
 			dtape_map_shared_descriptor_release(snapshot);
@@ -1144,8 +1191,17 @@ static dtape_map_shared_descriptor_t* dtape_copied_range_snapshot(vm_map_t map, 
 			return snapshot;
 		}
 
+		if (origin != address && dtape_snapshot_is_current(map, origin, size, snapshot, 0)) {
+			// it is the copy that has changed, or other memory is there now: a range of its own from here on
+			dtape_map_shared_descriptor_release(snapshot);
+			dtape_mutex_lock(&map->copied_lock);
+			dtape_forget_range_origin_locked(map, address, size);
+			dtape_mutex_unlock(&map->copied_lock);
+			return NULL;
+		}
+
 		dtape_mutex_lock(&map->copied_lock);
-		range = dtape_find_copied_range_locked(map, address, size);
+		range = dtape_find_copied_range_locked(map, origin, size);
 		bool dropped = range && range->snapshot == snapshot;
 		if (dropped) {
 			range->snapshot = NULL;
@@ -1169,7 +1225,7 @@ static dtape_map_shared_descriptor_t* dtape_copied_range_snapshot(vm_map_t map, 
 	}
 
 	dtape_mutex_lock(&map->copied_lock);
-	range = dtape_find_copied_range_locked(map, address, size);
+	range = dtape_find_copied_range_locked(map, origin, size);
 	if (range && !range->snapshot) {
 		dtape_map_shared_descriptor_retain(snapshot);
 		range->snapshot = snapshot;
@@ -3221,6 +3277,7 @@ mach_vm_copy(
 	}
 
 	if (dtape_copy_snapshot_range(map, source_address, size, dest_address)) {
+		dtape_note_range_origin(map, source_address, size, dest_address);
 		return KERN_SUCCESS;
 	}
 
@@ -3238,6 +3295,8 @@ mach_vm_copy(
 
 		if (KERN_SUCCESS != kr) {
 			vm_map_copy_discard(copy);
+		} else {
+			dtape_note_range_origin(map, source_address, size, dest_address);
 		}
 	}
 	return kr;

@@ -16,13 +16,16 @@ a copy of the task's memory as of that call.
   changes each time;
 - a copy is copied on with `mach_vm_copy()`: whole, in part, after it was written, to and from any address, to memory that
   can't be written, to shared memory, to an overlapping range, and to memory that children don't inherit or share;
+- entries are made for memory that was itself copied with `mach_vm_copy()`: after the source or the copy was written,
+  unmapped or replaced, for a copy of a copy, and for memory that is such a copy in part only;
 - an entry with a copy of read-only memory can still be mapped writable (a quirk).
 
 These checks only use the public interface and pass on macOS 27.3 (arm64), 26.7.3 (x86_64) and 10.14.4 (x86_64).
 
 With the argument `shared` the program checks how Darling does it: from the second one on, entries with copies of the
 same 1 MB to 16 MB have one memory object, as long as the contents stay the same, also when a task does this for a few
-ranges in turn or has moved the contents, and `mach_vm_copy()` of such a copy shares it too. That is not part of the contract.
+ranges in turn, has moved the contents, or makes a new copy with `mach_vm_copy()` for each entry. `mach_vm_copy()` of
+such a copy shares it too. That is not part of the contract.
 
 `memory-entry-copy.sh` runs both:
 

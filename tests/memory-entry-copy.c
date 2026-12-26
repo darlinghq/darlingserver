@@ -478,6 +478,106 @@ static void test_entries_with_copies(uint8_t* source, mach_port_t unused)
 		KR(mach_port_deallocate(mach_task_self(), entries[i]));
 }
 
+static uint8_t* vm_copied(const void* source)
+{
+	uint8_t* p = allocate(g_size);
+	KR(mach_vm_copy(mach_task_self(), (uintptr_t)source, g_size, (uintptr_t)p));
+	return p;
+}
+
+static uint8_t* copy_through_new_entry(uint8_t* source);
+
+// a copy through a new entry for p has these contents now
+static void check_served(uint8_t* p, unsigned seed)
+{
+	uint8_t* copy = copy_through_new_entry(p);
+	CHECK(holds(copy, g_size, 0, seed));
+	unmap(copy, g_size);
+}
+
+// serves copies of the source made with mach_vm_copy(), so that Darling knows it as a range that is copied often
+static void serve_copies(uint8_t* source, unsigned seed)
+{
+	for (int i = 0; i < 3; i++) {
+		uint8_t* p = vm_copied(source);
+		check_served(p, seed);
+		unmap(p, g_size);
+	}
+}
+
+// Entries for memory that was itself copied with mach_vm_copy(): each has the contents of the memory it was made for,
+// whatever happened to the memory that was copied, or to the copy.
+static void test_entries_for_vm_copies(uint8_t* source, mach_port_t unused)
+{
+	(void)unused;
+	const mach_port_t task = mach_task_self();
+	fill(source, g_size, 100);
+	serve_copies(source, 100);
+
+	uint8_t* p = vm_copied(source);
+	uint8_t* written = vm_copied(source);
+	uint8_t* chained = vm_copied(p);
+	fill(written, g_size, 101); // the copy changes
+	check_served(written, 101);
+	check_served(written, 101);
+	check_served(p, 100);
+	written[g_size - 1] ^= 0xff; // in the last byte only
+	uint8_t* copy = copy_through_new_entry(written);
+	CHECK(memcmp(copy, written, g_size) == 0);
+	unmap(copy, g_size);
+	source[g_size - 1] ^= 0xff; // the source changes
+	check_served(p, 100);
+	check_served(chained, 100);
+	fill(source, g_size, 102);
+	check_served(p, 100);
+	check_served(chained, 100);
+	check_served(source, 102);
+	serve_copies(source, 102);
+	fill(p, g_size, 103); // the middle of the chain changes
+	check_served(chained, 100);
+	check_served(p, 103);
+
+	if (g_size >= 8 * g_page) { // an entry for memory that is a copy in part only
+		const size_t shift = 2 * g_page;
+		uint8_t* both = allocate(2 * g_size);
+		fill(both, 2 * g_size, 104);
+		KR(mach_vm_copy(task, (uintptr_t)source, g_size, (uintptr_t)both + shift));
+		for (int i = 0; i < 3; i++) {
+			copy = copy_through_new_entry(both);
+			CHECK(holds(copy, shift, 0, 104) && holds(copy + shift, g_size - shift, 0, 102));
+			unmap(copy, g_size);
+			copy = copy_through_new_entry(both + g_size);
+			CHECK(holds(copy, shift, g_size - shift, 102) && holds(copy + shift, g_size - shift, g_size + shift, 104));
+			unmap(copy, g_size);
+		}
+		// another copy over a part of the first one
+		KR(mach_vm_copy(task, (uintptr_t)p, g_size, (uintptr_t)both + 2 * shift));
+		copy = copy_through_new_entry(both + shift);
+		CHECK(holds(copy, shift, 0, 102) && holds(copy + shift, g_size - shift, 0, 103));
+		unmap(copy, g_size);
+		unmap(both, 2 * g_size);
+	}
+
+	// the source is gone, then something else is there
+	uint8_t* old = vm_copied(source);
+	uint8_t* later = vm_copied(source);
+	KR(mach_vm_deallocate(task, (uintptr_t)source, g_size));
+	check_served(old, 102);
+	mach_vm_address_t address = (uintptr_t)source;
+	KR(mach_vm_allocate(task, &address, g_size, VM_FLAGS_FIXED));
+	fill(source, g_size, 105);
+	check_served(later, 102);
+	check_served(source, 105);
+	// and the same for a copy
+	KR(mach_vm_deallocate(task, (uintptr_t)old, g_size));
+	address = (uintptr_t)old;
+	KR(mach_vm_allocate(task, &address, g_size, VM_FLAGS_FIXED));
+	CHECK(old[0] == 0 && old[g_size - 1] == 0);
+	fill(old, g_size, 106);
+	check_served(old, 106);
+	unmap(old, g_size); unmap(later, g_size); unmap(p, g_size); unmap(written, g_size); unmap(chained, g_size);
+}
+
 static void test_ordinary_memory(uint8_t* source, mach_port_t entry)
 {
 	fill(source, g_size, 6);
@@ -640,6 +740,31 @@ static uint8_t* copy_through_new_entry(uint8_t* source)
 	return p;
 }
 
+// the range that is served is copied to a new address each time
+static void shared_vm_copies(void)
+{
+	uint8_t* source = allocate(g_size);
+	uint8_t *served[8], *copies[8];
+	fill(source, g_size, 12);
+	for (int i = 0; i < 8; i++) {
+		if (i == 4) { // a copy that is written, and served again, takes nothing from the others
+			fill(served[0], g_size, 13);
+			unmap(copy_through_new_entry(served[0]), g_size);
+			unmap(copy_through_new_entry(served[0]), g_size);
+		}
+		served[i] = vm_copied(i == 6 ? served[5] : source); // one is a copy of a copy
+		copies[i] = copy_through_new_entry(served[i]);
+		CHECK(holds(copies[i], g_size, 0, 12));
+		CHECK(i < 2 || top_info(copies[i]).obj_id == top_info(copies[1]).obj_id);
+	}
+	CHECK(top_info(copies[1]).share_mode == SM_COW);
+	for (int i = 0; i < 8; i++) {
+		unmap(served[i], g_size);
+		unmap(copies[i], g_size);
+	}
+	unmap(source, g_size);
+}
+
 static void shared(void)
 {
 	g_size = 8 * 1024 * 1024;
@@ -696,6 +821,7 @@ static void shared(void)
 	a[0] ^= 0xff;
 	b[g_page + 1] ^= 0xff;
 	CHECK(b[g_page] == a[0] && a[1] == b[g_page + 1] && memcmp(third, source, g_size) == 0);
+	shared_vm_copies();
 	printf("PASS\n");
 }
 
@@ -735,7 +861,7 @@ int main(int argc, char** argv)
 		g_size = sizes[i];
 		void (*const tests[])(uint8_t*, mach_port_t) = {
 			test_writes_to_the_entry, test_writes_to_a_copy, test_partial_ranges, test_ordinary_memory, test_fork, test_other_tasks,
-			test_entries_with_copies, test_quirk_copy_entry_rights, test_vm_copy,
+			test_entries_with_copies, test_entries_for_vm_copies, test_quirk_copy_entry_rights, test_vm_copy,
 		};
 		// a new entry each time, as what Darling does depends on the earlier copies of the entry
 		for (size_t j = 0; j < sizeof(tests) / sizeof(tests[0]); j++) {
