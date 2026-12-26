@@ -518,6 +518,9 @@ mach_msg_receive_results_for_receiver(
 			 * so hold the message, which is still intact, and have libsystem_kernel make the same call
 			 * again once the signal has been handled; that call gets this message (see
 			 * mach_msg_overwrite_trap()). The regions mapped so far are kept for it.
+			 *
+			 * A call that has also sent a message must not send it twice: libsystem_kernel then makes only the
+			 * receive again.
 			 */
 			dthread->pending_receive_kmsg = kmsg;
 			dthread->pending_receive_object = object;
@@ -525,7 +528,7 @@ mach_msg_receive_results_for_receiver(
 			if (sizep) {
 				*sizep = 0;
 			}
-			return -DSERVER_RPC_RESTART;
+			return (option & MACH_SEND_MSG) ? -DSERVER_RPC_RESTART_RECEIVE : -DSERVER_RPC_RESTART;
 		}
 		/* any other failure is reported by the copyout, as without the reservation */
 		io_release(object);
@@ -858,8 +861,8 @@ mach_msg_overwrite_trap(
 			.address = args->rcv_auxiliary_size ? args->rcv_auxiliary : 0,
 			.capacity = args->rcv_auxiliary_size,
 		};
-		/* only a receive-only call can be made again without repeating anything (see mach_msg_receive_results()) */
-		rcv_dthread->receive_restart_allowed = !(option & MACH_SEND_MSG);
+		/* the receive can be made again if a signal interrupts it (see mach_msg_receive_results()) */
+		rcv_dthread->receive_restart_allowed = true;
 		if (rcv_dthread->pending_receive_kmsg != IKM_NULL && rcv_dthread->pending_receive_object == object) {
 			/* the receive restarted after a signal: it gets the message it had already dequeued */
 			self->ith_kmsg = rcv_dthread->pending_receive_kmsg;
