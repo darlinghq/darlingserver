@@ -3750,6 +3750,11 @@ thread_set_exception_ports(
 		return KERN_INVALID_ARGUMENT;
 	}
 
+#ifdef __DARLING__
+	if (!exception_behavior_is_valid(IP_VALID(new_port), new_behavior)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+#else
 	if (IP_VALID(new_port)) {
 		switch (new_behavior & ~MACH_EXCEPTION_MASK) {
 		case EXCEPTION_DEFAULT:
@@ -3761,6 +3766,7 @@ thread_set_exception_ports(
 			return KERN_INVALID_ARGUMENT;
 		}
 	}
+#endif // __DARLING__
 
 	if (IP_VALID(new_port) && (new_port->ip_immovable_receive || new_port->ip_immovable_send)) {
 		return KERN_INVALID_RIGHT;
@@ -3850,6 +3856,11 @@ task_set_exception_ports(
 		return KERN_INVALID_ARGUMENT;
 	}
 
+#ifdef __DARLING__
+	if (!exception_behavior_is_valid(IP_VALID(new_port), new_behavior)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+#else
 	if (IP_VALID(new_port)) {
 		switch (new_behavior & ~MACH_EXCEPTION_MASK) {
 		case EXCEPTION_DEFAULT:
@@ -3861,6 +3872,7 @@ task_set_exception_ports(
 			return KERN_INVALID_ARGUMENT;
 		}
 	}
+#endif // __DARLING__
 
 	if (IP_VALID(new_port) && (new_port->ip_immovable_receive || new_port->ip_immovable_send)) {
 		return KERN_INVALID_RIGHT;
@@ -3979,6 +3991,11 @@ thread_swap_exception_ports(
 		return KERN_INVALID_ARGUMENT;
 	}
 
+#ifdef __DARLING__
+	if (!exception_behavior_is_valid(IP_VALID(new_port), new_behavior)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+#else
 	if (IP_VALID(new_port)) {
 		switch (new_behavior & ~MACH_EXCEPTION_MASK) {
 		case EXCEPTION_DEFAULT:
@@ -3990,6 +4007,7 @@ thread_swap_exception_ports(
 			return KERN_INVALID_ARGUMENT;
 		}
 	}
+#endif // __DARLING__
 
 	if (IP_VALID(new_port) && (new_port->ip_immovable_receive || new_port->ip_immovable_send)) {
 		return KERN_INVALID_RIGHT;
@@ -4107,6 +4125,11 @@ task_swap_exception_ports(
 		return KERN_INVALID_ARGUMENT;
 	}
 
+#ifdef __DARLING__
+	if (!exception_behavior_is_valid(IP_VALID(new_port), new_behavior)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+#else
 	if (IP_VALID(new_port)) {
 		switch (new_behavior & ~MACH_EXCEPTION_MASK) {
 		case EXCEPTION_DEFAULT:
@@ -4118,6 +4141,7 @@ task_swap_exception_ports(
 			return KERN_INVALID_ARGUMENT;
 		}
 	}
+#endif // __DARLING__
 
 	if (IP_VALID(new_port) && (new_port->ip_immovable_receive || new_port->ip_immovable_send)) {
 		return KERN_INVALID_RIGHT;

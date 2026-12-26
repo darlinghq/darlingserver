@@ -50,6 +50,25 @@ struct exception_action {
 	struct label            * XNU_PTRAUTH_SIGNED_PTR("exception_action.label") label; /* MAC label associated with action */
 };
 
+#ifdef __DARLING__
+/*
+ * Whether the calls that set exception ports take a behavior (as seen on macOS 26):
+ * the flags are checked even without a port, the kind of message only with one.
+ */
+static inline boolean_t
+exception_behavior_is_valid(boolean_t has_port, exception_behavior_t behavior)
+{
+	unsigned int kind = behavior & ~MACH_EXCEPTION_MASK;
+
+	if (!(behavior & MACH_EXCEPTION_CODES) &&
+	    ((behavior & MACH_EXCEPTION_BACKTRACE_PREFERRED) || kind == EXCEPTION_IDENTITY_PROTECTED)) {
+		return FALSE;
+	}
+
+	return !has_port || (kind >= EXCEPTION_DEFAULT && kind <= EXCEPTION_STATE_IDENTITY_PROTECTED);
+}
+#endif // __DARLING__
+
 /* Initialize global state needed for exceptions. */
 extern void exception_init(void);
 
