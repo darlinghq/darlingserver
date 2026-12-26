@@ -246,6 +246,43 @@ static void testMirrorUnwritableDirectory() {
 	chmod(at("u/upper/System/Frameworks").c_str(), 0755);
 }
 
+// The files of /etc that are changed in place become the user's own; what the user has is kept.
+static void testMirrorEditedFiles() {
+	mkdirs("e");
+	for (const char* dir: { "e/lower", "e/lower/private", "e/lower/private/etc", "e/new", "e/new/private",
+			"e/new/private/etc", "e/used", "e/used/private", "e/used/private/etc", "e/linked", "e/linked/private", "e/none" }) {
+		mkdirs(dir);
+	}
+	writeFile("e/lower/private/etc/shells", "/bin/sh\n", 0644, 2000);
+	writeFile("e/lower/private/etc/hosts", "127.0.0.1 localhost\n", 0644, 2000);
+	writeFile("e/lower/private/etc/services", "ssh 22/tcp\n", 0644, 2000);
+	writeFile("e/used/private/etc/shells", "edited\n", 0600, 1000);
+	makeOutside("e/outside");
+	makeLink("../../../outside/victim", "e/used/private/etc/hosts", 1000);
+	makeLink("../../outside", "e/linked/private/etc", 1000);
+
+	int lower = openDir("e/lower");
+	for (const char* prefix: { "e/new", "e/used", "e/linked", "e/none" }) {
+		int upper = openDir(prefix);
+		mirrorEditedFiles(lower, upper);
+		close(upper);
+	}
+	close(lower);
+
+	int shells = open(at("e/new/private/etc/shells").c_str(), O_WRONLY | O_APPEND);
+	CHECK(shells >= 0 && write(shells, "/bin/new\n", 9) == 9, "the user can add to the prefix's shells");
+	close(shells);
+	CHECK(readFile("e/new/private/etc/shells") == "/bin/sh\n/bin/new\n" && modeOf("e/new/private/etc/shells") == 0644, "which began as the image's");
+	CHECK(readFile("e/lower/private/etc/shells") == "/bin/sh\n", "the image's file does not change");
+	CHECK(readFile("e/new/private/etc/hosts") == "127.0.0.1 localhost\n", "hosts is copied too");
+	CHECK(!exists("e/new/private/etc/services"), "other files stay the image's");
+	CHECK(readFile("e/used/private/etc/shells") == "edited\n" && modeOf("e/used/private/etc/shells") == 0600, "a file the prefix has is kept, also an older one");
+	CHECK(linkTarget("e/used/private/etc/hosts") == "../../../outside/victim", "so is a link");
+	CHECK(!exists("e/none/private"), "a prefix without /private/etc gets none");
+	CHECK(!exists("e/outside/shells") && !exists("e/outside/hosts"), "an /etc that is a link is not followed");
+	outsideUntouched("e/outside", "copying the edited files does not follow a link");
+}
+
 static void testCopy() {
 	mkdirs("c");
 	mkdirs("c/lower");
@@ -391,25 +428,30 @@ static void testInterruptedCopy() {
 	}
 	close(probe);
 	writeFile("interrupted/lower/data", "complete", 04755, 2000);
-	// Stop the writer after one byte, before it can clean up a partial copy.
-	pid_t child = fork();
-	if (child == 0) {
-		const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
-		if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
-			setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
-		copyTree(lower, upper, false);
-		_exit(3);
+	// the ordinary copy and the one that only adds what is missing
+	bool (*const copies[])(int, int) = { [](int from, int to) { return copyTree(from, to, false); }, fillTree };
+	for (auto copy: copies) {
+		// Stop the writer after one byte, before it can clean up a partial copy.
+		pid_t child = fork();
+		if (child == 0) {
+			const struct rlimit limit = { 1, 1 }, noCore = { 0, 0 };
+			if (setrlimit(RLIMIT_CORE, &noCore) != 0 || signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
+				setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+			copy(lower, upper);
+			_exit(3);
+		}
+		int status = 0;
+		CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+			WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
+		struct stat st;
+		CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
+			"an interrupted copy leaves no partial installation name");
+		CHECK(copy(lower, upper) && readFile("interrupted/upper/data") == "complete" &&
+			modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
+			st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
+			"retry publishes complete contents and metadata with set-ID stripped");
+		CHECK(unlinkat(upper, "data", 0) == 0, "remove the copy");
 	}
-	int status = 0;
-	CHECK(child > 0 && waitpid(child, &status, 0) == child &&
-		WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ, "interrupt a partial prefix write");
-	struct stat st;
-	CHECK(fstatat(upper, "data", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT,
-		"an interrupted copy leaves no partial installation name");
-	CHECK(copyTree(lower, upper, false) && readFile("interrupted/upper/data") == "complete" &&
-		modeOf("interrupted/upper/data") == 0755 && lstatOk("interrupted/upper/data", st) &&
-		st.st_mtime == 2000 && readFile("interrupted/lower/data") == "complete",
-		"retry publishes complete contents and metadata with set-ID stripped");
 	close(upper);
 	close(lower);
 }
@@ -567,6 +609,7 @@ int main(int argc, char** argv) {
 	testDirChecks();
 	testMirror();
 	testMirrorUnwritableDirectory();
+	testMirrorEditedFiles();
 	testCopy();
 	testCopyWithoutOwners();
 	testCopiedLinks();

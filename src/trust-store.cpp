@@ -24,9 +24,7 @@
 #include <openssl/pem.h>
 
 #include <fcntl.h>
-#include <linux/openat2.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -35,6 +33,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+
+#include "linux-syscalls.h"
+
+// struct open_how and its flags from linux/openat2.h, which headers older than Linux 5.6 lack
+struct OpenHow {
+	uint64_t flags;
+	uint64_t mode;
+	uint64_t resolve;
+};
+static constexpr uint64_t resolveNoMagiclinks = 0x02;
+static constexpr uint64_t resolveInRoot = 0x10;
 
 static constexpr uint32_t storeMagic = 0x44544331;
 static constexpr uint32_t storeVersion = 1;
@@ -201,10 +210,9 @@ int DarlingServer::TrustStore::openBeneath(int rootFd, const std::string& guestP
 		start = end + 1;
 	}
 
-	struct open_how how;
-	memset(&how, 0, sizeof(how));
+	OpenHow how = {};
 	how.flags = O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK;
-	how.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+	how.resolve = resolveInRoot | resolveNoMagiclinks;
 
 	int fd = static_cast<int>(syscall(SYS_openat2, rootFd, guestPath.c_str(), &how, sizeof(how)));
 	if (fd < 0) {

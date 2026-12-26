@@ -117,6 +117,8 @@ namespace DarlingServer {
 		HardwareBreakpoints::ThreadBreakpoints _hwBreakpoints;
 		std::function<void()> _continuationCallback = nullptr;
 		bool _running = false;
+		// a worker was scheduled while another still ran this thread; the running worker reschedules it when done
+		bool _rerunRequested = false;
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
 		// CLOCK_MONOTONIC time at which `_activeCall` became active, for the state dump; guarded by `_rwlock`
@@ -125,6 +127,9 @@ namespace DarlingServer {
 		std::shared_ptr<Thread> _impersonating = nullptr;
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
+		// a call stored under the override (a nested interrupt_enter) had its schedule used up resuming the interrupted
+		// call; `doneWorking` schedules it once after the override clears
+		bool _runPendingCallAfterOverride = false;
 		dtape_semaphore_t* _s2cPerformSempahore = nullptr;
 		dtape_semaphore_t* _s2cReplySempahore = nullptr;
 		std::optional<Message> _s2cReply = std::nullopt;
@@ -334,7 +339,7 @@ namespace DarlingServer {
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
-		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite);
+		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool copyOnWrite = false);
 		void changeProtection(uintptr_t address, size_t pageCount, int protection);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);
 

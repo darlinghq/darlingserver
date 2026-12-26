@@ -54,7 +54,15 @@ typedef struct dtape_thread {
 #define dtape_mutex_lock(mutex) ((void)(mutex))
 #define dtape_mutex_unlock(mutex) ((void)(mutex))
 #define dtape_condvar_signal(condvar, count) ((void)(condvar), (void)(count))
-typedef struct dtape_task { bool has_sigexc; } dtape_task_t;
+typedef struct dtape_task {
+	bool has_sigexc;
+	int sigexc_stop_lock;
+	unsigned sigexc_stops;
+	int sigexc_stop_signal;
+	bool sigexc_stop_unreported;
+} dtape_task_t;
+#define libsimple_lock_lock(lock) ((void)(lock))
+#define libsimple_lock_unlock(lock) ((void)(lock))
 
 static dtape_task_t task;
 static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) { (void)thread; return &task; }
@@ -71,13 +79,15 @@ static void exception_triage_thread(exception_type_t exception, mach_exception_d
 	raised_codes[1] = count > 1 ? codes[1] : 0;
 }
 
-static void bsd_exception(exception_type_t exception, mach_exception_data_type_t* codes, mach_msg_type_number_t count) {
+// what the debugger's exception handler answers, and the signal its wait4() reports while it holds the exception
+static kern_return_t handler_result;
+static int reported_while_held;
+static int reported_stop(void);
+static kern_return_t bsd_exception(exception_type_t exception, mach_exception_data_type_t* codes, mach_msg_type_number_t count) {
 	exception_triage_thread(exception, codes, count, NULL);
+	reported_while_held = reported_while_held == -1 ? reported_stop() : 0;
+	return handler_result;
 }
-
-// the stop a debugger's wait4() reports while a signal exception is handled; no case here raises one
-static void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) { (void)task; (void)bsd_signal_number; }
-static void dtape_task_sigexc_stop_end(dtape_task_t* task) { (void)task; }
 
 static int pending_signal;
 static void set_pending_signal(void* context, int signal) { (void)context; pending_signal = signal; }
@@ -149,7 +159,56 @@ static void check(const char* what, int linux_signal, int si_code, uintptr_t add
 	check_thread(NULL, what, linux_signal, si_code, address, exception, code, subcode, bsd_signal);
 }
 
+static int reported_stop(void) {
+	int signal = 0;
+	return dtape_task_take_sigexc_stop(&task, &signal) ? signal : 0;
+}
+
 #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL: " __VA_ARGS__); printf("\n"); failures++; } } while (0)
+
+// a signal sent to a process attached with PT_ATTACHEXC; returns the signal its thread goes on with
+static int send_signal(int signal) {
+	dtape_thread_t thread = {0};
+	raised = pending_signal = 0;
+	dtape_thread_process_signal(&thread, signal, 0, LINUX_SI_USER, 0);
+	CHECK(raised == 1 && raised_exception == EXC_SOFTWARE && raised_codes[0] == EXC_SOFT_SIGNAL && raised_codes[1] == signal,
+		"signal %d raised exception %d with codes %lld, %lld", signal, raised_exception, (long long)raised_codes[0], (long long)raised_codes[1]);
+	return pending_signal;
+}
+
+static void test_signal_stops(void) {
+	dtape_task_set_sigexc_enabled(&task, true);
+
+	// a debugger that takes the exceptions: the stop is there while it holds one, once, and over with its reply
+	handler_result = KERN_SUCCESS;
+	reported_while_held = -1;
+	CHECK(send_signal(SIGUSR1) == 0, "a signal the debugger took was delivered");
+	CHECK(reported_while_held == SIGUSR1 && reported_stop() == 0, "held exception: stop %d reported, or reported again", reported_while_held);
+	send_signal(SIGUSR1);
+	CHECK(reported_stop() == 0, "a stop the debugger ended is still reported");
+
+	// no handler, as on macOS 26.7.3: the signal is delivered, and the last stop reported once
+	handler_result = KERN_FAILURE;
+	CHECK(send_signal(SIGSTOP) == 0, "the SIGSTOP of an attach was delivered");
+	int stop = reported_stop();
+	CHECK(stop == SIGSTOP && reported_stop() == 0, "attach: stop %d reported, or reported twice", stop);
+	CHECK(send_signal(SIGUSR1) == SIGUSR1, "SIGUSR1 was not delivered");
+	CHECK(send_signal(SIGUSR2) == SIGUSR2, "SIGUSR2 was not delivered");
+	stop = reported_stop();
+	CHECK(stop == SIGUSR2 && reported_stop() == 0, "two signals: stop %d reported, or reported twice", stop);
+
+	// a detach ends a stop nobody waited for
+	send_signal(SIGUSR1);
+	dtape_task_set_sigexc_enabled(&task, false);
+	CHECK(reported_stop() == 0, "a stop is reported after a detach");
+	// PT_ATTACHEXC sends its SIGSTOP before it enables the exceptions, which are still on if the last tracer just ended
+	dtape_task_set_sigexc_enabled(&task, true);
+	send_signal(SIGSTOP);
+	dtape_task_set_sigexc_enabled(&task, true);
+	CHECK(reported_stop() == SIGSTOP, "the stop of an attach is lost when it comes before the enabling");
+	dtape_task_set_sigexc_enabled(&task, false);
+	CHECK(task.sigexc_stops == 0, "%u stops left", task.sigexc_stops);
+}
 
 #if !defined(__aarch64__)
 // dr7 for one slot: local enable, condition (R/W bits) and length bits
@@ -382,6 +441,7 @@ static void test_arm64_single_step(void) {
 #endif
 
 int main(void) {
+	test_signal_stops();
 	const uintptr_t a = 0x7f0012345000;
 
 	// observed on macOS 27 (x86_64 under Rosetta, and arm64) with a thread exception port and a

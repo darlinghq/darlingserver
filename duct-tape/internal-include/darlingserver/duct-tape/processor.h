@@ -9,4 +9,9 @@ void dtape_processor_init(void);
 // returns false if they can't be read (or there is no such CPU).
 bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4]);
 
+// the CPU type and subtype that host_info(), processor_info() and so the hw.cputype and
+// hw.cpusubtype sysctls report for the host
+cpu_type_t dtape_host_cpu_type(void);
+cpu_subtype_t dtape_host_cpu_subtype(void);
+
 #endif // _DARLINGSERVER_DUCT_TAPE_PROCESOR_H_

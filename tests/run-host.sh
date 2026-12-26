@@ -26,8 +26,10 @@
 #              text is read through Thread::runBlocking(). A Process stand-in looks up this process.
 #   process_state  includes closeInheritedFds() and sanitizeProcessState() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
-#   prefix_preinit  includes wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
-#              (tests/host/extract-static.sh) and runs them on prefixes in a private directory.
+#   prefix_preinit  includes openDirBelowWalk(), openDirBelow(), wipeDir() and darlingPreInit() cut out of <source-root>/src/darlingserver.cpp
+#              (tests/host/extract-static.sh) and runs them on prefixes in a private directory, then,
+#              where user namespaces allow it, on prefixes with mounts under /var/run; a second build without
+#              SYS_openat2 runs the same checks through the openat walk.
 #   launchd_handshake  includes sendReadyByte() and readReadyByte() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   overlay_usable  includes overlayIsUsable() cut out of <source-root>/src/darlingserver.cpp
@@ -44,6 +46,8 @@
 #              children that make their own user namespaces, and the libexec override rule.
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
+#   thread_id_lookup  includes readInnermostNSpid(), probeThreadByNSID() and scanThreadByNSID() cut out of
+#              <source-root>/src/thread.cpp and looks up the threads of a child in its own PID namespace.
 #   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
 #              checks native early completion and controlled notification lifetime ordering.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
@@ -146,9 +150,14 @@ case $test in
 		$cxx $flags -DPROCESS_STATE_INC="\"$work/process_state.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	prefix_preinit)
-		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" wipeDir darlingPreInit > "$work/prefix_preinit.inc"
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" openDirBelowWalk openDirBelow wipeDir darlingPreInit > "$work/prefix_preinit.inc"
 		$cxx $flags -DPREFIX_PREINIT_INC="\"$work/prefix_preinit.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
-    ;;
+		"$work/t" "$work"
+		"$work/t" mounts "$work" || [ $? = 77 ]
+		$cxx $flags -DPREFIX_PREINIT_NO_OPENAT2 -DPREFIX_PREINIT_INC="\"$work/prefix_preinit.inc\"" -o "$work/t_walk" "$here/host/${test}_test.cpp"
+		"$work/t_walk" "$work"
+		exit
+		;;
 	launchd_handshake)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" sendReadyByte readReadyByte > "$work/launchd_handshake.inc"
 		$cxx $flags -DLAUNCHD_HANDSHAKE_INC="\"$work/launchd_handshake.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
@@ -175,6 +184,11 @@ case $test in
 	run_mode)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
 		$cxx $flags -I"$work" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/run-mode.cpp"
+		;;
+	thread_id_lookup)
+		grep '^#define THREAD_ID_PROBE_WINDOW ' "$root/src/thread.cpp" > "$work/thread_id_lookup.inc"
+		"$here/host/extract-static.sh" "$root/src/thread.cpp" readInnermostNSpid probeThreadByNSID scanThreadByNSID >> "$work/thread_id_lookup.inc"
+		$cxx $flags -pthread -DTHREAD_ID_LOOKUP_INC="\"$work/thread_id_lookup.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"

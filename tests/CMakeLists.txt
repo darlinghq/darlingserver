@@ -59,6 +59,9 @@ target_link_libraries(dserver_platform_identity_test PRIVATE ${OPENSSL_CRYPTO_LI
 # the IOSurface service's surfaces, holds and descriptors
 dserver_host_test(iosurface_registry SOURCES ${host}/iosurface_registry_test.cpp ${root}/src/iosurface.cpp)
 
+# NECP client evaluation against a made-up network
+dserver_host_test(necp_evaluator SOURCES ${host}/necp_evaluator_test.cpp ${root}/src/necp-evaluator.cpp)
+
 # root-mode prefix setup helpers; run as an ordinary user in a private directory
 dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${root}/src/prefix-setup.cpp)
 
@@ -94,7 +97,7 @@ add_custom_command(
 	OUTPUT ${gen}/prefix_preinit.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/prefix_preinit.inc
-		${host}/extract-static.sh ${root}/src/darlingserver.cpp wipeDir darlingPreInit
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp openDirBelowWalk openDirBelow wipeDir darlingPreInit
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -207,7 +210,7 @@ add_custom_command(
 add_custom_command(
 	OUTPUT ${gen}/exception_codes.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
-	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc
+	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc ${CMAKE_SYSTEM_PROCESSOR}
 	DEPENDS ${host}/exception-codes-inc.sh ${root}/duct-tape/src/thread.c
 	VERBATIM
 )
@@ -268,8 +271,18 @@ set_tests_properties(darlingserver_vchroot PROPERTIES TIMEOUT 25 FAIL_REGULAR_EX
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")
 
+add_custom_target(dserver_prefix_preinit_inc DEPENDS ${gen}/prefix_preinit.inc)
 dserver_host_test(prefix_preinit TEMP_DIR SOURCES ${host}/prefix_preinit_test.cpp ${gen}/prefix_preinit.inc)
 target_compile_definitions(dserver_prefix_preinit_test PRIVATE PREFIX_PREINIT_INC="${gen}/prefix_preinit.inc")
+add_dependencies(dserver_prefix_preinit_test dserver_prefix_preinit_inc)
+add_test(NAME darlingserver_prefix_preinit_mounts
+	COMMAND ${host}/with-temp-dir.sh $<TARGET_FILE:dserver_prefix_preinit_test> mounts)
+# 77 without unprivileged user namespaces
+set_tests_properties(darlingserver_prefix_preinit_mounts PROPERTIES SKIP_RETURN_CODE 77)
+# the same cut without SYS_openat2, so every open runs through the openat walk (no mounts run: it does not refuse them)
+dserver_host_test(prefix_preinit_walk TEMP_DIR SOURCES ${host}/prefix_preinit_test.cpp ${gen}/prefix_preinit.inc)
+target_compile_definitions(dserver_prefix_preinit_walk_test PRIVATE PREFIX_PREINIT_INC="${gen}/prefix_preinit.inc" PREFIX_PREINIT_NO_OPENAT2)
+add_dependencies(dserver_prefix_preinit_walk_test dserver_prefix_preinit_inc)
 
 dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp ${gen}/launchd_handshake.inc)
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
@@ -283,6 +296,18 @@ target_compile_definitions(dserver_socket_path_length_test PRIVATE SOCKET_PATH_L
 
 dserver_host_test(thread_discovery SOURCES ${host}/thread_discovery_test.cpp ${gen}/thread_discovery.inc)
 target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVERY_INC="${gen}/thread_discovery.inc")
+
+add_custom_command(
+	OUTPUT ${gen}/thread_id_lookup.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "grep '^#define THREAD_ID_PROBE_WINDOW ' \"$1\" > \"$0\" && \"$2\" \"$1\" readInnermostNSpid probeThreadByNSID scanThreadByNSID >> \"$0\""
+		${gen}/thread_id_lookup.inc ${root}/src/thread.cpp ${host}/extract-static.sh
+	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+dserver_host_test(thread_id_lookup SOURCES ${host}/thread_id_lookup_test.cpp ${gen}/thread_id_lookup.inc)
+target_compile_definitions(dserver_thread_id_lookup_test PRIVATE THREAD_ID_LOOKUP_INC="${gen}/thread_id_lookup.inc")
+set_tests_properties(darlingserver_thread_id_lookup PROPERTIES TIMEOUT 20)
 
 dserver_host_test(kernel_sync SOURCES ${host}/kernel_sync_test.cpp ${gen}/kernel_sync.inc)
 target_compile_definitions(dserver_kernel_sync_test PRIVATE KERNEL_SYNC_INC="${gen}/kernel_sync.inc")

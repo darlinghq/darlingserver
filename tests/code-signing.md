@@ -20,6 +20,17 @@ The x86_64 slice must return the same signed end as
 that a modified code page is rejected. The server verifies the CMS signature
 and Apple's certificate chain locally. Revocation service integration is pending.
 
+To check `CS_ENTITLEMENTS_VALIDATED`, pass an application from the Mac App Store or signed
+with Developer ID that has entitlements (and, for a universal binary, the offset of a slice):
+
+```sh
+DARLING_APPLE_SIGNED_APP=/path/to/App.app/Contents/MacOS/App DARLING_APPLE_SIGNED_APP_OFFSET=16384 \
+	tests/run-host.sh code_signing
+```
+
+The flag is set only for signatures whose certificate Apple issued; macOS also accepts a
+provisioning profile, which Darling does not check.
+
 `code_signing` compiles the unchanged `src/code-signing.cpp` and `src/trust-store.cpp` with the
 code signature parser and `duct-tape/src/csr.c`. It checks:
 

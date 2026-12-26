@@ -35,11 +35,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+// As many as fit into the largest port-action block that posix_spawn() takes.
+#define DTAPE_SPAWN_EXCEPTION_ACTIONS_MAX 682
+
+struct dtape_spawn_exception_action {
+	exception_mask_t mask;
+	ipc_port_t port;
+	exception_behavior_t behavior;
+	thread_state_flavor_t flavor;
+};
+
 struct dtape_spawn_port_actions {
 	bool set_bootstrap;
 	ipc_port_t bootstrap;
 	ipc_port_t* registered;
 	uint32_t registered_count;
+	struct dtape_spawn_exception_action* exceptions;
+	uint32_t exception_count;
 };
 
 static bool dtape_spawn_copy_port(uint32_t name, ipc_port_t* port) {
@@ -93,7 +105,33 @@ void dtape_spawn_port_actions_destroy(dtape_spawn_port_actions_t* actions) {
 		}
 		kfree(actions->registered, actions->registered_count * sizeof(ipc_port_t));
 	}
+	for (uint32_t i = 0; i < actions->exception_count; i++) {
+		dtape_spawn_release_port(actions->exceptions[i].port);
+	}
+	free(actions->exceptions);
 	free(actions);
+}
+
+int dtape_spawn_port_actions_add_exception(dtape_spawn_port_actions_t* actions, uint32_t mask, uint32_t name,
+		int32_t behavior, int32_t flavor) {
+	if (actions->exception_count == DTAPE_SPAWN_EXCEPTION_ACTIONS_MAX) {
+		return -EINVAL;
+	}
+	struct dtape_spawn_exception_action* exceptions = realloc(actions->exceptions,
+		(actions->exception_count + 1) * sizeof(*exceptions));
+	if (!exceptions) {
+		return -ENOMEM;
+	}
+	actions->exceptions = exceptions;
+	struct dtape_spawn_exception_action* action = &exceptions[actions->exception_count];
+	if (!dtape_spawn_copy_port(name, &action->port)) {
+		return -EINVAL;
+	}
+	action->mask = mask;
+	action->behavior = behavior;
+	action->flavor = flavor;
+	actions->exception_count++;
+	return 0;
 }
 
 int dtape_spawn_port_actions_prepare(const uint32_t* names, uint32_t bootstrap_count,
@@ -153,6 +191,13 @@ int dtape_spawn_port_actions_apply(dtape_task_t* child, dtape_spawn_port_actions
 		// The kernel consumed the send rights and the kalloc'd array.
 		actions->registered = NULL;
 		actions->registered_count = 0;
+	}
+	for (uint32_t i = 0; i < actions->exception_count; i++) {
+		struct dtape_spawn_exception_action* action = &actions->exceptions[i];
+		if (task_set_exception_ports(task, action->mask, action->port, action->behavior, action->flavor) != KERN_SUCCESS) {
+			return -EINVAL;
+		}
+		action->port = IP_NULL;
 	}
 	return 0;
 }
@@ -299,6 +344,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->sigexc_stop_unreported = false;
 	task->category_role = TASK_UNSPECIFIED;
 	task->sq_region = NULL;
+	task->guard_violations_logged = 0;
 	libsimple_lock_init(&task->debug_state_lock);
 	task->debug_state_set = false;
 	memset(task->debug_state, 0, sizeof(task->debug_state));
@@ -625,6 +671,11 @@ void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task)
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
 	// FIXME: we should probably have a lock for this
 	task->has_sigexc = enabled;
+	if (!enabled) {
+		libsimple_lock_lock(&task->sigexc_stop_lock);
+		task->sigexc_stop_unreported = false;
+		libsimple_lock_unlock(&task->sigexc_stop_lock);
+	}
 };
 
 void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
@@ -635,9 +686,9 @@ void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
 	libsimple_lock_unlock(&task->sigexc_stop_lock);
 };
 
-void dtape_task_sigexc_stop_end(dtape_task_t* task) {
+void dtape_task_sigexc_stop_end(dtape_task_t* task, bool keep_report) {
 	libsimple_lock_lock(&task->sigexc_stop_lock);
-	if (task->sigexc_stops > 0 && --task->sigexc_stops == 0) {
+	if (task->sigexc_stops > 0 && --task->sigexc_stops == 0 && !keep_report) {
 		task->sigexc_stop_unreported = false;
 	}
 	libsimple_lock_unlock(&task->sigexc_stop_lock);
@@ -647,7 +698,7 @@ bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number) {
 	bool stopped;
 
 	libsimple_lock_lock(&task->sigexc_stop_lock);
-	stopped = task->sigexc_stops > 0 && task->sigexc_stop_unreported;
+	stopped = task->sigexc_stop_unreported;
 	if (stopped) {
 		task->sigexc_stop_unreported = false;
 		*bsd_signal_number = task->sigexc_stop_signal;
@@ -926,7 +977,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 			} else if (flavor == TASK_BASIC_INFO_64) {
 				struct task_basic_info_64* info = (void*)task_info_out;
 
@@ -943,7 +994,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 #ifdef TASK_BASIC_INFO_64_2
 			} else if (flavor == TASK_BASIC_INFO_64_2) {
 				struct task_basic_info_64_2* info = (void*)task_info_out;
@@ -961,7 +1012,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 #endif
 			} else {
 				struct mach_task_basic_info* info = (void*)task_info_out;
@@ -979,7 +1030,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->user_time.microseconds = utimeus % USEC_PER_SEC;
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
-				info->policy = 0;
+				info->policy = POLICY_TIMESHARE;
 			}
 
 			return KERN_SUCCESS;

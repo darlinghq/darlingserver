@@ -61,6 +61,8 @@ typedef bool (*dtape_hook_current_thread_take_s2c_interrupted_f)(void);
 typedef uintptr_t (*dtape_hook_current_thread_take_stale_mapping_f)(size_t length);
 
 typedef bool (*dtape_hook_task_read_memory_f)(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length);
+// reads memory whatever its protection is (vm_remap() shares pages that the task itself cannot read)
+typedef bool (*dtape_hook_task_read_protected_memory_f)(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length);
 typedef bool (*dtape_hook_task_write_memory_f)(void* task_context, uintptr_t remote_address, const void* local_buffer, size_t length);
 typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool retain);
 typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
@@ -75,6 +77,8 @@ typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t
 typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
 typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
 typedef bool (*dtape_hook_fd_identity_f)(int fd, uint64_t* device, uint64_t* inode);
+// whether any of the task's memory is locked (mlock)
+typedef bool (*dtape_hook_task_has_locked_memory_f)(void* task_context);
 // opens the file (or shared memory object) with the given identity (see dtape_memory_region_info_t) through a descriptor the task
 // has open for it, and returns the new descriptor, or -1 if the task holds none; `size` receives the size of the object.
 // The caller closes the descriptor.
@@ -150,6 +154,7 @@ typedef struct dtape_hooks {
 
 	dtape_hook_task_read_memory_f task_read_memory;
 	dtape_hook_task_write_memory_f task_write_memory;
+	dtape_hook_task_read_protected_memory_f task_read_protected_memory;
 	dtape_hook_task_lookup_f task_lookup;
 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
 	dtape_hook_task_list_f task_list;
@@ -162,6 +167,7 @@ typedef struct dtape_hooks {
 	dtape_hook_task_map_file_f task_map_file;
 	dtape_hook_fd_identity_f fd_identity;
 	dtape_hook_task_open_mapped_file_f task_open_mapped_file;
+	dtape_hook_task_has_locked_memory_f task_has_locked_memory;
 	dtape_hook_task_get_next_region_f task_get_next_region;
 	dtape_hook_task_get_region_residency_f task_get_region_residency;
 	dtape_hook_task_change_protection_f task_change_protection;
