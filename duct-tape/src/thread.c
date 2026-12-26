@@ -2170,6 +2170,19 @@ thread_get_state_internal(
 	return KERN_FAILURE;
 }
 
+// How much room thread_get_state() needs for the state of a flavor. _MachineStateCount has the sizes of the host's
+// flavors. The flavors of a program that runs under an emulator have other sizes; the biggest state is enough for each
+// of them, and thread_get_state() returns the real size.
+mach_msg_type_number_t dtape_thread_state_count(thread_t thread, int flavor) {
+	const dserver_rpc_architecture_t architecture = dtape_task_for_xnu_task(thread->task)->architecture;
+#if __x86_64__ || __i386__
+	const bool native = architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_i386;
+#else
+	const bool native = architecture == dserver_rpc_architecture_arm64;
+#endif
+	return native ? _MachineStateCount[flavor] : THREAD_STATE_MAX;
+}
+
 kern_return_t
 thread_get_state(
 	thread_t                thread,
