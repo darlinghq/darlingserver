@@ -42,6 +42,12 @@ extracts the server's own x86 saved-state types and storage helpers
 (`dtape_thread_x86_state_set()`/`_get()`) and checks a round trip per flavor, the
 flavor numbers and sizes, and that a short count, the other width and an unknown
 flavor are refused.
+A ppc task and caller case checks that a load from big-endian guest buffers
+saves host-order words (the MIG stubs convert state arrays by the message's NDR
+record), and that a save, after one word of each state was changed, writes the
+buffers back big-endian and otherwise byte for byte. On every host the ppc
+storage helpers are also checked per flavor. The ppc branches in `thread_set_state()` and
+`thread_get_state_internal()` that call them are not covered on any host.
 Each case prints `CASE: <name>` first, so a failure or
 ASan report is attributed to it.
 

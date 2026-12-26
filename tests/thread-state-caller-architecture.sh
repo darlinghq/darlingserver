@@ -24,17 +24,33 @@ extract=$root/tests/host/extract-static.sh
     if grep -q '^static void dtape_thread_log_unimplemented_state(' "$work/thread.c"; then
         sh "$extract" "$work/thread.c" dtape_thread_log_unimplemented_state
     fi
+    if grep -q '^static void dtape_thread_ppc_swap_words(' "$work/thread.c"; then
+        sh "$extract" "$work/thread.c" dtape_thread_ppc_swap_words
+    fi
     sh "$extract" "$work/thread.c" dtape_thread_load_state_from_user dtape_thread_save_state_to_user
 } >"$work/state.inc"
 
 # The x86 guest's saved state on a server that is not x86 is stored through the server's own types and helpers;
 # the harness includes them, instead of its own copies, on such a host.
+if [[ $# -ge 1 ]]; then git -C "$root" show "$1:duct-tape/internal-include/darlingserver/duct-tape/thread.h" >"$work/thread.h"
+else cp "$root/duct-tape/internal-include/darlingserver/duct-tape/thread.h" "$work/thread.h"; fi
+# The ppc state types, flavors and storage helpers, where the revision has them. The helpers take a state struct of
+# their own, as the server's union needs the x86 types.
+ppc=
+{
+    grep '^typedef .* dtape_ppc_[a-z]*_state_t;$' "$work/thread.h" || true
+    awk '/^\/\/ Mach ppc flavors/ { on = 1 } on { print } on && /^};$/ { exit }' "$work/thread.c"
+    if grep -q '^static kern_return_t dtape_thread_ppc_state_set(' "$work/thread.c"; then
+        ppc=-DHAVE_PPC_STORAGE
+        echo 'typedef struct { dtape_ppc_thread_state_t ppc_thread_state; dtape_ppc_float_state_t ppc_float_state; } ppc_state_t;'
+        sh "$extract" "$work/thread.c" dtape_thread_ppc_state_set dtape_thread_ppc_state_get |
+            sed 's/dtape_thread_user_state_t/ppc_state_t/g'
+    fi
+} >"$work/ppc.inc"
 : >"$work/real.inc"
 real=
 if grep -q '^static kern_return_t dtape_thread_x86_state_set(' "$work/thread.c"; then
     real=-DHAVE_REAL_X86_STORAGE
-    if [[ $# -ge 1 ]]; then git -C "$root" show "$1:duct-tape/internal-include/darlingserver/duct-tape/thread.h" >"$work/thread.h"
-    else cp "$root/duct-tape/internal-include/darlingserver/duct-tape/thread.h" "$work/thread.h"; fi
     {
         awk '/^\/\/ The Mach x86 thread/ { on = 1 } on { print } on && /^} dtape_thread_user_state_t;/ { exit }' "$work/thread.h"
         awk '/^\/\/ Mach x86 flavors/ { on = 1 } on { print } on && /^#endif$/ { exit }' "$work/thread.c"
@@ -127,6 +143,7 @@ static kern_return_t thread_get_state(thread_t t, int flavor, thread_state_t s, 
     (void)t; memcpy(s, saved[is_float(flavor)], *count * 4); return 0;
 }
 
+#include PPC_INC
 #if defined(HAVE_REAL_X86_STORAGE) && !defined(__x86_64__) && !defined(__i386__)
 #define REAL_X86_STORAGE
 #include REAL_INC
@@ -223,6 +240,70 @@ static void x86_state_storage(void) {
 }
 #endif
 
+static uint32_t ppc_word(size_t i) { return 0x01020304u + (uint32_t)i * 0x04040404u; }
+static void put_be32(unsigned char *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+
+/* A ppc guest's buffers are big-endian; the saved state holds host-order words. */
+static void ppc_round_trip(void) {
+    static const size_t sizes[2] = { 160, 264 };
+    dtape_thread_t thread;
+    unsigned char *guest[2], *expected[2];
+    the_task.architecture = dserver_rpc_architecture_ppc;
+    begin("ppc task and caller: host-order words saved, big-endian buffers");
+    for (int s = 0; s < 2; s++) {
+        guest[s] = buffer(sizes[s], 0);
+        expected[s] = buffer(sizes[s], 0);
+        for (size_t i = 0; i < sizes[s] / 4; i++) put_be32(guest[s] + 4 * i, ppc_word(100 * s + i));
+        memcpy(expected[s], guest[s], sizes[s]);
+    }
+    CHECK(dtape_thread_load_state_from_user(&thread, STATE_ARGS(dserver_rpc_architecture_ppc, (uintptr_t)guest[0], (uintptr_t)guest[1])) == 0);
+    CHECK(copies == 2);
+    for (int s = 0; s < 2; s++) {
+        for (size_t i = 0; i < sizes[s] / 4; i++) {
+            uint32_t word;
+            memcpy(&word, saved[s] + 4 * i, 4);
+            CHECK(word == ppc_word(100 * s + i));
+        }
+    }
+    /* A debugger changes one word of each state while the thread waits in the server. */
+    for (int s = 0; s < 2; s++) {
+        uint32_t changed = 0xa1b2c3d4u;
+        memcpy(saved[s] + 8, &changed, 4);
+        put_be32(expected[s] + 8, changed);
+    }
+    CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(dserver_rpc_architecture_ppc, (uintptr_t)guest[0], (uintptr_t)guest[1])) == 0);
+    CHECK(copies == 4);
+    for (int s = 0; s < 2; s++) {
+        CHECK(memcmp(guest[s], expected[s], sizes[s]) == 0);
+        free(guest[s]);
+        free(expected[s]);
+    }
+}
+
+#ifdef HAVE_PPC_STORAGE
+static void ppc_state_storage(void) {
+    static const struct { int flavor; size_t size; } flavors[] = { { 1, 160 }, { 2, 264 } };
+    ppc_state_t us;
+    begin("ppc guest state is stored and returned per flavor");
+    memset(&us, 0, sizeof(us));
+    for (size_t i = 0; i < 2; i++) {
+        size_t n = flavors[i].size;
+        mach_msg_type_number_t count = n / 4, got = count - 1;
+        unsigned char *in = buffer(n, 0xb0 + i), *out = buffer(n, 0), *small = buffer(n - 4, 0);
+        CHECK(dtape_thread_ppc_state_set(&us, flavors[i].flavor, in, count - 1) == KERN_INVALID_ARGUMENT);
+        CHECK(dtape_thread_ppc_state_set(&us, flavors[i].flavor, in, count) == KERN_SUCCESS);
+        CHECK(dtape_thread_ppc_state_get(&us, flavors[i].flavor, small, &got) == KERN_INVALID_ARGUMENT);
+        got = count + 8;
+        CHECK(dtape_thread_ppc_state_get(&us, flavors[i].flavor, out, &got) == KERN_SUCCESS);
+        CHECK(got == count && memcmp(in, out, n) == 0);
+        free(in); free(out); free(small);
+    }
+    mach_msg_type_number_t got = 1000;
+    CHECK(dtape_thread_ppc_state_set(&us, 3, &us, 1000) == KERN_INVALID_ARGUMENT);
+    CHECK(dtape_thread_ppc_state_get(&us, 3, &us, &got) == KERN_INVALID_ARGUMENT);
+}
+#endif
+
 static void check_untouched(const unsigned char *b, size_t n, unsigned char fill) {
     for (size_t i = 0; i < n; i++) CHECK(b[i] == fill);
 }
@@ -265,11 +346,15 @@ int main(void) {
 #ifdef REAL_X86_STORAGE
     x86_state_storage();
 #endif
+    ppc_round_trip();
+#ifdef HAVE_PPC_STORAGE
+    ppc_state_storage();
+#endif
     unsupported_architecture_logs_once();
     puts("PASS: state transfers use the matching caller and task architectures");
     return 0;
 }
 C
 ${CC:-cc} -std=gnu11 -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-    -Wall -Wno-unused-function $real -DSTATE_INC="\"$work/state.inc\"" -DREAL_INC="\"$work/real.inc\"" "$work/harness.c" -o "$work/harness"
+    -Wall -Wno-unused-function $real $ppc -DSTATE_INC="\"$work/state.inc\"" -DREAL_INC="\"$work/real.inc\"" -DPPC_INC="\"$work/ppc.inc\"" "$work/harness.c" -o "$work/harness"
 "$work/harness"
