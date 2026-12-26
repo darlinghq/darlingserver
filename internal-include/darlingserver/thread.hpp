@@ -296,6 +296,14 @@ namespace DarlingServer {
 		void resume();
 		void terminate();
 
+		/**
+		 * Drops the continuation the current thread is running, and so whatever it holds. For a function that
+		 * never returns from its continuation, as a kernel async runner ending with terminate(): otherwise anything
+		 * the continuation holds, including a reference on the thread itself, is never released.
+		 * Only for the current thread.
+		 */
+		void releaseCurrentContinuation();
+
 		void setThreadHandles(uintptr_t pthreadHandle, uintptr_t dispatchQueueAddress, uintptr_t cancelMarkedAddress);
 
 		int pthreadCanceled(int action);

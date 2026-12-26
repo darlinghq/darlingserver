@@ -376,6 +376,10 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 	std::unique_lock lock(_process->_rwlock);
 	auto it = _process->_threads.find(_nstid);
 	if (it == _process->_threads.end()) {
+		// kernelAsync() runners are not registered with the kernel process; a temporary one ends like this
+		if (_process == Process::kernelProcess()) {
+			return;
+		}
 		throw std::runtime_error("Thread was not registered with Process");
 	}
 	_process->_threads.erase(it);
@@ -1008,6 +1012,15 @@ void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallb
 	getcontext(&_resumeContext);
 };
 
+void DarlingServer::Thread::releaseCurrentContinuation() {
+	if (currentThread().get() != this) {
+		throw std::runtime_error("releaseCurrentContinuation() called on a thread other than the current one");
+	}
+	// Moved out first: the continuation may hold the last reference on something whose destructor looks at us.
+	auto continuation = std::exchange(_currentContinuation, nullptr);
+	continuation = nullptr;
+};
+
 void DarlingServer::Thread::startKernelThread(std::function<void()> startupCallback) {
 	setupKernelThread(startupCallback);
 	resume();
@@ -1164,8 +1177,16 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 		}
 	} while (permanent);
 
+	// this function runs as the thread's continuation, the std::bind object that holds another copy of
+	// `self`. It never returns from here (terminate() suspends for good), so that copy would keep every temporary
+	// runner alive forever, and with it its microthread stack: drop the continuation too. Hold no shared_ptr on
+	// this stack across terminate() either (not even the temporary of `currentThread()->terminate()`): the stack
+	// is abandoned, never unwound. The worker running us and notifyDead()'s self-reference keep the thread alive
+	// until it has left this stack.
 	self = nullptr;
-	DarlingServer::Thread::currentThread()->terminate();
+	DarlingServer::Thread* current = DarlingServer::Thread::currentThread().get();
+	current->releaseCurrentContinuation();
+	current->terminate();
 	__builtin_unreachable();
 };
 
@@ -1176,22 +1197,34 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
 	}();
 
 	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
-	kernelAsyncRunnerQueue.push(fn);
-	if (kernelAsyncRunnersAvailable == 0) {
-		// we need to get some work done, but there are no workers available.
-		// if we have less workers than the max permanent number of workers,
-		// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
-		auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
-		auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
-		thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
-		if (permanent) {
-			permanentKernelAsyncRunners.push_back(std::move(thread));
+	std::exception_ptr spawnFailure;
+	try {
+		kernelAsyncRunnerQueue.push(fn);
+		if (kernelAsyncRunnersAvailable == 0) {
+			// we need to get some work done, but there are no workers available.
+			// if we have less workers than the max permanent number of workers,
+			// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
+			auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
+			auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
+			thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
+			if (permanent) {
+				permanentKernelAsyncRunners.push_back(std::move(thread));
+			}
 		}
+	} catch (...) {
+		// out of memory here (std::bad_alloc, a failed mmap) left the queue lock held, and every runner and
+		// every later kernelAsync() waited for it forever. A job that made it into the queue is still handed to the
+		// runners there are.
+		spawnFailure = std::current_exception();
 	}
 	libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
 
 	// increment the semaphore to let workers know there's work available.
 	dtape_semaphore_up(kernelAsyncRunnerQueueSempahore);
+
+	if (spawnFailure) {
+		std::rethrow_exception(spawnFailure);
+	}
 };
 
 void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
