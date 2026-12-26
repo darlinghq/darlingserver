@@ -919,6 +919,26 @@ static void testSimulatorLoaderSignature() {
 	close(fd);
 }
 
+// CS_ENTITLEMENTS_VALIDATED: only for a signature made with a certificate that Apple issued.
+static void testEntitlementsValidated() {
+	for (const char* name : {"adhoc", "cms-signed", "cms-dual", "unsigned"}) {
+		for (Checks checks : {Checks::Signature, Checks::Report, Checks::Enforce}) {
+			Image image = verifyPath(fixtureDir + "/" + name, 0, {}, checks);
+			CHECK(!(image.state.flags & CS_ENTITLEMENTS_VALIDATED), std::string(name) + ": entitlements not validated");
+		}
+	}
+
+	// an application from the Mac App Store or signed with Developer ID, with entitlements, and the
+	// offset of its slice; not part of the repository
+	const char* path = std::getenv("DARLING_APPLE_SIGNED_APP");
+	if (!path)
+		return;
+	const char* offset = std::getenv("DARLING_APPLE_SIGNED_APP_OFFSET");
+	Image image = verifyPath(path, offset ? std::strtoull(offset, nullptr, 0) : 0, {}, Checks::Report);
+	CHECK(image.state.status == dserver_cs_status_valid && (image.state.flags & CS_ENTITLEMENTS_VALIDATED) &&
+		!(image.state.flags & CS_PLATFORM_BINARY), "Apple-issued signature: CS_ENTITLEMENTS_VALIDATED (" + image.error + ")");
+}
+
 static void testAppleSoftwarePlatformBinary() {
 	// a CMS signature that is not Apple Software Signing does not make a platform binary, whatever the checks
 	for (Checks checks : {Checks::Signature, Checks::Report, Checks::Enforce}) {
@@ -1070,6 +1090,7 @@ int main(int argc, char** argv) {
 	testDarlingFlagLifetime();
 	testSimulatorLoaderSignature();
 	testAppleSoftwarePlatformBinary();
+	testEntitlementsValidated();
 	testLaunchRequirement();
 
 	printf("%d failure(s)\n", fails);

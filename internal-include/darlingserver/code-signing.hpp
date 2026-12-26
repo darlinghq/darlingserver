@@ -182,12 +182,12 @@ namespace DarlingServer {
 		 */
 		int verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
 			bool requireAppleSoftwareSignature = false, bool* appleSoftwareSigned = nullptr,
-			LaunchIdentity* launchIdentity = nullptr);
+			LaunchIdentity* launchIdentity = nullptr, bool* appleIssued = nullptr);
 
 		/**
 		 * The `CS_*` flags that `csops(CS_OPS_STATUS)` reports for a process started from a valid image.
 		 */
-		uint32_t statusFlags(const struct dc_cs_image& image, bool getTaskAllow, bool trusted);
+		uint32_t statusFlags(const struct dc_cs_image& image, bool getTaskAllow, bool trusted, bool entitlementsValidated = false);
 
 		/**
 		 * Whether a process may map @p library under library validation.
