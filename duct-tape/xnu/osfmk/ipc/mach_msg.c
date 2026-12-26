@@ -114,6 +114,7 @@
 #include <sys/kdebug.h>
 
 #ifdef __DARLING__
+#include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/memory.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
@@ -975,7 +976,12 @@ mach_msg_overwrite_trap(
 			 * The message is lost: the thread held more than DTAPE_HELD_RECEIVES_MAX. Another one may never come,
 			 * so don't wait for it; report that the received message couldn't be delivered.
 			 */
-			dtape_log_warning("mach_msg: the message held for a repeated receive is gone");
+			dtape_task_t *task = dtape_task_for_xnu_task(current_task());
+			if (!__atomic_exchange_n(&task->lost_receive_logged, true, __ATOMIC_RELAXED)) {
+				dtape_log_error("%d: a received Mach message was dropped, because signals interrupted more than %d receives of a "
+				    "thread at once; mach_msg() fails with MACH_RCV_BODY_ERROR (logged once per process)",
+				    task->saved_pid, DTAPE_HELD_RECEIVES_MAX);
+			}
 			mr = MACH_RCV_BODY_ERROR;
 			goto end;
 		}
