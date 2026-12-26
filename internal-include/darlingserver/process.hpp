@@ -364,6 +364,8 @@ namespace DarlingServer {
 		bool eventCounts(EventCounts& counts) const;
 
 		MemoryInfo memoryInfo() const;
+		// whether any of its memory is locked, or that can't be found out
+		bool hasLockedMemory() const;
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 		/**
 		 * Opens the file or shared memory object that has the identity `device` and `inode` (in the form of MemoryRegionInfo) through

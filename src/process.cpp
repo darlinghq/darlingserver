@@ -1687,6 +1687,18 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
 	return thread->syncMemory(address, size, sync_flags);
 };
 
+bool DarlingServer::Process::hasLockedMemory() const {
+	std::ifstream status("/proc/" + std::to_string(_pid) + "/status");
+	std::string line;
+
+	while (std::getline(status, line)) {
+		if (line.compare(0, 6, "VmLck:") == 0) {
+			return std::strtoull(line.c_str() + 6, nullptr, 10) != 0;
+		}
+	}
+	return true;
+};
+
 int DarlingServer::Process::openMappedFile(uint64_t device, uint64_t inode, bool writable, uint64_t& size) const {
 	if (isDead()) {
 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call openMappedFile");

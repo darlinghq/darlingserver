@@ -964,12 +964,17 @@ kern_return_t mach_memory_entry_allocate(vm_named_entry_t* user_entry_p, ipc_por
 	return KERN_SUCCESS;
 };
 
-static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor(ipc_port_t port) {
+// the entry the port stands for, or NULL if it has no memory
+static vm_named_entry_t dtape_memory_entry_from_port(ipc_port_t port) {
 	if (!is_named_entry_port(port)) {
 		return NULL;
 	}
 	vm_named_entry_t entry = (vm_named_entry_t)ip_get_kobject(port);
-	return entry->dtape_descriptor;
+	// (dtape_memory_entry_make_writable() may be replacing the descriptor)
+	named_entry_lock(entry);
+	bool has_memory = entry->dtape_descriptor != NULL;
+	named_entry_unlock(entry);
+	return has_memory ? entry : NULL;
 };
 
 // creates a zero-filled memfd of `size` bytes and, if asked, maps it in the server so it can be filled
@@ -1012,7 +1017,8 @@ static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor_create(uint6
 // whether the task's memory has the same contents as the snapshot from `offset` on
 static bool dtape_snapshot_is_current(vm_map_t map, uint64_t address, uint64_t size, dtape_map_shared_descriptor_t* snapshot, uint64_t offset) {
 	bool same = false;
-	void* contents = mmap(NULL, size, PROT_READ, MAP_SHARED, snapshot->memfd, offset);
+	// (Linux before 6.7 refuses a shared mapping of a file that is sealed against writing, unless the descriptor is read-only.)
+	void* contents = mmap(NULL, size, PROT_READ, MAP_PRIVATE, snapshot->memfd, offset);
 	void* chunk = malloc(DTAPE_COPY_SNAPSHOT_CHUNK);
 
 	if (contents != MAP_FAILED && chunk) {
@@ -1260,8 +1266,7 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 	const uint64_t page_mask = sysconf(_SC_PAGESIZE) - 1;
 	kern_return_t kr = KERN_SUCCESS;
 	dtape_map_shared_descriptor_t* descriptor = NULL;
-	dtape_map_shared_descriptor_t* parent_descriptor = dtape_memory_entry_descriptor(parent_handle);
-	vm_named_entry_t parent_entry = parent_descriptor ? (vm_named_entry_t)ip_get_kobject(parent_handle) : NULL;
+	vm_named_entry_t parent_entry = dtape_memory_entry_from_port(parent_handle);
 	vm_named_entry_t user_entry = NULL;
 	ipc_port_t user_handle = IP_NULL;
 	vm_prot_t protections = permission & VM_PROT_ALL;
@@ -1765,7 +1770,7 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
 // (shared, or copy-on-write with dtape_memory_flag_private)
 static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_t* descriptor, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
 	if (descriptor) {
-		if (flags & dtape_memory_flag_readonly_backing) {
+		if ((flags & dtape_memory_flag_readonly_backing) || (descriptor->sealed && !(flags & dtape_memory_flag_private))) {
 			// A shared Linux mapping of a writable fd permits mprotect to add write
 			// access later. Reopen the same object without granting that right.
 			char path[sizeof("/proc/self/fd/2147483647")];
@@ -1949,7 +1954,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 		uint64_t available = copy_source->size > start ? copy_source->size - start : 0;
 		uint64_t copied = available < length ? available : length;
 		if (copied > 0) {
-			void* contents = mmap(NULL, copied, PROT_READ, MAP_SHARED, copy_source->memfd, start);
+			void* contents = mmap(NULL, copied, PROT_READ, MAP_PRIVATE, copy_source->memfd, start);
 			if (contents == (void*)-1) {
 				kr = KERN_RESOURCE_SHORTAGE;
 			} else {
@@ -2720,7 +2725,7 @@ src_setup_done:
 				target_flags |= dtape_memory_flag_overwrite;
 			}
 		}
-		target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd,
+		target_addr = dtape_task_map_pages(target_map, descriptor,
 			dtape_byte_count_to_page_count_round_up(map_size), prot, req_addr,
 			byte_offset / sysconf(_SC_PAGESIZE), target_flags);
 	}
@@ -3152,6 +3157,10 @@ mach_vm_deallocate(
  * Copies a range whose contents are a snapshot (see dtape_copied_range_snapshot()) by mapping the snapshot copy-on-write
  * over the destination too, so that the copy shares its pages as it does on macOS. Returns false, with nothing
  * done, if the range is something else or the destination can't be replaced.
+ *
+ * The new mapping has the destination's protection. Inheritance needs no care, as only VM_INHERIT_COPY is supported
+ * (see mach_vm_inherit()), and a lower maximum protection is kept in the task by address. Locked memory has to stay locked,
+ * so nothing is replaced in a task that has any.
  */
 static bool dtape_copy_snapshot_range(vm_map_t map, uint64_t source, uint64_t size, uint64_t destination) {
 	const uint64_t page_size = sysconf(_SC_PAGESIZE);
@@ -3160,7 +3169,8 @@ static bool dtape_copy_snapshot_range(vm_map_t map, uint64_t source, uint64_t si
 	bool copied = false;
 
 	if (size < DTAPE_COPY_SNAPSHOT_MIN || ((source | size | destination) & (page_size - 1)) != 0 ||
-	    source + size < source || destination + size < destination) {
+	    source + size < source || destination + size < destination ||
+	    dtape_hooks->task_has_locked_memory(map->dtape_task->context)) {
 		return false;
 	}
 	// inside of one mapping each; the destination has to be memory that only this task sees, and writable

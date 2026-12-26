@@ -268,6 +268,17 @@ static void test_quirk_copy_entry_rights(uint8_t* source, mach_port_t unused)
 		KR(mach_port_deallocate(task, entry));
 		unmap(before, g_size); unmap(first, g_size); unmap(second, g_size); unmap(after, g_size);
 	}
+	// an entry that only grants reading
+	memory_object_size_t readable_size = g_size;
+	mach_port_t readable = MACH_PORT_NULL;
+	KR(mach_make_memory_entry_64(task, &readable_size, (uintptr_t)source, MAP_MEM_VM_COPY | VM_PROT_READ, &readable, MACH_PORT_NULL));
+	mach_vm_address_t address = 0;
+	CHECK(mach_vm_map(task, &address, g_size, 0, VM_FLAGS_ANYWHERE, readable, 0, FALSE, VM_PROT_READ, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) == KERN_INVALID_RIGHT);
+	KR(mach_vm_map(task, &address, g_size, 0, VM_FLAGS_ANYWHERE, readable, 0, FALSE, VM_PROT_READ, VM_PROT_READ, VM_INHERIT_NONE));
+	CHECK(holds((uint8_t*)(uintptr_t)address, g_size, 0, 60));
+	CHECK(mach_vm_protect(task, address, g_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS);
+	unmap((void*)(uintptr_t)address, g_size);
+	KR(mach_port_deallocate(task, readable));
 	// memory that can't be read
 	protect(source, VM_PROT_NONE);
 	mach_port_t entry = MACH_PORT_NULL;
@@ -323,12 +334,92 @@ static void vm_copies(mach_port_t entry, unsigned seed)
 	unmap(s, g_size); unmap(q, g_size); unmap(p, g_size);
 }
 
+struct inherited { uint8_t* memory; int expected; };
+
+static void check_inherited(void* context)
+{
+	struct inherited* in = context;
+	mach_vm_address_t region = (uintptr_t)in->memory;
+	mach_vm_size_t size = 0;
+	vm_region_basic_info_data_64_t info;
+	mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object = MACH_PORT_NULL;
+	kern_return_t kr = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
+	int mapped = kr == KERN_SUCCESS && region <= (uintptr_t)in->memory;
+	CHECK(mapped == (in->expected != VM_INHERIT_NONE));
+	if (mapped)
+		in->memory[0] = 0x5a;
+}
+
+// the destination of mach_vm_copy() keeps its inheritance
+static void vm_copy_inheritance(mach_port_t entry, unsigned seed)
+{
+	const vm_inherit_t kinds[] = { VM_INHERIT_COPY, VM_INHERIT_NONE, VM_INHERIT_SHARE };
+	for (int i = 0; i < 3; i++) {
+		uint8_t* p = copy_of(entry);
+		struct inherited in = { allocate(g_size), kinds[i] };
+		// Darling refuses the last two kinds (KERN_NOT_SUPPORTED)
+		if (mach_vm_inherit(mach_task_self(), (uintptr_t)in.memory, g_size, kinds[i]) == KERN_SUCCESS) {
+			KR(mach_vm_copy(mach_task_self(), (uintptr_t)p, g_size, (uintptr_t)in.memory));
+			fflush(stdout);
+			pid_t child = fork();
+			if (child == 0) {
+				check_inherited(&in);
+				fflush(stdout);
+				_exit(0);
+			}
+			int status = -1;
+			CHECK(waitpid(child, &status, 0) == child && status == 0);
+			CHECK(in.memory[0] == (kinds[i] == VM_INHERIT_SHARE ? 0x5a : byte_at(0, seed)) && holds(in.memory + 1, g_size - 1, 1, seed));
+		}
+		unmap(in.memory, g_size);
+		unmap(p, g_size);
+	}
+}
+
+// source and destination overlap: the result is the source as it was
+static void vm_copy_overlap(mach_port_t entry, unsigned seed)
+{
+	if (g_size < 8 * g_page)
+		return;
+	const size_t length = g_size - 2 * g_page;
+	uint8_t* p = copy_of(entry);
+	KR(mach_vm_copy(mach_task_self(), (uintptr_t)p, length, (uintptr_t)p + 2 * g_page));
+	CHECK(holds(p, 2 * g_page, 0, seed) && holds(p + 2 * g_page, length, 0, seed));
+	unmap(p, g_size);
+	p = copy_of(entry);
+	KR(mach_vm_copy(mach_task_self(), (uintptr_t)p + 2 * g_page, length, (uintptr_t)p));
+	CHECK(holds(p, length, 2 * g_page, seed) && holds(p + length, 2 * g_page, length, seed));
+	unmap(p, g_size);
+}
+
+// what others use of the entry's contents does not change when a copy is shared through an entry of its own
+static void entry_for_a_copy(mach_port_t entry, unsigned seed)
+{
+	uint8_t* p = copy_of(entry);
+	uint8_t* other = copy_of(entry);
+	mach_port_t own = entry_for(p, g_size);
+	uint8_t* s = map_entry(own, 0, g_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+	fill(s, g_size, seed + 1);
+	CHECK(holds(p, g_size, 0, seed + 1) && holds(other, g_size, 0, seed));
+	uint8_t* later = copy_of(entry);
+	CHECK(holds(later, g_size, 0, seed));
+	KR(mach_port_deallocate(mach_task_self(), own));
+	unmap(p, g_size); unmap(other, g_size); unmap(s, g_size); unmap(later, g_size);
+}
+
 static void test_vm_copy(uint8_t* source, mach_port_t entry)
 {
 	fill(source, g_size, 70);
 	vm_copies(entry, 70);
+	vm_copy_inheritance(entry, 70);
+	vm_copy_overlap(entry, 70);
+	entry_for_a_copy(entry, 70);
 	mach_port_t copied = third_copy_entry(source);
 	vm_copies(copied, 70);
+	vm_copy_inheritance(copied, 70);
+	vm_copy_overlap(copied, 70);
+	entry_for_a_copy(copied, 70);
 	KR(mach_port_deallocate(mach_task_self(), copied));
 }
 
@@ -588,6 +679,14 @@ static void shared(void)
 	CHECK(top_info(from_moved).obj_id == top_info(turns[5]).obj_id);
 	KR(mach_vm_copy(mach_task_self(), (uintptr_t)from_moved, g_size, (uintptr_t)moved));
 	CHECK(top_info(moved).obj_id == top_info(from_moved).obj_id && memcmp(moved, other, g_size) == 0);
+	// locked memory is not replaced
+	uint8_t* locked = allocate(g_size);
+	if (mlock(locked, g_page) == 0) {
+		KR(mach_vm_copy(mach_task_self(), (uintptr_t)from_moved, g_size, (uintptr_t)locked));
+		CHECK(top_info(locked).obj_id != top_info(from_moved).obj_id && memcmp(locked, other, g_size) == 0);
+	} else {
+		printf("mlock is not permitted here: not checked\n");
+	}
 	// an entry for a part of an entry that has the common contents: writes through either are seen by both, and by no other copy
 	mach_port_t entry = copy_entry_for(source, g_size), part = MACH_PORT_NULL;
 	memory_object_size_t size = g_page;
