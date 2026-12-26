@@ -206,6 +206,9 @@ struct dtape_thread {
 // reserved bits, dr4 and dr5). is64: for a 64-bit task. Returns false for a state XNU refuses.
 bool dtape_debug_state_validate(uint64_t dr[8], bool is64);
 
+// how much room thread_get_state() needs for the state of a flavor of this thread
+mach_msg_type_number_t dtape_thread_state_count(thread_t thread, int flavor);
+
 // Sets a thread's debug state, arming the breakpoints it enables. The state must have been validated.
 kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_t dr[8]);
 

@@ -331,7 +331,7 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 				}
 				// A prefix may span filesystems, or the destination may not support links.
 				// Preserve the existing ability to copy the contents independently there.
-				if (errno != EXDEV && errno != EOPNOTSUPP && errno != EPERM && errno != EMLINK) {
+				if (errno != EXDEV && errno != EOPNOTSUPP && errno != EPERM && errno != EACCES && errno != EMLINK) {
 					return failed("link", path);
 				}
 			} else {
@@ -345,12 +345,14 @@ bool copyFile(int lowerFd, int upperFd, const char* name, const struct stat& fro
 	// A partial file at the final name looks like a newer user file on retry.
 	// Publish ordinary prefix copies only after their contents and metadata are ready.
 	int staged = -1;
+#ifndef __ANDROID__
 	if (!keepOwners) {
 		staged = openat(upperFd, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
 		if (staged < 0 && errno != EOPNOTSUPP) {
 			return failed("stage", path);
 		}
 	}
+#endif
 	// Keep exclusive creation on filesystems without unnamed temporary files.
 	Fd out(staged >= 0 ? staged :
 		openat(upperFd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
