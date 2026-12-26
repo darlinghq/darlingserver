@@ -139,8 +139,10 @@ struct dtape_held_receive {
 	vm_map_t map;
 };
 
-/* a handler that never returns leaves its message behind; more than this many can't be waiting for a repeat */
+/* a handler that never returns leaves its message behind, so a thread gives up the oldest beyond this many */
+#ifndef DTAPE_HELD_RECEIVES_MAX
 #define DTAPE_HELD_RECEIVES_MAX 64
+#endif
 
 /*
  * Messages whose receive will not be made again: the handler never returned (siglongjmp()), or the thread went away.
@@ -151,8 +153,7 @@ struct dtape_held_receive {
 static libsimple_lock_t dtape_abandoned_receives_lock = LIBSIMPLE_LOCK_INITIALIZER;
 static struct dtape_held_receive *dtape_abandoned_receives;
 
-static void
-dtape_abandon_held_receive(struct dtape_held_receive *held, thread_t thread)
+static void dtape_abandon_held_receive(struct dtape_held_receive *held, thread_t thread)
 {
 	libsimple_lock_lock(&dtape_abandoned_receives_lock);
 	held->map = thread->task->active ? thread->map : VM_MAP_NULL;
@@ -246,8 +247,7 @@ static void dtape_destroy_abandoned_receives(void)
 }
 
 /* holds the message for the thread's repeated receive, with the regions reserved for it so far */
-static boolean_t
-dtape_hold_receive(dtape_thread_t *thread, ipc_kmsg_t kmsg, ipc_object_t object, mach_port_seqno_t seqno,
+static boolean_t dtape_hold_receive(dtape_thread_t *thread, ipc_kmsg_t kmsg, ipc_object_t object, mach_port_seqno_t seqno,
     mach_vm_address_t rcv_addr)
 {
 	struct dtape_held_receive *held = malloc(sizeof(*held));
@@ -281,8 +281,7 @@ dtape_hold_receive(dtape_thread_t *thread, ipc_kmsg_t kmsg, ipc_object_t object,
 }
 
 /* gives the thread the message held for its receive into `rcv_addr`, or returns NULL */
-static struct dtape_held_receive *
-dtape_take_held_receive(dtape_thread_t *thread, mach_vm_address_t rcv_addr)
+static struct dtape_held_receive* dtape_take_held_receive(dtape_thread_t *thread, mach_vm_address_t rcv_addr)
 {
 	struct dtape_held_receive *held = thread->held_receives;
 

@@ -93,7 +93,8 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/abandoned_receives.inc
 		${host}/extract-static.sh ${root}/duct-tape/xnu/osfmk/ipc/mach_msg.c
-		dtape_map_forget_abandoned_receives dtape_destroy_abandoned_receives
+		dtape_abandon_held_receive dtape_map_forget_abandoned_receives dtape_destroy_abandoned_receives
+		dtape_hold_receive dtape_take_held_receive
 	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/xnu/osfmk/ipc/mach_msg.c
 	VERBATIM
 )
