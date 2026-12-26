@@ -240,7 +240,7 @@ add_custom_command(
 # one target per generated file, so that the tests sharing it do not generate it concurrently
 add_custom_target(dserver_test_call_inc DEPENDS ${gen}/call.inc)
 
-foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owner call_fork_checkin call_sigprocess_legacy call_refused_pending)
+foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owner call_fork_checkin call_refused_pending call_foreign_guest)
 	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp ${root}/src/utility.cpp)
 	target_include_directories(dserver_${topic}_test PRIVATE ${host})
 	target_compile_definitions(dserver_${topic}_test PRIVATE CALL_FROM_MESSAGE_INC="${gen}/call.inc")
@@ -382,6 +382,15 @@ set_source_files_properties(${gen}/rpc/src/rpc.c PROPERTIES HEADER_FILE_ONLY TRU
 target_include_directories(dserver_rpc_reply_fd_test BEFORE PRIVATE ${gen}/rpc/include ${gen}/rpc/internal-include ${host})
 target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w)
 target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")
+
+# call numbers of the generator script, and the generated checkin wrapper
+add_test(NAME darlingserver_rpc_abi_numbers COMMAND python3 -I ${host}/rpc_abi_test.py ${root}/scripts/generate-rpc-wrappers.py)
+dserver_host_test(rpc_abi SOURCES ${host}/rpc_abi_test.c)
+# rpc_reply_fd's target generates the files
+add_dependencies(dserver_rpc_abi_test dserver_rpc_reply_fd_test)
+target_include_directories(dserver_rpc_abi_test BEFORE PRIVATE ${gen}/rpc/include ${gen}/rpc/internal-include ${host})
+target_compile_options(dserver_rpc_abi_test PRIVATE -std=gnu11 -w)
+target_compile_definitions(dserver_rpc_abi_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")
 
 dserver_host_test(rpc_ring SOURCES ${host}/rpc_ring_test.c ${root}/rpc/rpc-ring-memory.c)
 target_compile_options(dserver_rpc_ring_test PRIVATE -std=gnu11)

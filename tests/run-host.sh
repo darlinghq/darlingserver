@@ -14,7 +14,7 @@
 #              checks replacement failures and path replies with native descriptors.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
-#   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
+#   call_*     includes Call::callFromMessage (and rejectForeignGuest) cut verbatim out of <source-root>/src/call.cpp
 #              (tests/host/extract-function.py) against stand-in types (tests/host/call_stubs.hpp).
 #   system_config  links <source-root>/src/system-config.cpp and duct-tape/src/csr.c, compiled unchanged;
 #              <sys/csr.h> comes from the imported XNU headers.
@@ -120,7 +120,7 @@ case $test in
 		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
-		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+		$cxx $flags -I"$root/include" -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
 			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)

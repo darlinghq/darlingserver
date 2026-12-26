@@ -52,8 +52,11 @@
 #include <endian.h>
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <list>
 #include <optional>
 #include <map>
@@ -72,6 +75,34 @@ static DarlingServer::Log callLog("calls");
 
 DarlingServer::Log DarlingServer::Call::rpcReplyLog("replies");
 
+// The sender is from another build. No reply suits every such client, and one that ignores errors retries or hangs.
+static void rejectForeignGuest(pid_t pid, uint32_t number) {
+	// the executable is always mldr; argv[0] says which program it is
+	std::string program;
+	std::ifstream commandLine("/proc/" + std::to_string(pid) + "/cmdline");
+	std::getline(commandLine, program, '\0');
+	// the guest chooses it: keep the log line short and one line
+	program.resize(std::min<size_t>(program.size(), 64));
+	std::replace_if(program.begin(), program.end(), [](unsigned char c) { return std::iscntrl(c); }, '?');
+
+	char hex[11];
+	snprintf(hex, sizeof(hex), "0x%08x", number);
+	const bool isLaunchd = pid == DarlingServer::Server::sharedInstance().launchdPID();
+	callLog.error() << "PID " << pid << " (" << program << ") is from another build than this darlingserver (call " << hex
+		<< "); it is killed" << (isLaunchd ? ", and the server exits because it is launchd" : "")
+		<< ". Rebuild all of Darling from one source" << callLog.endLog;
+
+	if (pid <= 1 || pid == getpid()) {
+		return;
+	}
+	kill(pid, SIGKILL);
+
+	// without launchd the launcher would only time out; exit() would run static destructors under the worker threads
+	if (isLaunchd) {
+		_exit(1);
+	}
+}
+
 std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
 	if (requestMessage.data().size() < sizeof(dserver_rpc_callhdr_t)) {
 		throw std::invalid_argument("Message buffer was too small for call header");
@@ -82,6 +113,12 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	std::shared_ptr<Process> process = nullptr;
 	std::shared_ptr<Thread> thread = nullptr;
 
+	static const uid_t serverUid = getuid();
+
+	if (requestMessage.uid() != serverUid) {
+		throw std::runtime_error("System-reported message UID != darlingserver UID");
+	}
+
 	// first, make sure we know this call number
 	switch (header->number) {
 		case dserver_callnum_s2c:
@@ -90,13 +127,16 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			break;
 
 		default:
-			throw std::invalid_argument("Invalid call number");
+			rejectForeignGuest(requestMessage.pid(), header->number);
+			return nullptr;
 	}
 
-	static const uid_t serverUid = getuid();
-
-	if (requestMessage.uid() != serverUid) {
-		throw std::runtime_error("System-reported message UID != darlingserver UID");
+	// checkin is number 1 in every build; the size is checked first, so that the body of another layout is not read
+	if (header->number == dserver_callnum_checkin &&
+		(requestMessage.data().size() != sizeof(dserver_rpc_call_checkin_t) ||
+		 reinterpret_cast<dserver_rpc_call_checkin_t*>(header)->body.abi != dserver_rpc_checkin_abi)) {
+		rejectForeignGuest(requestMessage.pid(), header->number);
+		return nullptr;
 	}
 
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
@@ -289,13 +329,6 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		write(pipeDesc.fd(), &tmp, sizeof(tmp));
 
 		return nullptr;
-	}
-
-	// a sigprocess call from a libsystem_kernel that predates the exception state ends before it. take it as one without
-	// exception state: dropping it as too short would leave the thread waiting for the reply forever
-	if (header->number == dserver_callnum_sigprocess && requestMessage.data().size() == offsetof(dserver_rpc_call_sigprocess_t, body.exception_fault_address)) {
-		requestMessage.data().resize(sizeof(dserver_rpc_call_sigprocess_t), 0);
-		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	}
 
 	uint32_t rpcRingOffer = 0;
