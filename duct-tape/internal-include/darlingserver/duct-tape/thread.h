@@ -122,7 +122,7 @@ struct dtape_thread {
 	// copyout starts (see dtape_kmsg_reserve_out_of_line()) and taken by the copyout instead of mapping new ones
 	struct dtape_reserved_region* reserved_regions;
 	size_t reserved_region_count;
-	// set by mach_msg_overwrite_trap() for a receive-only call; consumed by mach_msg_receive_results(),
+	// set by mach_msg_overwrite_trap() for its receive; consumed by mach_msg_receive_results(),
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
 	// Active Mach message vector receive. A vector with only the message
