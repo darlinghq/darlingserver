@@ -94,6 +94,8 @@ typedef enum dtape_memory_flags {
 	dtape_memory_flag_fixed = 1ULL << 0,
 	dtape_memory_flag_overwrite = 1ULL << 1,
 	dtape_memory_flag_readonly_backing = 1ULL << 2,
+	// a file is mapped copy-on-write instead of shared
+	dtape_memory_flag_private = 1ULL << 3,
 } dtape_memory_flags_t;
 
 #if DSERVER_EXTENDED_DEBUG

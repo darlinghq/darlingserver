@@ -24,6 +24,14 @@ typedef struct dtape_map_shared_descriptor {
 	uint64_t device;
 	uint64_t inode;
 	bool identified;
+	// What the tasks that map this memory with `copy` share, if it is worth sharing (see dtape_copy_snapshot()): the
+	// contents of the bytes from `snapshot_offset` on, in a memfd that never changes. Protected by `snapshot_lock`.
+	dtape_mutex_t snapshot_lock;
+	struct dtape_map_shared_descriptor* snapshot;
+	uint64_t snapshot_offset;
+	// how many more copies are made without a snapshot, and how many that is after the contents have changed
+	uint32_t copies_until_snapshot;
+	uint32_t copies_after_change;
 } dtape_map_shared_descriptor_t;
 
 typedef struct dtape_map_shared_entry {
