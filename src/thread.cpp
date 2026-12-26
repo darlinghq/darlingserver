@@ -376,6 +376,10 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 	std::unique_lock lock(_process->_rwlock);
 	auto it = _process->_threads.find(_nstid);
 	if (it == _process->_threads.end()) {
+		// kernelAsync() runners are not registered with the kernel process; a temporary one ends like this
+		if (_process == Process::kernelProcess()) {
+			return;
+		}
 		throw std::runtime_error("Thread was not registered with Process");
 	}
 	_process->_threads.erase(it);
