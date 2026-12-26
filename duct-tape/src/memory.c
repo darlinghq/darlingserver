@@ -55,6 +55,7 @@ int close(int fd);
 int open(const char* path, int flags, ...);
 int ftruncate(int fd, off_t length);
 int fcntl(int fd, int cmd, ...);
+ssize_t pread(int fd, void *buffer, size_t count, off_t offset);
 ssize_t pwrite(int fd, const void *buffer, size_t count, off_t offset);
 int snprintf(char* buffer, size_t size, const char* format, ...);
 
@@ -149,6 +150,10 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
 	map->shared_entry_count = 0;
 	map->shared_entry_sweep_at = DTAPE_SHARED_ENTRY_SWEEP_MIN;
 
+	dtape_mutex_init(&map->copied_lock);
+	memset(map->copied_ranges, 0, sizeof(map->copied_ranges));
+	map->copied_serial = 0;
+
 	return map;
 };
 
@@ -163,11 +168,7 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
 	desc->memfd = memfd;
 	desc->size = size;
 	desc->identified = false;
-	dtape_mutex_init(&desc->snapshot_lock);
-	desc->snapshot = NULL;
-	desc->snapshot_offset = 0;
-	desc->copies_until_snapshot = 1;
-	desc->copies_after_change = 1;
+	desc->sealed = false;
 
 	if (dtape_hooks->fd_identity && dtape_hooks->fd_identity(memfd, &desc->device, &desc->inode)) {
 		dtape_mutex_lock(&dtape_descriptor_identity_lock);
@@ -216,10 +217,6 @@ static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d
 	}
 	dtape_mutex_unlock(&dtape_descriptor_identity_lock);
 
-	// the tasks that map the snapshot keep its memory
-	if (desc->snapshot) {
-		dtape_map_shared_descriptor_release(desc->snapshot);
-	}
 	close(desc->memfd);
 	free(desc);
 };
@@ -556,6 +553,12 @@ void dtape_vm_map_destroy(vm_map_t map) {
 	}
 	map->shared_entry_count = 0;
 	dtape_mutex_unlock(&map->shared_entry_lock);
+
+	for (size_t i = 0; i < DTAPE_COPIED_RANGE_COUNT; ++i) {
+		if (map->copied_ranges[i].snapshot) {
+			dtape_map_shared_descriptor_release(map->copied_ranges[i].snapshot);
+		}
+	}
 
 	free(map);
 };
@@ -999,6 +1002,200 @@ static dtape_map_shared_descriptor_t* dtape_memory_entry_descriptor_create(uint6
 	return descriptor;
 };
 
+// Below this size, copying costs about as much as comparing.
+#define DTAPE_COPY_SNAPSHOT_MIN (1024 * 1024)
+// A task's snapshots stay until the task copies other contents or dies, so there is a limit to what they can take.
+#define DTAPE_COPY_SNAPSHOT_MAX (16 * 1024 * 1024)
+#define DTAPE_COPY_SNAPSHOT_MAX_WAIT 64
+#define DTAPE_COPY_SNAPSHOT_CHUNK (256 * 1024)
+
+// whether the task's memory has the same contents as the snapshot from `offset` on
+static bool dtape_snapshot_is_current(vm_map_t map, uint64_t address, uint64_t size, dtape_map_shared_descriptor_t* snapshot, uint64_t offset) {
+	bool same = false;
+	void* contents = mmap(NULL, size, PROT_READ, MAP_SHARED, snapshot->memfd, offset);
+	void* chunk = malloc(DTAPE_COPY_SNAPSHOT_CHUNK);
+
+	if (contents != MAP_FAILED && chunk) {
+		same = true;
+		for (uint64_t done = 0; same && done < size; done += DTAPE_COPY_SNAPSHOT_CHUNK) {
+			uint64_t length = size - done;
+			if (length > DTAPE_COPY_SNAPSHOT_CHUNK) {
+				length = DTAPE_COPY_SNAPSHOT_CHUNK;
+			}
+			same = copyinmap(map, address + done, chunk, length) == KERN_SUCCESS && memcmp(chunk, (const char*)contents + done, length) == 0;
+		}
+	}
+	if (contents != MAP_FAILED) {
+		munmap(contents, size);
+	}
+	free(chunk);
+	return same;
+};
+
+// a descriptor of the current contents of the task's memory, which nobody can change
+static dtape_map_shared_descriptor_t* dtape_snapshot_create(vm_map_t map, uint64_t address, uint64_t size) {
+	dtape_map_shared_descriptor_t* snapshot = NULL;
+	int memfd = memfd_create("darling-memory-copy", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (memfd < 0) {
+		return NULL;
+	}
+
+	bool success = false;
+	void* chunk = malloc(DTAPE_COPY_SNAPSHOT_CHUNK);
+	if (chunk) {
+		success = true;
+		for (uint64_t done = 0; success && done < size;) {
+			uint64_t length = size - done;
+			if (length > DTAPE_COPY_SNAPSHOT_CHUNK) {
+				length = DTAPE_COPY_SNAPSHOT_CHUNK;
+			}
+			success = copyinmap(map, address + done, chunk, length) == KERN_SUCCESS && pwrite(memfd, chunk, length, done) == (ssize_t)length;
+			done += length;
+		}
+		free(chunk);
+	}
+
+	if (success && fcntl(memfd, LINUX_F_ADD_SEALS, LINUX_F_SEAL_ALL) == 0) {
+		snapshot = dtape_map_shared_descriptor_create(memfd, size);
+	}
+	if (!snapshot) {
+		close(memfd);
+		return NULL;
+	}
+	snapshot->sealed = true;
+	return snapshot;
+};
+
+static dtape_copied_range_t* dtape_find_copied_range_locked(vm_map_t map, uint64_t address, uint64_t size) {
+	for (size_t i = 0; i < DTAPE_COPIED_RANGE_COUNT; ++i) {
+		if (map->copied_ranges[i].address == address && map->copied_ranges[i].size == size) {
+			return &map->copied_ranges[i];
+		}
+	}
+	return NULL;
+};
+
+/*
+ * The memory for an entry that holds a copy of the task's range (MAP_MEM_VM_COPY). A task that serves the same large range to many others makes such an entry for each of them. On
+ * macOS all of these share the pages of the range, copy-on-write. Here the entries share one snapshot, as long as the
+ * range still has the same contents, which are compared each time.
+ *
+ * Returns the snapshot (retained), or NULL if the range is to be copied into memory of the entry's own. The first
+ * entry for a range makes no snapshot, as most ranges are only copied once. When the contents have changed, the
+ * snapshot is dropped, and twice as many copies as the last time go by before the next one is made: memory that changes
+ * all the time is copied as if there were no snapshots. The task's last few ranges are remembered.
+ */
+static dtape_map_shared_descriptor_t* dtape_copied_range_snapshot(vm_map_t map, uint64_t address, uint64_t size) {
+	dtape_map_shared_descriptor_t* snapshot;
+	dtape_copied_range_t* range;
+
+	dtape_mutex_lock(&map->copied_lock);
+	range = dtape_find_copied_range_locked(map, address, size);
+	if (!range) {
+		// the task may have moved what it serves: another range of this size may have the same contents
+		for (size_t i = 0; i < DTAPE_COPIED_RANGE_COUNT; ++i) {
+			snapshot = map->copied_ranges[i].size == size ? map->copied_ranges[i].snapshot : NULL;
+			if (!snapshot) {
+				continue;
+			}
+			dtape_map_shared_descriptor_retain(snapshot);
+			dtape_mutex_unlock(&map->copied_lock);
+			if (dtape_snapshot_is_current(map, address, size, snapshot, 0)) {
+				return snapshot;
+			}
+			dtape_map_shared_descriptor_release(snapshot);
+			dtape_mutex_lock(&map->copied_lock);
+		}
+
+		range = &map->copied_ranges[0];
+		for (size_t i = 1; i < DTAPE_COPIED_RANGE_COUNT; ++i) {
+			if (map->copied_ranges[i].serial < range->serial) {
+				range = &map->copied_ranges[i];
+			}
+		}
+		snapshot = range->snapshot;
+		*range = (dtape_copied_range_t) { .address = address, .size = size, .copies_after_change = 1, .serial = ++map->copied_serial };
+		dtape_mutex_unlock(&map->copied_lock);
+		if (snapshot) {
+			dtape_map_shared_descriptor_release(snapshot);
+		}
+		return NULL;
+	}
+	range->serial = ++map->copied_serial;
+	snapshot = range->snapshot;
+	if (snapshot) {
+		dtape_map_shared_descriptor_retain(snapshot);
+	} else if (range->copies_until_snapshot > 0) {
+		--range->copies_until_snapshot;
+		dtape_mutex_unlock(&map->copied_lock);
+		return NULL;
+	}
+	dtape_mutex_unlock(&map->copied_lock);
+
+	// the task's memory is read without the lock, as that may block; the range may be forgotten meanwhile
+	if (snapshot) {
+		if (dtape_snapshot_is_current(map, address, size, snapshot, 0)) {
+			return snapshot;
+		}
+
+		dtape_mutex_lock(&map->copied_lock);
+		range = dtape_find_copied_range_locked(map, address, size);
+		bool dropped = range && range->snapshot == snapshot;
+		if (dropped) {
+			range->snapshot = NULL;
+			if (range->copies_after_change < DTAPE_COPY_SNAPSHOT_MAX_WAIT) {
+				range->copies_after_change *= 2;
+			}
+			// this copy is one of them
+			range->copies_until_snapshot = range->copies_after_change - 1;
+		}
+		dtape_mutex_unlock(&map->copied_lock);
+		if (dropped) {
+			dtape_map_shared_descriptor_release(snapshot);
+		}
+		dtape_map_shared_descriptor_release(snapshot);
+		return NULL;
+	}
+
+	snapshot = dtape_snapshot_create(map, address, size);
+	if (!snapshot) {
+		return NULL;
+	}
+
+	dtape_mutex_lock(&map->copied_lock);
+	range = dtape_find_copied_range_locked(map, address, size);
+	if (range && !range->snapshot) {
+		dtape_map_shared_descriptor_retain(snapshot);
+		range->snapshot = snapshot;
+	}
+	dtape_mutex_unlock(&map->copied_lock);
+	return snapshot;
+};
+
+// Gives a locked entry whose contents are a snapshot memory of its own, if it can be written through a shared mapping.
+static kern_return_t dtape_memory_entry_make_writable(vm_named_entry_t entry) {
+	dtape_map_shared_descriptor_t* snapshot = entry->dtape_descriptor;
+	void* contents = NULL;
+
+	if (!snapshot || !snapshot->sealed || !(entry->protection & VM_PROT_WRITE)) {
+		return KERN_SUCCESS;
+	}
+
+	dtape_map_shared_descriptor_t* own = dtape_memory_entry_descriptor_create(snapshot->size, &contents);
+	if (!own) {
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	ssize_t copied = pread(snapshot->memfd, contents, snapshot->size, 0);
+	munmap(contents, snapshot->size);
+	if (copied != (ssize_t)snapshot->size) {
+		dtape_map_shared_descriptor_release(own);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	entry->dtape_descriptor = own;
+	dtape_map_shared_descriptor_release(snapshot);
+	return KERN_SUCCESS;
+};
+
 // A host mapping can begin inside a shared descriptor, for example after mprotect
 // splits the mapping or a caller maps only part of a named entry.
 static dtape_map_shared_descriptor_t* dtape_descriptor_for_region(
@@ -1146,6 +1343,10 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 		}
 		entry_offset = parent_entry->offset + map_start;
 		if (kr == KERN_SUCCESS) {
+			// both entries show what is written through either
+			kr = dtape_memory_entry_make_writable(parent_entry);
+		}
+		if (kr == KERN_SUCCESS) {
 			descriptor = parent_entry->dtape_descriptor;
 			dtape_map_shared_descriptor_retain(descriptor);
 		}
@@ -1178,11 +1379,24 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 			return KERN_NOT_SUPPORTED;
 		}
 		region_protection = dtape_prot_from_region(region_info.protection);
-		if (mask_protections) {
-			protections &= region_protection;
-		}
-		if ((protections & region_protection) != protections) {
+		if (region_protection == VM_PROT_NONE) {
 			return KERN_PROTECTION_FAILURE;
+		}
+		if (permission & MAP_MEM_VM_COPY) {
+			// QUIRK: the entry holds a copy, so it grants everything that was asked for, whatever the task may do with its own
+			// memory, and VM_PROT_IS_MASK takes nothing away. Not documented. Evidence: black-box observation on
+			// macOS 10.14.4, 26.7.3 and 27.3 (tier 2).
+			// Test: test_quirk_copy_entry_rights (tests/memory-entry-copy.c)
+			if (!(region_protection & VM_PROT_READ)) {
+				return KERN_PROTECTION_FAILURE;
+			}
+		} else {
+			if (mask_protections) {
+				protections &= region_protection;
+			}
+			if ((protections & region_protection) != protections) {
+				return KERN_PROTECTION_FAILURE;
+			}
 		}
 
 		if (!(permission & MAP_MEM_VM_COPY)) {
@@ -1239,6 +1453,10 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 			if (kr != KERN_SUCCESS) {
 				return kr;
 			}
+		}
+
+		if ((permission & MAP_MEM_VM_COPY) && map_size >= DTAPE_COPY_SNAPSHOT_MIN && map_size <= DTAPE_COPY_SNAPSHOT_MAX) {
+			descriptor = dtape_copied_range_snapshot(target_map, map_start, map_size);
 		}
 
 		if (!descriptor) {
@@ -1543,117 +1761,6 @@ kern_return_t mach_vm_machine_attribute(vm_map_t map, mach_vm_address_t addr, ma
 	return KERN_INVALID_ARGUMENT;
 };
 
-// Copies smaller than this are written into the task's own memory, which is as fast as sharing them.
-#define DTAPE_COPY_SNAPSHOT_MIN (1024 * 1024)
-// The snapshot stays as long as the entry's object, so there is a limit to what it can take.
-#define DTAPE_COPY_SNAPSHOT_MAX (64 * 1024 * 1024)
-#define DTAPE_COPY_SNAPSHOT_MAX_WAIT 64
-
-// a memfd with these contents that nobody can change any more
-static dtape_map_shared_descriptor_t* dtape_copy_snapshot_create(const void* contents, uint64_t size) {
-	int memfd = memfd_create("darling-memory-copy", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-	if (memfd < 0) {
-		return NULL;
-	}
-
-	// writing the pages is faster than mapping them here to fill them
-	for (uint64_t done = 0; done < size;) {
-		ssize_t written = pwrite(memfd, (const char*)contents + done, size - done, done);
-		if (written <= 0) {
-			close(memfd);
-			return NULL;
-		}
-		done += written;
-	}
-
-	dtape_map_shared_descriptor_t* snapshot = NULL;
-	if (fcntl(memfd, LINUX_F_ADD_SEALS, LINUX_F_SEAL_ALL) == 0) {
-		snapshot = dtape_map_shared_descriptor_create(memfd, size);
-	}
-	if (!snapshot) {
-		close(memfd);
-	}
-	return snapshot;
-};
-
-/*
- * Copies of an entry's memory for several tasks: macOS gives each of them the same pages, copy-on-write. A private
- * mapping of the entry's own memfd would not do, as pages that a task has not written yet would show what others
- * write to the entry later. So the tasks map a snapshot of the contents privately instead.
- *
- * Returns the snapshot to map (retained; `*page_offset` is where the range starts in it), or NULL if the range is to
- * be copied. The first copy of an object makes no snapshot, as most objects are only copied once. The server cannot
- * see writes to the entry, so a snapshot is only used again if it still has the same bytes as the entry. If not, it is
- * dropped, and twice as many copies as the last time go by before the next one is made: memory that changes all the
- * time is copied as if there were no snapshots. An object holds one snapshot at most.
- *
- * `contents` are the entry's bytes from `start` on.
- */
-static dtape_map_shared_descriptor_t* dtape_copy_snapshot(dtape_map_shared_descriptor_t* source, const void* contents, uint64_t start, uint64_t size, uint64_t* page_offset) {
-	dtape_map_shared_descriptor_t* snapshot = NULL;
-	uint64_t snapshot_start;
-
-	dtape_mutex_lock(&source->snapshot_lock);
-	snapshot = source->snapshot;
-	snapshot_start = source->snapshot_offset;
-	if (snapshot) {
-		dtape_map_shared_descriptor_retain(snapshot);
-	} else if (source->copies_until_snapshot > 0) {
-		--source->copies_until_snapshot;
-		dtape_mutex_unlock(&source->snapshot_lock);
-		return NULL;
-	}
-	dtape_mutex_unlock(&source->snapshot_lock);
-
-	if (snapshot) {
-		if (start >= snapshot_start && start - snapshot_start <= snapshot->size && size <= snapshot->size - (start - snapshot_start)) {
-			void* previous = mmap(NULL, size, PROT_READ, MAP_SHARED, snapshot->memfd, start - snapshot_start);
-			if (previous != MAP_FAILED) {
-				bool same = memcmp(previous, contents, size) == 0;
-				munmap(previous, size);
-				if (same) {
-					*page_offset = (start - snapshot_start) / sysconf(_SC_PAGESIZE);
-					return snapshot;
-				}
-			}
-		}
-
-		// other contents, or a range the snapshot does not have
-		dtape_mutex_lock(&source->snapshot_lock);
-		bool dropped = source->snapshot == snapshot;
-		if (dropped) {
-			source->snapshot = NULL;
-			if (source->copies_after_change < DTAPE_COPY_SNAPSHOT_MAX_WAIT) {
-				source->copies_after_change *= 2;
-			}
-			// this copy is one of them
-			source->copies_until_snapshot = source->copies_after_change - 1;
-		}
-		dtape_mutex_unlock(&source->snapshot_lock);
-		if (dropped) {
-			dtape_map_shared_descriptor_release(snapshot);
-		}
-		dtape_map_shared_descriptor_release(snapshot);
-		return NULL;
-	}
-
-	snapshot = dtape_copy_snapshot_create(contents, size);
-	if (!snapshot) {
-		return NULL;
-	}
-
-	dtape_mutex_lock(&source->snapshot_lock);
-	if (!source->snapshot) {
-		dtape_map_shared_descriptor_retain(snapshot);
-		source->snapshot = snapshot;
-		source->snapshot_offset = start;
-	}
-	dtape_mutex_unlock(&source->snapshot_lock);
-
-	*page_offset = 0;
-	return snapshot;
-};
-
 // maps `page_count` pages in the task: anonymous memory if `descriptor` is NULL, otherwise its memfd from `page_offset`
 // (shared, or copy-on-write with dtape_memory_flag_private)
 static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_t* descriptor, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
@@ -1738,7 +1845,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 				kr = KERN_INVALID_RIGHT;
 			} else if (offset + initial_size < offset || entry->size < offset + initial_size) {
 				kr = KERN_INVALID_ARGUMENT;
-			} else {
+			} else if (copy || (kr = dtape_memory_entry_make_writable(entry)) == KERN_SUCCESS) {
 				descriptor = entry->dtape_descriptor;
 				dtape_map_shared_descriptor_retain(descriptor);
 				object_offset = entry->offset + offset;
@@ -1764,36 +1871,17 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	uintptr_t mapped = 0;
 
 	// A copy of an entry (copy TRUE) is private memory that starts with the entry's contents, the way macOS maps
-	// it copy-on-write. Later changes on either side are not seen by the other. (Crash reporters map pages of the crashed
-	// task this way, to read the pages of an image.) A large copy is a private mapping of a snapshot that other copies of
-	// the entry use as well, if it can be (see dtape_copy_snapshot()). Any other copy is anonymous pages, writable while
-	// the contents are put in, then given the protection asked for.
-	dtape_map_shared_descriptor_t* copy_source = (copy && descriptor) ? descriptor : NULL;
-	dtape_map_shared_descriptor_t* snapshot = NULL;
-	void* contents = NULL;
-	uint64_t copied = 0;
-	if (copy_source) {
-		// the entry's bytes from its memfd; pages past its end stay zero (mapping them would fault)
-		uint64_t start = page_offset * page_size;
-		uint64_t length = page_count * page_size;
-		uint64_t available = copy_source->size > start ? copy_source->size - start : 0;
-		copied = available < length ? available : length;
-		if (copied > 0) {
-			contents = mmap(NULL, copied, PROT_READ, MAP_SHARED, copy_source->memfd, start);
-			if (contents == MAP_FAILED) {
-				dtape_map_shared_descriptor_release(descriptor);
-				return KERN_RESOURCE_SHORTAGE;
-			}
-			if (copied == length && length >= DTAPE_COPY_SNAPSHOT_MIN && length <= DTAPE_COPY_SNAPSHOT_MAX) {
-				snapshot = dtape_copy_snapshot(copy_source, contents, start, length, &page_offset);
-			}
-		}
-	}
-	dtape_map_shared_descriptor_t* map_descriptor = copy_source ? snapshot : descriptor;
-	bool fill = copy_source && !snapshot;
-	int map_prot = fill ? (PROT_READ | PROT_WRITE) : prot;
+	// it copy-on-write: anonymous pages, writable while the contents are put in, then given the protection asked
+	// for. Later changes on either side are not seen by the other. (Crash reporters map pages of the crashed task
+	// this way, to read the pages of an image.) If the contents of the entry can't change any more, its own pages are
+	// mapped copy-on-write instead.
+	bool copy_on_write = copy && descriptor && descriptor->sealed &&
+		page_offset * page_size <= descriptor->size && page_count * page_size <= descriptor->size - page_offset * page_size;
+	dtape_map_shared_descriptor_t* copy_source = (copy && descriptor && !copy_on_write) ? descriptor : NULL;
+	dtape_map_shared_descriptor_t* map_descriptor = copy_source ? NULL : descriptor;
+	int map_prot = copy_source ? (PROT_READ | PROT_WRITE) : prot;
 	dtape_memory_flags_t backing_flags = dtape_memory_flag_none;
-	if (snapshot) {
+	if (copy_on_write) {
 		backing_flags = dtape_memory_flag_private;
 	} else if (map_descriptor && !(max_protection & VM_PROT_WRITE)) {
 		backing_flags = dtape_memory_flag_readonly_backing;
@@ -1854,9 +1942,22 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 		}
 	}
 
-	if (kr == KERN_SUCCESS && fill) {
-		if (copied > 0 && !dtape_hooks->task_write_memory(target_map->dtape_task->context, mapped, contents, copied)) {
-			kr = KERN_FAILURE;
+	if (kr == KERN_SUCCESS && copy_source) {
+		// the entry's bytes from its memfd; pages past its end stay zero (mapping them would fault)
+		uint64_t start = page_offset * page_size;
+		uint64_t length = page_count * page_size;
+		uint64_t available = copy_source->size > start ? copy_source->size - start : 0;
+		uint64_t copied = available < length ? available : length;
+		if (copied > 0) {
+			void* contents = mmap(NULL, copied, PROT_READ, MAP_SHARED, copy_source->memfd, start);
+			if (contents == (void*)-1) {
+				kr = KERN_RESOURCE_SHORTAGE;
+			} else {
+				if (!dtape_hooks->task_write_memory(target_map->dtape_task->context, mapped, contents, copied)) {
+					kr = KERN_FAILURE;
+				}
+				munmap(contents, copied);
+			}
 		}
 		if (kr == KERN_SUCCESS && map_prot != prot &&
 		    dtape_hooks->task_change_protection(target_map->dtape_task->context, mapped, page_count, prot, false) != 0) {
@@ -1867,12 +1968,6 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 		}
 	}
 
-	if (contents) {
-		munmap(contents, copied);
-	}
-	if (snapshot) {
-		dtape_map_shared_descriptor_release(snapshot);
-	}
 	// the task's mapping keeps the memfd open; the server does not need it any longer
 	if (descriptor) {
 		dtape_map_shared_descriptor_release(descriptor);
@@ -3054,6 +3149,48 @@ mach_vm_deallocate(
 }
 
 /*
+ * Copies a range whose contents are a snapshot (see dtape_copied_range_snapshot()) by mapping the snapshot copy-on-write
+ * over the destination too, so that the copy shares its pages as it does on macOS. Returns false, with nothing
+ * done, if the range is something else or the destination can't be replaced.
+ */
+static bool dtape_copy_snapshot_range(vm_map_t map, uint64_t source, uint64_t size, uint64_t destination) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+	dtape_memory_region_info_t from;
+	dtape_memory_region_info_t to;
+	bool copied = false;
+
+	if (size < DTAPE_COPY_SNAPSHOT_MIN || ((source | size | destination) & (page_size - 1)) != 0 ||
+	    source + size < source || destination + size < destination) {
+		return false;
+	}
+	// inside of one mapping each; the destination has to be memory that only this task sees, and writable
+	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, source, &from) ||
+	    from.shared || from.inode == 0 || from.start_address > source ||
+	    from.start_address + from.page_count * page_size < source + size) {
+		return false;
+	}
+	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, destination, &to) ||
+	    to.shared || !(to.protection & dtape_memory_protection_write) || to.start_address > destination ||
+	    to.start_address + to.page_count * page_size < destination + size) {
+		return false;
+	}
+
+	uint64_t offset = from.map_offset + (source - from.start_address);
+	dtape_map_shared_descriptor_t* snapshot = dtape_map_shared_descriptor_find(from.device, from.inode);
+	if (!snapshot) {
+		return false;
+	}
+	// the task may have written to its mapping
+	if (snapshot->sealed && offset <= snapshot->size && size <= snapshot->size - offset &&
+	    dtape_snapshot_is_current(map, source, size, snapshot, offset)) {
+		copied = dtape_task_map_pages(map, snapshot, size / page_size, dtape_linux_protection(dtape_prot_from_region(to.protection)),
+			destination, offset / page_size, dtape_memory_flag_fixed | dtape_memory_flag_overwrite | dtape_memory_flag_private) == destination;
+	}
+	dtape_map_shared_descriptor_release(snapshot);
+	return copied;
+};
+
+/*
  * mach_vm_copy -
  * Overwrite one range of the specified map with the contents of
  * another range within that same map (i.e. both address ranges
@@ -3071,6 +3208,10 @@ mach_vm_copy(
 
 	if (map == VM_MAP_NULL) {
 		return KERN_INVALID_ARGUMENT;
+	}
+
+	if (dtape_copy_snapshot_range(map, source_address, size, dest_address)) {
+		return KERN_SUCCESS;
 	}
 
 	kr = vm_map_copyin(map, (vm_map_address_t)source_address,

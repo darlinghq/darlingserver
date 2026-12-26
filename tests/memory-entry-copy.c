@@ -1,9 +1,11 @@
 // Copyright (C) 2026 Lubos Dolezel
 // Guest program for tests/memory-entry-copy.sh: mach_vm_map() of a memory entry with copy = TRUE gives private memory
-// with the entry's contents as of the call, for one page as well as for sizes that Darling shares between the copies.
+// with the entry's contents as of the call, and an entry made with MAP_MEM_VM_COPY has the contents the task's memory
+// had then, for one page as well as for sizes that Darling shares between the copies.
 // Passes on macOS 27.3 (arm64), 26.7.3 (x86_64) and 10.14.4 (x86_64 and i386).
 // Usage: memory-entry-copy [shared | hold <seconds>]
-//   shared: check that Darling backs copies of a large entry with the same memory object (not part of the contract)
+//   shared: check that Darling backs large copies of the same memory with one memory object, and an entry for a part of
+//           an entry with a copy, which macOS does not make (not part of the contract)
 //   hold: keep large copies in three tasks for a while, with the entry gone; for looking at the memory from outside
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -152,10 +154,9 @@ struct message {
 };
 
 // a copy is ordinary memory: parts can be unmapped, replaced and protected, and it can be passed on
-static void test_ordinary_memory(uint8_t* source, mach_port_t entry)
+static void ordinary_memory(uint8_t* source, mach_port_t entry)
 {
 	const mach_port_t task = mach_task_self();
-	fill(source, g_size, 6);
 	unmap(copy_of(entry), g_size);
 
 	uint8_t* p = map_entry(entry, 0, g_size, TRUE, VM_PROT_READ);
@@ -217,22 +218,201 @@ static void test_ordinary_memory(uint8_t* source, mach_port_t entry)
 	unmap(p, g_size);
 }
 
+// an entry with a copy of the memory at p
+static mach_port_t copy_entry_for(void* p, size_t size)
+{
+	memory_object_size_t entry_size = size;
+	mach_port_t entry = MACH_PORT_NULL;
+	KR(mach_make_memory_entry_64(mach_task_self(), &entry_size, (uintptr_t)p, MAP_MEM_VM_COPY | VM_PROT_IS_MASK | VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL));
+	CHECK(entry_size == size);
+	return entry;
+}
+
+static void protect(void* p, vm_prot_t protection)
+{
+	KR(mach_vm_protect(mach_task_self(), (uintptr_t)p, g_size, FALSE, protection));
+}
+
+// the third of three entries with copies of the source, which holds what fill() puts there
+static mach_port_t third_copy_entry(uint8_t* source)
+{
+	protect(source, VM_PROT_READ);
+	KR(mach_port_deallocate(mach_task_self(), copy_entry_for(source, g_size)));
+	KR(mach_port_deallocate(mach_task_self(), copy_entry_for(source, g_size)));
+	mach_port_t entry = copy_entry_for(source, g_size);
+	protect(source, VM_PROT_READ | VM_PROT_WRITE);
+	return entry;
+}
+
+// An entry with a copy of memory the task can only read can be written, as it is private (observed on macOS).
+static void test_quirk_copy_entry_rights(uint8_t* source, mach_port_t unused)
+{
+	(void)unused;
+	const mach_port_t task = mach_task_self();
+	fill(source, g_size, 60);
+	protect(source, VM_PROT_READ);
+	for (int i = 0; i < 4; i++) {
+		memory_object_size_t size = g_size;
+		mach_port_t entry = MACH_PORT_NULL;
+		KR(mach_make_memory_entry_64(task, &size, (uintptr_t)source, MAP_MEM_VM_COPY | VM_PROT_READ | VM_PROT_WRITE | (i % 2 ? VM_PROT_IS_MASK : 0), &entry, MACH_PORT_NULL));
+		uint8_t* before = copy_of(entry);
+		// written through one mapping, seen through the other
+		uint8_t* first = map_entry(entry, 0, g_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+		uint8_t* second = map_entry(entry, 0, g_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+		first[1] = 0xaa;
+		second[2] = 0xbb;
+		CHECK(first[2] == 0xbb && second[1] == 0xaa);
+		uint8_t* after = copy_of(entry);
+		CHECK(after[1] == 0xaa && after[2] == 0xbb);
+		CHECK(holds(before, g_size, 0, 60) && holds(source, g_size, 0, 60));
+		KR(mach_port_deallocate(task, entry));
+		unmap(before, g_size); unmap(first, g_size); unmap(second, g_size); unmap(after, g_size);
+	}
+	// memory that can't be read
+	protect(source, VM_PROT_NONE);
+	mach_port_t entry = MACH_PORT_NULL;
+	memory_object_size_t size = g_size;
+	CHECK(mach_make_memory_entry_64(task, &size, (uintptr_t)source, MAP_MEM_VM_COPY | VM_PROT_IS_MASK | VM_PROT_READ, &entry, MACH_PORT_NULL) == KERN_PROTECTION_FAILURE);
+	size = g_size;
+	CHECK(mach_make_memory_entry_64(task, &size, (uintptr_t)source, VM_PROT_IS_MASK | VM_PROT_READ, &entry, MACH_PORT_NULL) == KERN_PROTECTION_FAILURE);
+}
+
+// mach_vm_copy() of a copy of an entry, into memory of the same task
+static void vm_copies(mach_port_t entry, unsigned seed)
+{
+	const mach_port_t task = mach_task_self();
+	uint8_t* p = copy_of(entry);
+	uint8_t* q = allocate(g_size + 2 * g_page);
+	memset(q, 0x77, g_size + 2 * g_page);
+	KR(mach_vm_copy(task, (uintptr_t)p, g_size, (uintptr_t)q + g_page));
+	CHECK(holds(q + g_page, g_size, 0, seed) && q[g_page - 1] == 0x77 && q[g_page + g_size] == 0x77);
+	// neither side sees what the other writes
+	q[g_page] ^= 0xff;
+	p[1] ^= 0xff;
+	CHECK(p[0] == byte_at(0, seed) && q[g_page + 1] == byte_at(1, seed));
+	// a source that was written
+	KR(mach_vm_copy(task, (uintptr_t)p, g_size, (uintptr_t)q + g_page));
+	CHECK(q[g_page] == byte_at(0, seed) && q[g_page + 1] == p[1] && holds(q + g_page + 2, g_size - 2, 2, seed));
+	unmap(p, g_size);
+	CHECK(holds(q + g_page + 2, g_size - 2, 2, seed));
+
+	p = copy_of(entry);
+	// a part, and addresses that are not at a page
+	if (g_size > 4 * g_page) {
+		memset(q, 0x77, g_size + 2 * g_page);
+		KR(mach_vm_copy(task, (uintptr_t)p + 2 * g_page, g_size - 3 * g_page, (uintptr_t)q));
+		CHECK(holds(q, g_size - 3 * g_page, 2 * g_page, seed) && q[g_size - 3 * g_page] == 0x77);
+	}
+	memset(q, 0x77, g_size + 2 * g_page);
+	KR(mach_vm_copy(task, (uintptr_t)p + 5, g_size - 9, (uintptr_t)q + 3));
+	CHECK(holds(q + 3, g_size - 9, 5, seed) && q[2] == 0x77 && q[g_size - 6] == 0x77);
+	// a destination that can't be written stays as it is
+	KR(mach_vm_protect(task, (uintptr_t)q, g_size + 2 * g_page, FALSE, VM_PROT_READ));
+	CHECK(mach_vm_copy(task, (uintptr_t)p, g_size, (uintptr_t)q) != KERN_SUCCESS);
+	CHECK(q[2] == 0x77 && q[3] == byte_at(5, seed));
+	unmap(q, g_size + 2 * g_page);
+	// shared memory: the other mapping sees the new contents
+	q = allocate(g_size);
+	mach_port_t shared_entry = entry_for(q, g_size);
+	uint8_t* s = map_entry(shared_entry, 0, g_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+	KR(mach_vm_copy(task, (uintptr_t)p, g_size, (uintptr_t)s));
+	CHECK(holds(q, g_size, 0, seed));
+	s[0] ^= 0xff;
+	CHECK(q[0] == s[0] && p[0] == byte_at(0, seed));
+	KR(mach_port_deallocate(task, shared_entry));
+	unmap(s, g_size); unmap(q, g_size); unmap(p, g_size);
+}
+
+static void test_vm_copy(uint8_t* source, mach_port_t entry)
+{
+	fill(source, g_size, 70);
+	vm_copies(entry, 70);
+	mach_port_t copied = third_copy_entry(source);
+	vm_copies(copied, 70);
+	KR(mach_port_deallocate(mach_task_self(), copied));
+}
+
+// entries with copies of the same memory, one after another
+static void test_entries_with_copies(uint8_t* source, mach_port_t unused)
+{
+	(void)unused;
+	enum { count = 10 };
+	mach_port_t entries[count];
+	uint8_t* copies[count];
+	for (int i = 0; i < count; i++) {
+		// the same contents for some of them, then changed once, then changed each time
+		const unsigned seed = i < 4 ? 20 : i < 7 ? 21 : 22 + i;
+		protect(source, VM_PROT_READ | VM_PROT_WRITE);
+		if (i == 5)
+			source[g_size - 1] ^= 0xff;
+		else
+			fill(source, g_size, seed);
+		protect(source, VM_PROT_READ);
+		entries[i] = copy_entry_for(source, g_size);
+		copies[i] = map_entry(entries[i], 0, g_size, TRUE, VM_PROT_READ | VM_PROT_WRITE);
+		CHECK(memcmp(copies[i], source, g_size) == 0);
+		if (i % 2)
+			fill(copies[i], g_size, 40 + i);
+	}
+	// the memory changed and went away: the entries and the copies keep what they had
+	protect(source, VM_PROT_READ | VM_PROT_WRITE);
+	fill(source, g_size, 50);
+	for (int i = 0; i < count; i++) {
+		const unsigned seed = i < 4 ? 20 : i < 7 ? 21 : 22 + i;
+		const size_t same = i == 5 ? g_size - 1 : g_size;
+		CHECK(holds(copies[i], i % 2 ? g_size : same, 0, i % 2 ? 40 + i : seed));
+		uint8_t* again = map_entry(entries[i], 0, g_size, TRUE, VM_PROT_READ | VM_PROT_WRITE);
+		CHECK(holds(again, same, 0, seed) && (i != 5 || again[same] == (uint8_t)~byte_at(same, seed)));
+		uint8_t* readable = map_entry(entries[i], 0, g_size, FALSE, VM_PROT_READ);
+		again[0] ^= 0xff;
+		CHECK(holds(readable, same, 0, seed));
+		if (g_size >= 8 * g_page) {
+			uint8_t* part = map_entry(entries[i], 3 * g_page, g_size - 5 * g_page - 7, TRUE, VM_PROT_READ | VM_PROT_WRITE);
+			CHECK(holds(part, g_size - 5 * g_page - 7, 3 * g_page, seed));
+			part[0] ^= 0xff;
+			CHECK(holds(readable, same, 0, seed));
+			unmap(part, g_size - 5 * g_page - 7);
+			// an entry with a copy of a part of the memory
+			mach_port_t partial = copy_entry_for(readable + g_page, g_size - 2 * g_page);
+			part = map_entry(partial, g_page, g_size - 3 * g_page, TRUE, VM_PROT_READ);
+			CHECK(holds(part, g_size - 3 * g_page, 2 * g_page, seed));
+			unmap(part, g_size - 3 * g_page);
+			KR(mach_port_deallocate(mach_task_self(), partial));
+		}
+		unmap(readable, g_size);
+		unmap(again, g_size);
+		unmap(copies[i], g_size);
+	}
+	for (int i = 0; i < count; i++)
+		KR(mach_port_deallocate(mach_task_self(), entries[i]));
+}
+
+static void test_ordinary_memory(uint8_t* source, mach_port_t entry)
+{
+	fill(source, g_size, 6);
+	ordinary_memory(source, entry);
+	mach_port_t copied = third_copy_entry(source);
+	ordinary_memory(source, copied);
+	KR(mach_port_deallocate(mach_task_self(), copied));
+}
+
 struct pair { uint8_t* copy; int ready[2], go[2]; };
 
 static void fork_child(void* context)
 {
 	struct pair* pair = context;
 	char c = 0;
+	// so that the read ends if the parent fails
+	close(pair->go[1]);
 	pair->copy[0] = 0x11;
 	CHECK(write(pair->ready[1], &c, 1) == 1 && read(pair->go[0], &c, 1) == 1);
 	CHECK(pair->copy[0] == 0x11 && pair->copy[g_size - 1] == byte_at(g_size - 1, 7));
 }
 
 // a copy is copied by fork(): neither side sees what the other writes
-static void test_fork(uint8_t* source, mach_port_t entry)
+static void copy_and_fork(mach_port_t entry)
 {
 	struct pair pair;
-	fill(source, g_size, 7);
 	unmap(copy_of(entry), g_size);
 	pair.copy = copy_of(entry);
 	CHECK(pipe(pair.ready) == 0 && pipe(pair.go) == 0);
@@ -286,6 +466,15 @@ static mach_port_t receive_right(void)
 	return port;
 }
 
+static void test_fork(uint8_t* source, mach_port_t entry)
+{
+	fill(source, g_size, 7);
+	copy_and_fork(entry);
+	mach_port_t copied = third_copy_entry(source);
+	copy_and_fork(copied);
+	KR(mach_port_deallocate(mach_task_self(), copied));
+}
+
 // The child of a fork has the parent's bootstrap port. It asks for the entry there.
 static void other_task(void* context)
 {
@@ -312,6 +501,9 @@ static void test_other_tasks(uint8_t* memory, mach_port_t entry)
 	KR(task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &saved));
 	KR(mach_port_insert_right(mach_task_self(), requests, requests, MACH_MSG_TYPE_MAKE_SEND));
 	KR(task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, requests));
+	uint8_t* memory_copied = allocate(g_size);
+	fill(memory_copied, g_size, 8);
+	mach_port_t copied = third_copy_entry(memory_copied);
 	pid_t children[3];
 	fflush(stdout);
 	for (int i = 0; i < 3; i++) {
@@ -323,13 +515,15 @@ static void test_other_tasks(uint8_t* memory, mach_port_t entry)
 	}
 	KR(task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, saved));
 	for (int i = 0; i < 3; i++)
-		send_port(receive_port(requests), MACH_MSG_TYPE_MOVE_SEND, entry, MACH_MSG_TYPE_COPY_SEND);
+		send_port(receive_port(requests), MACH_MSG_TYPE_MOVE_SEND, i ? entry : copied, MACH_MSG_TYPE_COPY_SEND);
 	for (int i = 0; i < 3; i++) {
 		int status = -1;
 		CHECK(waitpid(children[i], &status, 0) == children[i]);
 		CHECK(i == 1 ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL : status == 0);
 	}
 	KR(mach_port_mod_refs(mach_task_self(), requests, MACH_PORT_RIGHT_RECEIVE, -1));
+	KR(mach_port_deallocate(mach_task_self(), copied));
+	unmap(memory_copied, g_size);
 	CHECK(holds(source, g_size, 0, 8));
 	unmap(source, g_size);
 }
@@ -346,26 +540,63 @@ static vm_region_top_info_data_t top_info(void* p)
 	return info;
 }
 
+// a new entry with a copy of the source, and a copy of that
+static uint8_t* copy_through_new_entry(uint8_t* source)
+{
+	mach_port_t entry = copy_entry_for(source, g_size);
+	uint8_t* p = copy_of(entry);
+	KR(mach_port_deallocate(mach_task_self(), entry));
+	return p;
+}
+
 static void shared(void)
 {
 	g_size = 8 * 1024 * 1024;
 	uint8_t* source = allocate(g_size);
 	fill(source, g_size, 10);
-	mach_port_t entry = entry_for(source, g_size);
-	unmap(copy_of(entry), g_size);
-	uint8_t* first = copy_of(entry);
-	uint8_t* second = copy_of(entry);
+	protect(source, VM_PROT_READ);
+	unmap(copy_through_new_entry(source), g_size);
+	uint8_t* first = copy_through_new_entry(source);
+	uint8_t* second = copy_through_new_entry(source);
 	CHECK(top_info(first).share_mode == SM_COW && top_info(first).obj_id == top_info(second).obj_id);
 	// changed contents: another object, and again a common one after a few copies
+	protect(source, VM_PROT_READ | VM_PROT_WRITE);
 	source[0] ^= 0xff;
-	uint8_t* changed = copy_of(entry);
+	protect(source, VM_PROT_READ);
+	uint8_t* changed = copy_through_new_entry(source);
 	CHECK(top_info(changed).obj_id != top_info(first).obj_id && changed[0] == source[0]);
 	for (int i = 0; i < 4; i++)
-		unmap(copy_of(entry), g_size);
-	uint8_t* third = copy_of(entry);
-	uint8_t* fourth = copy_of(entry);
+		unmap(copy_through_new_entry(source), g_size);
+	uint8_t* third = copy_through_new_entry(source);
+	uint8_t* fourth = copy_through_new_entry(source);
 	CHECK(top_info(third).share_mode == SM_COW && top_info(third).obj_id == top_info(fourth).obj_id);
 	CHECK(top_info(third).obj_id != top_info(first).obj_id && third[0] == source[0]);
+	// two ranges in turn: each keeps its object
+	uint8_t* other = allocate(g_size);
+	fill(other, g_size, 11);
+	uint8_t* turns[6];
+	for (int i = 0; i < 6; i++) {
+		turns[i] = copy_through_new_entry(i % 2 ? other : source);
+		CHECK(memcmp(turns[i], i % 2 ? other : source, g_size) == 0);
+	}
+	CHECK(top_info(turns[2]).obj_id == top_info(turns[4]).obj_id && top_info(turns[3]).obj_id == top_info(turns[5]).obj_id);
+	CHECK(top_info(turns[4]).obj_id != top_info(turns[5]).obj_id);
+	// the same contents somewhere else, and copied on with mach_vm_copy()
+	uint8_t* moved = allocate(g_size);
+	memcpy(moved, other, g_size);
+	uint8_t* from_moved = copy_through_new_entry(moved);
+	CHECK(top_info(from_moved).obj_id == top_info(turns[5]).obj_id);
+	KR(mach_vm_copy(mach_task_self(), (uintptr_t)from_moved, g_size, (uintptr_t)moved));
+	CHECK(top_info(moved).obj_id == top_info(from_moved).obj_id && memcmp(moved, other, g_size) == 0);
+	// an entry for a part of an entry that has the common contents: writes through either are seen by both, and by no other copy
+	mach_port_t entry = copy_entry_for(source, g_size), part = MACH_PORT_NULL;
+	memory_object_size_t size = g_page;
+	KR(mach_make_memory_entry_64(mach_task_self(), &size, g_page, VM_PROT_READ | VM_PROT_WRITE, &part, entry));
+	uint8_t* a = map_entry(part, 0, g_page, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+	uint8_t* b = map_entry(entry, 0, g_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+	a[0] ^= 0xff;
+	b[g_page + 1] ^= 0xff;
+	CHECK(b[g_page] == a[0] && a[1] == b[g_page + 1] && memcmp(third, source, g_size) == 0);
 	printf("PASS\n");
 }
 
@@ -374,19 +605,19 @@ static void hold(int seconds)
 	g_size = 8 * 1024 * 1024;
 	uint8_t* source = allocate(g_size);
 	fill(source, g_size, 10);
-	mach_port_t entry = entry_for(source, g_size);
-	unmap(copy_of(entry), g_size);
-	uint8_t* p = copy_of(entry);
-	mach_port_deallocate(mach_task_self(), entry);
+	protect(source, VM_PROT_READ);
+	unmap(copy_through_new_entry(source), g_size);
+	uint8_t* p = copy_through_new_entry(source);
+	uint8_t* q = copy_through_new_entry(source);
 	unmap(source, g_size);
 	for (int i = 0; i < 2; i++)
 		if (fork() == 0)
 			break;
-	CHECK(holds(p, g_size, 0, 10));
+	CHECK(holds(p, g_size, 0, 10) && holds(q, g_size, 0, 10));
 	printf("HOLDING\n");
 	fflush(stdout);
 	sleep(seconds);
-	CHECK(holds(p, g_size, 0, 10));
+	CHECK(holds(p, g_size, 0, 10) && holds(q, g_size, 0, 10));
 }
 
 int main(int argc, char** argv)
@@ -405,6 +636,7 @@ int main(int argc, char** argv)
 		g_size = sizes[i];
 		void (*const tests[])(uint8_t*, mach_port_t) = {
 			test_writes_to_the_entry, test_writes_to_a_copy, test_partial_ranges, test_ordinary_memory, test_fork, test_other_tasks,
+			test_entries_with_copies, test_quirk_copy_entry_rights, test_vm_copy,
 		};
 		// a new entry each time, as what Darling does depends on the earlier copies of the entry
 		for (size_t j = 0; j < sizeof(tests) / sizeof(tests[0]); j++) {
