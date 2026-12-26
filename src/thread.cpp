@@ -1174,13 +1174,11 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 	} while (permanent);
 
 	// this function runs as the thread's continuation, the std::bind object that holds another copy of
-	// `self`. It never returns from here (terminate() suspends for good), so that copy kept every temporary runner
-	// alive forever, and with it its 64 KB microthread stack and guard page: a process exit queues kernel work for
-	// each of its threads and ports, spawning temporary runners in bursts (about 400 leaked stacks per app exit on
-	// hay), until darlingserver reached vm.max_map_count, every allocation failed and the phone locked up. Drop the
-	// continuation too. And hold no shared_ptr on this stack across terminate(): the stack is abandoned, never
-	// unwound, so one left here (even the temporary in `currentThread()->terminate()`) is never released either. The
-	// worker running us and notifyDead()'s self-reference keep the thread alive until it has left this stack.
+	// `self`. It never returns from here (terminate() suspends for good), so that copy would keep every temporary
+	// runner alive forever, and with it its microthread stack: drop the continuation too. Hold no shared_ptr on
+	// this stack across terminate() either (not even the temporary of `currentThread()->terminate()`): the stack
+	// is abandoned, never unwound. The worker running us and notifyDead()'s self-reference keep the thread alive
+	// until it has left this stack.
 	self = nullptr;
 	DarlingServer::Thread* current = DarlingServer::Thread::currentThread().get();
 	current->releaseCurrentContinuation();
