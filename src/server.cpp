@@ -453,10 +453,14 @@ struct DTapeHooks {
 
 	static uintptr_t dtape_hook_task_map_file(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags) {
 		try {
-			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite, flags & dtape_memory_flag_private);
 		} catch (std::system_error e) {
 			return 0;
 		}
+	};
+
+	static bool dtape_hook_task_has_locked_memory(void* task_context) {
+		return static_cast<DarlingServer::Process*>(task_context)->hasLockedMemory();
 	};
 
 	static int dtape_hook_task_open_mapped_file(void* task_context, uint64_t device, uint64_t inode, bool writable, uint64_t* size) {
@@ -629,6 +633,7 @@ struct DTapeHooks {
 		.task_map_file = dtape_hook_task_map_file,
 		.fd_identity = dtape_hook_fd_identity,
 		.task_open_mapped_file = dtape_hook_task_open_mapped_file,
+		.task_has_locked_memory = dtape_hook_task_has_locked_memory,
 		.task_get_next_region = dtape_hook_task_get_next_region,
 		.task_get_region_residency = dtape_hook_task_get_region_residency,
 		.task_change_protection = dtape_hook_task_change_protection,

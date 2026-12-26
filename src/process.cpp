@@ -1620,14 +1620,14 @@ void DarlingServer::Process::freePages(uintptr_t address, size_t pageCount) {
 	return thread->freePages(address, pageCount);
 };
 
-uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite) {
+uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool copyOnWrite) {
 	auto thread = _pickS2CThread();
 
 	if (!thread) {
 		throw std::system_error(ESRCH, std::generic_category());
 	}
 
-	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite);
+	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite, copyOnWrite);
 };
 
 void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable) {
@@ -1685,6 +1685,18 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
 	}
 
 	return thread->syncMemory(address, size, sync_flags);
+};
+
+bool DarlingServer::Process::hasLockedMemory() const {
+	std::ifstream status("/proc/" + std::to_string(_pid) + "/status");
+	std::string line;
+
+	while (std::getline(status, line)) {
+		if (line.compare(0, 6, "VmLck:") == 0) {
+			return std::strtoull(line.c_str() + 6, nullptr, 10) != 0;
+		}
+	}
+	return true;
 };
 
 int DarlingServer::Process::openMappedFile(uint64_t device, uint64_t inode, bool writable, uint64_t& size) const {

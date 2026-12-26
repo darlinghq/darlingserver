@@ -364,6 +364,8 @@ namespace DarlingServer {
 		bool eventCounts(EventCounts& counts) const;
 
 		MemoryInfo memoryInfo() const;
+		// whether any of its memory is locked, or that can't be found out
+		bool hasLockedMemory() const;
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 		/**
 		 * Opens the file or shared memory object that has the identity `device` and `inode` (in the form of MemoryRegionInfo) through
@@ -439,7 +441,7 @@ namespace DarlingServer {
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
-		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite);
+		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool copyOnWrite = false);
 		// keepExecutable: pages that are executable now stay executable (only as far as PROCMAP_QUERY can tell)
 		void changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable = false);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);
