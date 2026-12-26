@@ -2,7 +2,8 @@
 // Guest program for tests/memory-entry-copy.sh: mach_vm_map() of a memory entry with copy = TRUE gives private memory
 // with the entry's contents as of the call, and an entry made with MAP_MEM_VM_COPY has the contents the task's memory
 // had then, for one page as well as for sizes that Darling shares between the copies.
-// Passes on macOS 27.3 (arm64), 26.7.3 (x86_64) and 10.14.4 (x86_64 and i386).
+// Passes on macOS 27.3 (arm64), 26.7.3 (x86_64) and 10.14.4 (x86_64 and i386). test_entries_for_vm_copies() was only
+// run on 27.3.
 // Usage: memory-entry-copy [shared | hold <seconds>]
 //   shared: check that Darling backs large copies of the same memory with one memory object, and an entry for a part of
 //           an entry with a copy, which macOS does not make (not part of the contract)

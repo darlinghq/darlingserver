@@ -20,7 +20,8 @@ a copy of the task's memory as of that call.
   unmapped or replaced, for a copy of a copy, and for memory that is such a copy in part only;
 - an entry with a copy of read-only memory can still be mapped writable (a quirk).
 
-These checks only use the public interface and pass on macOS 27.3 (arm64), 26.7.3 (x86_64) and 10.14.4 (x86_64).
+These checks only use the public interface and pass on macOS 27.3 (arm64), 26.7.3 (x86_64) and 10.14.4 (x86_64). The ones
+for memory copied with `mach_vm_copy()` were only run on 27.3.
 
 With the argument `shared` the program checks how Darling does it: from the second one on, entries with copies of the
 same 1 MB to 16 MB have one memory object, as long as the contents stay the same, also when a task does this for a few
