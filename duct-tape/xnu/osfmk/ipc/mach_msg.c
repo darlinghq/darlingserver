@@ -117,6 +117,7 @@
 #include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/memory.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
+#include <darlingserver/duct-tape/log.h>
 #include <darlingserver/rpc-supplement.h>
 #include <libsimple/lock.h>
 #include <stdlib.h>
@@ -173,8 +174,7 @@ dtape_thread_abandon_held_receives(dtape_thread_t *thread)
 }
 
 /* the task is going away, and its memory with it */
-void
-dtape_map_forget_abandoned_receives(vm_map_t map)
+void dtape_map_forget_abandoned_receives(vm_map_t map)
 {
 	libsimple_lock_lock(&dtape_abandoned_receives_lock);
 	for (struct dtape_held_receive *held = dtape_abandoned_receives; held != NULL; held = held->next) {
@@ -185,54 +185,55 @@ dtape_map_forget_abandoned_receives(vm_map_t map)
 	libsimple_lock_unlock(&dtape_abandoned_receives_lock);
 }
 
-static void
-dtape_destroy_abandoned_receives(void)
+static void dtape_destroy_abandoned_receives(void)
 {
-	struct dtape_held_receive *mine = NULL;
-	struct dtape_held_receive **link;
 	vm_map_t map = current_map();
 
 	if (__atomic_load_n(&dtape_abandoned_receives, __ATOMIC_RELAXED) == NULL) {
 		return;
 	}
 
-	libsimple_lock_lock(&dtape_abandoned_receives_lock);
-	link = &dtape_abandoned_receives;
-	while (*link != NULL) {
-		struct dtape_held_receive *held = *link;
-		if (held->kmsg == IKM_NULL && held->map != VM_MAP_NULL && held->map != map) {
-			/* only its regions are left, which are another task's */
-			link = &held->next;
-			continue;
-		}
-		*link = held->next;
-		held->next = mine;
-		mine = held;
-	}
-	libsimple_lock_unlock(&dtape_abandoned_receives_lock);
-
-	while (mine != NULL) {
-		struct dtape_held_receive *held = mine;
-		mine = held->next;
-
-		if (held->kmsg != IKM_NULL) {
-			ipc_kmsg_destroy(held->kmsg);
-			io_release(held->object);
-			held->kmsg = IKM_NULL;
-			held->object = IO_NULL;
-		}
+	for (;;) {
+		struct dtape_held_receive **link;
+		struct dtape_held_receive *held;
+		ipc_kmsg_t kmsg;
+		ipc_object_t object;
+		boolean_t finish;
 
 		libsimple_lock_lock(&dtape_abandoned_receives_lock);
-		if (held->map != VM_MAP_NULL && held->map != map && held->region_count != 0) {
-			held->next = dtape_abandoned_receives;
-			dtape_abandoned_receives = held;
-			held = NULL;
+		link = &dtape_abandoned_receives;
+		while ((held = *link) != NULL) {
+			finish = held->map == map || held->map == VM_MAP_NULL || held->region_count == 0;
+			if (finish || held->kmsg != IKM_NULL) {
+				break;
+			}
+			/* only its regions are left, which are another task's */
+			link = &held->next;
 		}
-		libsimple_lock_unlock(&dtape_abandoned_receives_lock);
 		if (held == NULL) {
+			libsimple_lock_unlock(&dtape_abandoned_receives_lock);
+			return;
+		}
+		kmsg = held->kmsg;
+		object = held->object;
+		held->kmsg = IKM_NULL;
+		held->object = IO_NULL;
+		if (finish) {
+			*link = held->next;
+		}
+		/*
+		 * An entry with regions in another task's map stays on the list: that task can be destroyed as soon as
+		 * the lock is released, and dtape_map_forget_abandoned_receives() has to find the entry then.
+		 */
+		libsimple_lock_unlock(&dtape_abandoned_receives_lock);
+
+		if (kmsg != IKM_NULL) {
+			ipc_kmsg_destroy(kmsg);
+			io_release(object);
+		}
+		if (!finish) {
 			continue;
 		}
-
 		if (held->map == map) {
 			for (size_t i = 0; i < held->region_count; ++i) {
 				vm_map_remove(map, held->regions[i].address,
@@ -968,6 +969,15 @@ mach_msg_overwrite_trap(
 			};
 			ool_dthread->receive_restart_allowed = true;
 			mr = mach_msg_receive_results(NULL);
+			goto end;
+		}
+		if (repeats_receive) {
+			/*
+			 * The message is lost: the thread held more than DTAPE_HELD_RECEIVES_MAX. Another one may never come,
+			 * so don't wait for it; report that the received message couldn't be delivered.
+			 */
+			dtape_log_warning("mach_msg: the message held for a repeated receive is gone");
+			mr = MACH_RCV_BODY_ERROR;
 			goto end;
 		}
 #endif /* __DARLING__ */
