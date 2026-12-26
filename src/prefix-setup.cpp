@@ -526,6 +526,29 @@ bool isOlderInstallLink(int upperFd, const char* name, const std::string& path) 
 	return up > 0 && target == target.substr(0, up) + "system-root/" + path;
 }
 
+// Some paths of the image are aliases: the install makes them links to another path of the image
+// (darling_iossupport_alias and darling_iossupport_swift_alias). A later Darling can have a directory
+// or a file of its own there, which the link in a copied prefix would hide for good. A link is taken
+// for ours only at a path where the install makes one and with exactly the target it writes there.
+// A user's link like that cannot be told apart, and leads to Darling's own framework anyway.
+bool isOwnAlias(int upperFd, const char* name, const std::string& path) {
+	static const struct { const char* dir; const char* target; } aliases[] = {
+		{ "System/iOSSupport/System/Library/Frameworks/", "../../../../Library/Frameworks/" },
+		{ "System/iOSSupport/System/Library/PrivateFrameworks/", "../../../../Library/PrivateFrameworks/" },
+		{ "System/iOSSupport/usr/lib/swift/", "../../../../../usr/lib/swift/" },
+	};
+
+	for (const auto& alias: aliases) {
+		if (path.compare(0, strlen(alias.dir), alias.dir) != 0 || path.compare(strlen(alias.dir), std::string::npos, name) != 0) {
+			continue;
+		}
+		char buf[PATH_MAX];
+		ssize_t len = readlinkat(upperFd, name, buf, sizeof(buf));
+		return len > 0 && std::string(buf, len) == std::string(alias.target) + name;
+	}
+	return false;
+}
+
 bool copyEntry(int lowerFd, int upperFd, const char* name, const std::string& path, CopiedLinks* links) {
 	struct stat from, to;
 	if (fstatat(lowerFd, name, &from, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -536,19 +559,23 @@ bool copyEntry(int lowerFd, int upperFd, const char* name, const std::string& pa
 		return failed("look at", path);
 	}
 
-	if (S_ISDIR(from.st_mode)) {
-		// A link an older install left where the lower tree now has a directory gives way to the
-		// directory. Any other link is the user's and stays.
-		if (!onlyMissing && exists && S_ISLNK(to.st_mode) && isOlderInstallLink(upperFd, name, path)) {
-			if (unlinkat(upperFd, name, 0) != 0) {
-				if (changedMeanwhile(errno)) {
-					skipped(path, "it changed while being replaced");
-					return true;
-				}
-				return failed("remove the old link", path);
+	// A link an older install left where the lower tree now has a directory, and an alias of the
+	// install where it now has a directory or a file, give way to it. Any other link is the user's
+	// and stays. A start that ends here leaves nothing, which the next one copies.
+	if (!onlyMissing && exists && S_ISLNK(to.st_mode) &&
+			((S_ISDIR(from.st_mode) && isOlderInstallLink(upperFd, name, path)) ||
+			((S_ISDIR(from.st_mode) || S_ISREG(from.st_mode)) && isOwnAlias(upperFd, name, path)))) {
+		if (unlinkat(upperFd, name, 0) != 0) {
+			if (changedMeanwhile(errno)) {
+				skipped(path, "it changed while being replaced");
+				return true;
 			}
-			exists = false;
+			return failed("remove the old link", path);
 		}
+		exists = false;
+	}
+
+	if (S_ISDIR(from.st_mode)) {
 		if (exists && !S_ISDIR(to.st_mode)) {
 			return true;
 		}
