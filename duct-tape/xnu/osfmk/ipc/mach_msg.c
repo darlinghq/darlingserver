@@ -140,7 +140,7 @@ struct dtape_held_receive {
 };
 
 /* a handler that never returns leaves its message behind; more than this many can't be waiting for a repeat */
-#define DTAPE_HELD_RECEIVES_MAX 8
+#define DTAPE_HELD_RECEIVES_MAX 64
 
 /*
  * Messages whose receive will not be made again: the handler never returned (siglongjmp()), or the thread went away.
