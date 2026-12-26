@@ -24,11 +24,9 @@ static int create_interval(user_addr_t address, uint64_t length)
 	uint32_t flags = params.wicp_create_flags;
 	uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
 	/*
-	 * As macOS 27 answers a process without the work-interval entitlement:
-	 * CA_CLIENT, the frame-pacing interval UIKit and AppKit create for every app
-	 * (UIKit throws "Failed to create work interval" when it fails), needs no
-	 * entitlement and takes no UNRESTRICTED. Every other type is restricted unless
-	 * created UNRESTRICTED, which only grouped DEFAULT and COREAUDIO intervals take.
+	 * CA_CLIENT needs no entitlement and takes no UNRESTRICTED. Every other type is
+	 * restricted unless created UNRESTRICTED. Observed on macOS 26.7.3 (x86_64) and
+	 * 27.3 (arm64) from a process without the work-interval entitlement.
 	 */
 	if (type == WORK_INTERVAL_TYPE_CA_CLIENT) {
 		if (flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
@@ -42,19 +40,11 @@ static int create_interval(user_addr_t address, uint64_t length)
 		return EINVAL;
 	}
 	/*
-	 * CONFIG_SCHED_AUTO_JOIN's checks, as on macOS on Apple silicon: auto join only
-	 * for grouped CoreAudio intervals, deferred finish only with auto join. This
-	 * scheduler is built without auto join, so a valid request is kept in the
-	 * interval's flags and does nothing more, as on a kernel without it.
+	 * The auto join and deferred finish flags are kept in the interval's flags and
+	 * do nothing: this scheduler has no auto join. macOS 26.7.3 on x86_64 accepts
+	 * them on CA_CLIENT and grouped intervals; on arm64 only grouped CoreAudio
+	 * intervals take them. The more permissive answer is given.
 	 */
-	if ((flags & WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN) &&
-	    (type != WORK_INTERVAL_TYPE_COREAUDIO || !(flags & WORK_INTERVAL_FLAG_GROUP))) {
-		return EINVAL;
-	}
-	if ((flags & WORK_INTERVAL_FLAG_ENABLE_DEFERRED_FINISH) &&
-	    !(flags & WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN)) {
-		return EINVAL;
-	}
 
 	struct kern_work_interval_create_args create = { .wica_create_flags = flags };
 	thread_t thread = current_thread();
