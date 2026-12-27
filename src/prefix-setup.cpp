@@ -198,9 +198,6 @@ struct CopiedLinks {
 
 bool copyBelow(int lowerFd, int upperFd, const std::string& path, CopiedLinks* links);
 
-// Whether the copy gives files the owners of the lower ones. Only root can; the copy is made by one
-// thread, and this is set once before it starts. Without it the files belong to whoever copies, and
-// the set-ID bits, which would then name that user rather than the lower owner, are not kept.
 void showBelow(int lowerFd, int upperFd, const std::string& path, const char* opaqueMark) {
 	DirList lower(lowerFd);
 	if (!lower.ok()) {
@@ -223,6 +220,9 @@ void showBelow(int lowerFd, int upperFd, const std::string& path, const char* op
 	}
 }
 
+// Whether the copy gives files the owners of the lower ones. Only root can; the copy is made by one
+// thread, and this is set once before it starts. Without it the files belong to whoever copies, and
+// the set-ID bits, which would then name that user rather than the lower owner, are not kept.
 bool keepOwners = true;
 
 // Set for the fill mode: only what the upper tree lacks is created, and nothing existing is replaced.
