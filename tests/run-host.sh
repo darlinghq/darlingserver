@@ -57,6 +57,8 @@
 #              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
+#   thread_death  includes Thread::notifyDead(), _scheduleRelease() and the scheduler cut out of <source-root>/src/thread.cpp;
+#              a worker ends the active call and the thread is released while notifyDead() runs.
 #   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
 #              <source-root>/src/thread.cpp with the real workers.hpp, and checks that calls go on while one call's
 #              blocking work runs; BENCH="<seconds> [calls]" also prints a latency benchmark.
@@ -209,6 +211,13 @@ case $test in
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
 		# Optimized ucontext migration is the contract; ASan requires a different fiber protocol.
+		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
+			-o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	thread_death)
+		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
+		sh "$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::resume \
+			DarlingServer::Thread::notifyDead DarlingServer::Thread::_scheduleRelease >> "$work/microthread.inc"
 		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.cpp"
 		;;

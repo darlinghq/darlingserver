@@ -206,6 +206,14 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/thread_death.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "sh \"$0\" \"$1\" \"$2\" && sh \"$3\" \"$1/src/thread.cpp\" DarlingServer::Thread::resume DarlingServer::Thread::notifyDead DarlingServer::Thread::_scheduleRelease >> \"$2\""
+		${host}/microthread-inc.sh ${root} ${gen}/thread_death.inc ${host}/extract-static.sh
+	DEPENDS ${host}/microthread-inc.sh ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/blocking_offload.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "sh \"$0\" \"$1\" \"$2\" && sh \"$3\" \"$1/src/thread.cpp\" blockingWorkQueue DarlingServer::Thread::runBlocking DarlingServer::Thread::resume >> \"$2\""
@@ -352,6 +360,10 @@ target_compile_definitions(dserver_microthread_migration_test PRIVATE MICROTHREA
 dserver_host_test(blocking_offload SOURCES ${host}/blocking_offload_test.cpp ${gen}/blocking_offload.inc)
 target_compile_options(dserver_blocking_offload_test PRIVATE -O2)
 target_compile_definitions(dserver_blocking_offload_test PRIVATE MICROTHREAD_INC="${gen}/blocking_offload.inc")
+
+dserver_host_test(thread_death SOURCES ${host}/thread_death_test.cpp ${gen}/thread_death.inc)
+target_compile_options(dserver_thread_death_test PRIVATE -O2)
+target_compile_definitions(dserver_thread_death_test PRIVATE MICROTHREAD_INC="${gen}/thread_death.inc")
 
 dserver_host_test(process_maps SOURCES ${host}/process_maps_test.cpp ${gen}/process_maps.inc)
 target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)
