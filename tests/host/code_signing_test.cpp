@@ -1021,6 +1021,22 @@ static void testLaunchRequirement() {
 	close(fd);
 }
 
+// A program with a Developer ID signature, and the offset of its slice; not part of the repository.
+// tests/host/launch_category_test.cpp checks the rules with certificates of its own.
+static void testDeveloperID() {
+	const char* path = std::getenv("DARLING_DEVELOPER_ID_PROGRAM");
+	if (!path)
+		return;
+	const char* offset = std::getenv("DARLING_DEVELOPER_ID_PROGRAM_OFFSET");
+	Image image = verifyPath(path, offset ? std::strtoull(offset, nullptr, 0) : 0, {}, Checks::LaunchRequirement);
+	CHECK(image.state.status == dserver_cs_status_valid && image.launchIdentity.category == LaunchCategory::developerID &&
+		image.launchIdentity.teamVerified, "Developer ID: category and team (" + image.error + ")");
+	const uint8_t developerID[] = {DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL, DSERVER_LAUNCH_FACT_CATEGORY, 0, 3, 0, 1, 6};
+	const uint8_t appStore[] = {DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL, DSERVER_LAUNCH_FACT_CATEGORY, 0, 3, 0, 1, 4};
+	CHECK(checkLaunchRequirement(image, {developerID, sizeof(developerID)}) == 0, "Developer ID: satisfies the category Developer ID");
+	CHECK(checkLaunchRequirement(image, {appStore, sizeof(appStore)}) == -EPERM, "Developer ID: does not satisfy the category App Store");
+}
+
 // The result of hashing every code page is kept for a file that has not changed, so that the many
 // processes mapping the same libraries (and the multi-gigabyte shared cache files) do not each make
 // the server hash them again. Only the file as it was read is covered by an answer.
@@ -1091,6 +1107,7 @@ int main(int argc, char** argv) {
 	testAppleSoftwarePlatformBinary();
 	testEntitlementsValidated();
 	testLaunchRequirement();
+	testDeveloperID();
 
 	printf("%d failure(s)\n", fails);
 	return fails ? 1 : 0;

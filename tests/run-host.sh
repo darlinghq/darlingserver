@@ -64,6 +64,8 @@
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
 #              against tests/fixtures/codesign; also checks what tools/dc-trustcache.py writes.
+#   launch_category  links <source-root>/src/code-signing.cpp twice: unchanged, and with a root certificate made
+#              for the run in place of Apple's; checks which certificate chains count as Developer ID.
 #   codesign   links <source-root>/src/codesign (the code signature parser), compiled unchanged, the host's
 #              libcrypto and libxml2, and runs against tests/fixtures/codesign of this checkout.
 # SANITIZE overrides the sanitizer list (ASan needs far more address space than `ulimit -v` allows).
@@ -259,6 +261,24 @@ case $test in
 			set -- "$@" "$work/tool-store" "$work/tool.pub"
 		fi
 		"$work/t" "$@"
+		exit
+		;;
+	launch_category)
+		xnu="-I$root/include -I$root/duct-tape/include -idirafter $root/duct-tape/xnu/osfmk -idirafter $root/duct-tape/xnu/bsd"
+		san="-fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined"
+		$cc -std=gnu11 -g -O0 $san $xnu $(pkg-config --cflags libxml-2.0) -c "$root/src/codesign/dc_codesign.c" -o "$work/dc_codesign.o"
+		$cc -std=gnu11 -g -O0 $san $xnu $(pkg-config --cflags libxml-2.0) -c "$root/src/codesign/dc_entitlements.c" -o "$work/dc_entitlements.o"
+		$cc -g -O0 $san $xnu -c "$root/duct-tape/src/csr.c" -o "$work/csr.o"
+		objects="$work/dc_codesign.o $work/dc_entitlements.o $work/csr.o -lcrypto $(pkg-config --libs libxml-2.0)"
+		$cxx $flags $xnu -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/code-signing.cpp" $objects
+		"$work/t" forged "$work/root.pem"
+		# the second build finds its root next to the copied source file
+		mkdir -p "$work/test-root/codesign"
+		{ echo 'static constexpr char appleSigningRoots[] = R"PEM('; sed '/END CERTIFICATE/q' "$work/root.pem"; echo ')PEM";'; } \
+			> "$work/test-root/codesign/apple-signing-roots.inc"
+		cp "$root/src/code-signing.cpp" "$work/test-root/"
+		$cxx $flags $xnu -o "$work/t" "$here/host/${test}_test.cpp" "$work/test-root/code-signing.cpp" $objects
+		"$work/t" trusted "$work/root.pem"
 		exit
 		;;
 	*)

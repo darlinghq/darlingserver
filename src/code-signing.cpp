@@ -30,6 +30,7 @@
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 #include <openssl/pem.h>
+#include <openssl/ts.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -46,6 +47,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -102,6 +104,7 @@ namespace {
 	using CmsPointer = std::unique_ptr<CMS_ContentInfo, Deleter<CMS_ContentInfo, CMS_ContentInfo_free>>;
 	using BioPointer = std::unique_ptr<BIO, Deleter<BIO, BIO_free_all>>;
 	using ObjectPointer = std::unique_ptr<ASN1_OBJECT, Deleter<ASN1_OBJECT, ASN1_OBJECT_free>>;
+	using TimestampPointer = std::unique_ptr<TS_TST_INFO, Deleter<TS_TST_INFO, TS_TST_INFO_free>>;
 	using TrustStorePointer = std::unique_ptr<X509_STORE, Deleter<X509_STORE, X509_STORE_free>>;
 	using TrustContextPointer = std::unique_ptr<X509_STORE_CTX, Deleter<X509_STORE_CTX, X509_STORE_CTX_free>>;
 
@@ -200,22 +203,112 @@ namespace {
 		return true;
 	}
 
-	// Whether Apple's certificate authorities issued the signing certificate, whichever kind it is
-	// (App Store, Developer ID, development). Validity dates are not checked: an application keeps
-	// working after its certificate expires.
-	bool issuedByApple(CMS_ContentInfo* cms, X509* signer) {
+	// The chain from a signer's certificate to one of Apple's roots; empty if there is none. The certificate
+	// must allow `requiredUsage` (XKU_*). Validity dates are only checked if a time is given.
+	OwnedCertificatesPointer appleIssuedChain(CMS_ContentInfo* cms, X509* signer, uint32_t requiredUsage, std::optional<time_t> validAt = std::nullopt) {
 		uint32_t usage = X509_get_extended_key_usage(signer);
 		static const auto store = appleSigningTrustStore();
 		OwnedCertificatesPointer intermediates(CMS_get1_certs(cms));
 		TrustContextPointer context(X509_STORE_CTX_new());
-		if (usage == UINT32_MAX || (usage & XKU_CODE_SIGN) == 0 || !store || !intermediates || !context ||
+		if (usage == UINT32_MAX || (usage & requiredUsage) == 0 || !store || !intermediates || !context ||
 				X509_STORE_CTX_init(context.get(), store.get(), signer, intermediates.get()) != 1) {
-			return false;
+			return {};
+		}
+		X509_VERIFY_PARAM* parameters = X509_STORE_CTX_get0_param(context.get());
+		if (validAt) {
+			X509_VERIFY_PARAM_set_time(parameters, *validAt);
 		}
 		// Apple's leaf certificates have critical extensions of their own.
-		return X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(context.get()),
-				X509_V_FLAG_NO_CHECK_TIME | X509_V_FLAG_IGNORE_CRITICAL) == 1 &&
-			X509_verify_cert(context.get()) == 1;
+		if (X509_VERIFY_PARAM_set_flags(parameters, X509_V_FLAG_IGNORE_CRITICAL | (validAt ? 0 : X509_V_FLAG_NO_CHECK_TIME)) != 1 ||
+				X509_verify_cert(context.get()) != 1) {
+			return {};
+		}
+		return OwnedCertificatesPointer(X509_STORE_CTX_get1_chain(context.get()));
+	}
+
+	// Whether Apple's certificate authorities issued the signing certificate, whichever kind it is
+	// (App Store, Developer ID, development). Validity dates are not checked: an application keeps
+	// working after its certificate expires.
+	bool issuedByApple(CMS_ContentInfo* cms, X509* signer) {
+		return appleIssuedChain(cms, signer, XKU_CODE_SIGN) != nullptr;
+	}
+
+	// Reads the secure timestamp of a signature (RFC 3161, in the unsigned attribute of RFC 3161 appendix A).
+	// `time` stays empty if there is none. Returns false if there is one that is not a timestamp of this
+	// signature made by Apple's timestamp service.
+	bool readSecureTimestamp(CMS_SignerInfo* signature, std::optional<time_t>& time) {
+		int index = CMS_unsigned_get_attr_by_NID(signature, NID_id_smime_aa_timeStampToken, -1);
+		if (index < 0) {
+			return true;
+		}
+		X509_ATTRIBUTE* attribute = CMS_unsigned_get_attr(signature, index);
+		const ASN1_TYPE* value = X509_ATTRIBUTE_count(attribute) == 1 ? X509_ATTRIBUTE_get0_type(attribute, 0) : nullptr;
+		if (!value || value->type != V_ASN1_SEQUENCE || CMS_unsigned_get_attr_by_NID(signature, NID_id_smime_aa_timeStampToken, index) >= 0) {
+			return false;
+		}
+
+		const unsigned char* data = ASN1_STRING_get0_data(value->value.sequence);
+		CmsPointer token(d2i_CMS_ContentInfo(nullptr, &data, static_cast<long>(asn1StringLength(value->value.sequence))));
+		BioPointer content(BIO_new(BIO_s_mem()));
+		if (!token || !content || OBJ_obj2nid(CMS_get0_type(token.get())) != NID_pkcs7_signed ||
+				OBJ_obj2nid(CMS_get0_eContentType(token.get())) != NID_id_smime_ct_TSTInfo ||
+				CMS_verify(token.get(), nullptr, nullptr, nullptr, content.get(), CMS_BINARY | CMS_NO_SIGNER_CERT_VERIFY) != 1) {
+			return false;
+		}
+		CertificatesPointer signers(CMS_get0_signers(token.get()));
+		// The service's own certificate is replaced often, so the dates of its chain are not checked.
+		if (!signers || sk_X509_num(signers.get()) != 1 ||
+				!appleIssuedChain(token.get(), sk_X509_value(signers.get(), 0), XKU_TIMESTAMP)) {
+			return false;
+		}
+
+		TimestampPointer info(d2i_TS_TST_INFO_bio(content.get(), nullptr));
+		if (!info) {
+			return false;
+		}
+		TS_MSG_IMPRINT* imprint = TS_TST_INFO_get_msg_imprint(info.get());
+		const ASN1_OBJECT* algorithm = nullptr;
+		X509_ALGOR_get0(&algorithm, nullptr, nullptr, TS_MSG_IMPRINT_get_algo(imprint));
+		const EVP_MD* digest = EVP_get_digestbyobj(algorithm);
+		const ASN1_STRING* expected = TS_MSG_IMPRINT_get_msg(imprint);
+		const ASN1_STRING* signedValue = CMS_SignerInfo_get0_signature(signature);
+		unsigned char actual[EVP_MAX_MD_SIZE];
+		unsigned int length = 0;
+		struct tm utc = {};
+		if (!digest || EVP_Digest(ASN1_STRING_get0_data(signedValue), asn1StringLength(signedValue), actual, &length, digest, nullptr) != 1 ||
+				asn1StringLength(expected) != length || std::memcmp(ASN1_STRING_get0_data(expected), actual, length) != 0 ||
+				ASN1_TIME_to_tm(TS_TST_INFO_get_time(info.get()), &utc) != 1) {
+			return false;
+		}
+		time = timegm(&utc);
+		return true;
+	}
+
+	// Whether an image is signed with a Developer ID Application certificate. TN3127 gives the rule: Apple's
+	// anchor, and a marker extension in the certificate and in the one that issued it.
+	// As in Security.framework (SecStaticCode::verifySignature), the certificates must have been valid at the
+	// time of the secure timestamp if the signature has one, their dates do not matter if it has none, and
+	// the CodeDirectory must not name another team than the certificate.
+	// Not checked: whether the certificate was revoked, and whether the program is notarized.
+	bool isDeveloperID(CMS_ContentInfo* cms, X509* signer, const char* teamID) {
+		std::optional<time_t> signedAt;
+		if (!readSecureTimestamp(sk_CMS_SignerInfo_value(CMS_get0_SignerInfos(cms), 0), signedAt)) {
+			return false;
+		}
+		auto chain = appleIssuedChain(cms, signer, XKU_CODE_SIGN, signedAt);
+		ObjectPointer leafMarker(OBJ_txt2obj("1.2.840.113635.100.6.1.13", 1));
+		ObjectPointer issuerMarker(OBJ_txt2obj("1.2.840.113635.100.6.2.6", 1));
+		if (!chain || sk_X509_num(chain.get()) != 3 || !leafMarker || !issuerMarker ||
+				X509_get_ext_by_OBJ(sk_X509_value(chain.get(), 0), leafMarker.get(), -1) < 0 ||
+				X509_get_ext_by_OBJ(sk_X509_value(chain.get(), 1), issuerMarker.get(), -1) < 0) {
+			return false;
+		}
+		for (int i = 0; i < sk_X509_num(chain.get()); ++i) {
+			if (!meetsAppleSigningKeySize(sk_X509_value(chain.get(), i))) {
+				return false;
+			}
+		}
+		return teamID[0] == '\0' || subjectFieldEquals(signer, NID_organizationalUnitName, teamID);
 	}
 
 	// reads exactly `length` bytes at `offset`
@@ -401,6 +494,8 @@ int DarlingServer::CodeSigning::verifyCms(const struct dc_cs_image& image, std::
 			launchIdentity->category = LaunchCategory::platform;
 		} else if (verifyAppleSigner(cms.get(), signer, false)) {
 			launchIdentity->category = LaunchCategory::appStore;
+		} else if (isDeveloperID(cms.get(), signer, image.team_id)) {
+			launchIdentity->category = LaunchCategory::developerID;
 		}
 		launchIdentity->teamVerified = launchIdentity->category != LaunchCategory::unknown &&
 			image.team_id[0] != '\0' && subjectFieldEquals(signer, NID_organizationalUnitName, image.team_id);
