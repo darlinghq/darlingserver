@@ -186,7 +186,28 @@ static bool caller_is_translated_arm64(void) {
 #endif
 };
 
+static bool caller_is_ppc(void) {
+	task_t task = current_task();
+	return task != TASK_NULL && dtape_task_for_xnu_task(task)->architecture == dserver_rpc_architecture_ppc;
+};
+
+// The PowerPC processor the caller runs on: a G4 (7400) if its commpage, which the loader fills, says that there is
+// AltiVec, otherwise a G3 (750)
+static cpu_subtype_t caller_ppc_subtype(void) {
+	const user_addr_t cpu_capabilities = 0xffff8020; // _COMM_PAGE_CPU_CAPABILITIES of <ppc/cpu_capabilities.h>
+	const uint32_t has_altivec = 0x01; // kHasAltivec
+	uint32_t capabilities;
+
+	if (copyin(cpu_capabilities, &capabilities, sizeof(capabilities))) {
+		return CPU_SUBTYPE_POWERPC_750;
+	}
+	return (__builtin_bswap32(capabilities) & has_altivec) ? CPU_SUBTYPE_POWERPC_7400 : CPU_SUBTYPE_POWERPC_750;
+};
+
 cpu_type_t dtape_host_cpu_type(void) {
+	if (caller_is_ppc()) {
+		return CPU_TYPE_POWERPC;
+	}
 	if (caller_is_translated_arm64()) {
 		return CPU_TYPE_ARM64;
 	}
@@ -201,6 +222,9 @@ cpu_type_t dtape_host_cpu_type(void) {
 };
 
 cpu_subtype_t dtape_host_cpu_subtype(void) {
+	if (caller_is_ppc()) {
+		return caller_ppc_subtype();
+	}
 	if (caller_is_translated_arm64()) {
 		return CPU_SUBTYPE_ARM64E;
 	}

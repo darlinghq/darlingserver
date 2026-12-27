@@ -53,6 +53,23 @@ typedef struct { uint32_t r[131]; } dtape_x86_float_state32_t;
 typedef struct { uint32_t r[131]; } dtape_x86_float_state64_t;
 #endif
 
+// The Mach PowerPC states (<mach/ppc/_structs.h>), as arrays of 32-bit words in the server's byte order. That is how
+// Mach messages carry a thread state (an array of natural_t, which MIG converts word by word).
+#define DTAPE_PPC_THREAD_STATE 1
+#define DTAPE_PPC_FLOAT_STATE 2
+#define DTAPE_PPC_EXCEPTION_STATE 3
+#define DTAPE_PPC_VECTOR_STATE 4
+#define DTAPE_PPC_THREAD_STATE_COUNT 40
+#define DTAPE_PPC_FLOAT_STATE_COUNT 66
+#define DTAPE_PPC_EXCEPTION_STATE_COUNT 8
+#define DTAPE_PPC_VECTOR_STATE_COUNT 144
+
+typedef struct dtape_ppc_state {
+	uint32_t thread[DTAPE_PPC_THREAD_STATE_COUNT];
+	uint32_t fp[DTAPE_PPC_FLOAT_STATE_COUNT];
+	uint32_t vector[DTAPE_PPC_VECTOR_STATE_COUNT];
+} dtape_ppc_state_t;
+
 typedef struct dtape_thread_user_state {
 	LIST_ENTRY(dtape_thread_user_state) link;
 
@@ -78,6 +95,7 @@ typedef struct dtape_thread_user_state {
 			dtape_arm64_thread_state_t arm_thread_state;
 			dtape_arm64_float_state_t arm_float_state;
 		};
+		dtape_ppc_state_t ppc_state;
 	};
 
 	// whether the arm64 thread state was set (an S2C interrupt's handler uploads none: it stays zero)

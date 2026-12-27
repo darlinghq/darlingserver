@@ -315,11 +315,6 @@ void dtape_thread_set_exception_state(dtape_thread_t* thread, const dtape_except
 // The caller's buffers have its build architecture's layout, not the task's under an emulator
 // (x86_64 code in an arm64 task); with no conversion, the state is not transferred.
 static bool dtape_thread_user_state_matches_task(dtape_task_t* task, dserver_rpc_architecture_t caller_architecture) {
-	// The thread and float states of a ppc task are not kept here yet: the caller keeps its own, as when the layouts
-	// differ.
-	if (task->architecture == dserver_rpc_architecture_ppc) {
-		return false;
-	}
 	if (caller_architecture == task->architecture) {
 		return true;
 	}
@@ -393,6 +388,100 @@ static kern_return_t dtape_thread_x86_state_get(dtape_thread_user_state_t* user_
 };
 #endif
 
+// A PowerPC guest's states, in its memory (big-endian) and kept in the server's byte order. What the guest gives as its
+// float state is the float state followed by the vector state.
+static int dtape_thread_ppc_state_load(dtape_ppc_state_t* kept, uintptr_t thread_state_address, uintptr_t float_state_address) {
+	dtape_ppc_state_t state;
+
+	if (copyin(thread_state_address, state.thread, sizeof(state.thread)) ||
+		copyin(float_state_address, state.fp, sizeof(state.fp)) ||
+		copyin(float_state_address + sizeof(state.fp), state.vector, sizeof(state.vector))) {
+		return -LINUX_EFAULT;
+	}
+	uint32_t* words = (uint32_t*)&state;
+	for (size_t i = 0; i < sizeof(state) / sizeof(*words); ++i) {
+		words[i] = __builtin_bswap32(words[i]);
+	}
+	*kept = state;
+	return 0;
+};
+
+static int dtape_thread_ppc_state_save(const dtape_ppc_state_t* kept, uintptr_t thread_state_address, uintptr_t float_state_address) {
+	dtape_ppc_state_t state = *kept;
+
+	uint32_t* words = (uint32_t*)&state;
+	for (size_t i = 0; i < sizeof(state) / sizeof(*words); ++i) {
+		words[i] = __builtin_bswap32(words[i]);
+	}
+	if (copyout(state.thread, thread_state_address, sizeof(state.thread)) ||
+		copyout(state.fp, float_state_address, sizeof(state.fp)) ||
+		copyout(state.vector, float_state_address + sizeof(state.fp), sizeof(state.vector))) {
+		return -LINUX_EFAULT;
+	}
+	return 0;
+};
+
+static uint32_t* dtape_ppc_state_of_flavor(dtape_ppc_state_t* state, int flavor, mach_msg_type_number_t* count) {
+	switch (flavor) {
+		case DTAPE_PPC_THREAD_STATE:
+			*count = DTAPE_PPC_THREAD_STATE_COUNT;
+			return state->thread;
+		case DTAPE_PPC_FLOAT_STATE:
+			*count = DTAPE_PPC_FLOAT_STATE_COUNT;
+			return state->fp;
+		case DTAPE_PPC_VECTOR_STATE:
+			*count = DTAPE_PPC_VECTOR_STATE_COUNT;
+			return state->vector;
+		default:
+			return NULL;
+	}
+};
+
+static kern_return_t dtape_thread_ppc_state_set(dtape_thread_user_state_t* user_state, int flavor, const void* state, mach_msg_type_number_t count) {
+	mach_msg_type_number_t needed;
+	uint32_t* kept = dtape_ppc_state_of_flavor(&user_state->ppc_state, flavor, &needed);
+
+	if (!kept || count < needed) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	memcpy(kept, state, needed * sizeof(*kept));
+	if (flavor == DTAPE_PPC_VECTOR_STATE) {
+		// save_vrvalid: the thread has vector registers of its own from here on, whatever the caller says about them
+		kept[136] = 0xffffffff;
+	}
+	return KERN_SUCCESS;
+};
+
+static kern_return_t dtape_thread_ppc_state_get(dtape_thread_user_state_t* user_state, int flavor, void* state, mach_msg_type_number_t* count) {
+	mach_msg_type_number_t needed;
+
+	if (flavor == DTAPE_PPC_EXCEPTION_STATE) {
+		// dar, dsisr, exception: zeros for a thread that is not handling an exception
+		uint32_t* exception = state;
+
+		if (*count < DTAPE_PPC_EXCEPTION_STATE_COUNT) {
+			return KERN_INVALID_ARGUMENT;
+		}
+		memset(exception, 0, DTAPE_PPC_EXCEPTION_STATE_COUNT * sizeof(*exception));
+		if (user_state->has_exception_state) {
+			exception[0] = (uint32_t)user_state->exception_state.fault_address;
+			exception[1] = user_state->exception_state.err;
+			exception[2] = user_state->exception_state.trapno;
+		}
+		*count = DTAPE_PPC_EXCEPTION_STATE_COUNT;
+		return KERN_SUCCESS;
+	}
+
+	const uint32_t* kept = dtape_ppc_state_of_flavor(&user_state->ppc_state, flavor, &needed);
+
+	if (!kept || *count < needed) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	memcpy(state, kept, needed * sizeof(*kept));
+	*count = needed;
+	return KERN_SUCCESS;
+};
+
 // Logs once per architecture: a guest of an unsupported one hits this on every signal attempt.
 static void dtape_thread_log_unimplemented_state(const char* function, dserver_rpc_architecture_t architecture) {
 	static unsigned int logged = 0;
@@ -449,6 +538,8 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 			thread_set_state(current, DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, DTAPE_ARM_NEON_STATE64_COUNT) != KERN_SUCCESS) {
 			return -LINUX_EINVAL;
 		}
+	} else if (task->architecture == dserver_rpc_architecture_ppc) {
+		return dtape_thread_ppc_state_load(&LIST_FIRST(&thread->user_states)->ppc_state, thread_state_address, float_state_address);
 	} else
 	{
 		dtape_thread_log_unimplemented_state("dtape_thread_load_state_from_user", task->architecture);
@@ -523,6 +614,8 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
+	} else if (task->architecture == dserver_rpc_architecture_ppc) {
+		return dtape_thread_ppc_state_save(&LIST_FIRST(&thread->user_states)->ppc_state, thread_state_address, float_state_address);
 	} else
 	{
 		dtape_thread_log_unimplemented_state("dtape_thread_save_state_to_user", task->architecture);
@@ -1766,6 +1859,9 @@ thread_set_state(
 		return dtape_thread_x86_state_set(user_state, dtask->architecture, flavor, state, state_count);
 	}
 #endif
+	if (dtask->architecture == dserver_rpc_architecture_ppc) {
+		return dtape_thread_ppc_state_set(user_state, flavor, state, state_count);
+	}
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
@@ -2109,6 +2205,9 @@ thread_get_state_internal(
 		return dtape_thread_x86_state_get(user_state, dtask->architecture, flavor, state, state_count);
 	}
 #endif
+	if (dtask->architecture == dserver_rpc_architecture_ppc) {
+		return dtape_thread_ppc_state_get(user_state, flavor, state, state_count);
+	}
 	if (dtask->architecture == dserver_rpc_architecture_arm64) {
 		switch (flavor)
 		{
