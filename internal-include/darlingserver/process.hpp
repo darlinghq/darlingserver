@@ -64,6 +64,8 @@ namespace DarlingServer {
 			dtape_spawn_port_actions_t* portActions = nullptr;
 			// The launch requirement the new image must satisfy; see CodeSigning::checkLaunchRequirement.
 			std::vector<uint8_t> launchRequirement;
+			// The new image answers for itself: it is its own responsible process, and that of what it starts.
+			bool disclaimResponsibility = false;
 		};
 
 		enum class Architecture {

@@ -655,6 +655,9 @@ void DarlingServer::Process::_completeExecCheckoutLocked() {
 		if (_execSpawnOptions->datalessPolicy) {
 			_materializeDatalessFiles = *_execSpawnOptions->datalessPolicy;
 		}
+		if (_execSpawnOptions->disclaimResponsibility) {
+			_responsibleProcess = weak_from_this(); // what it starts inherits this
+		}
 		if (auto* actions = _execSpawnOptions->portActions) {
 			int error = dtape_spawn_port_actions_apply(_dtapeTask, actions);
 			dtape_spawn_port_actions_destroy(actions);

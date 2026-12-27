@@ -1158,6 +1158,8 @@ calls = [
 		# A launch requirement for the new image (see launch-requirement.h), or size zero for none.
 		('requirement', 'void*', 'uint64_t'),
 		('requirement_size', 'uint64_t'),
+		# The new image is its own responsible process (see spawn-responsibility.h).
+		('disclaim', 'bool'),
 	], [
 		('generation', 'uint64_t'),
 	]),
