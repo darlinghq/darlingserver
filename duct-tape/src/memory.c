@@ -2394,7 +2394,10 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
 		return KERN_INVALID_ARGUMENT;
 	}
 
-	kern_return_t kr = KERN_FAILURE;
+	if (*infoCnt < VM_REGION_SUBMAP_SHORT_INFO_COUNT_64) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	dtape_memory_region_info_t region_info;
 
 	if (depth != NULL) {
@@ -2402,42 +2405,62 @@ kern_return_t mach_vm_region_recurse(vm_map_t map, mach_vm_address_t* address, m
 	}
 
 	if (!region_at_or_above(map, *address, &region_info)) {
-		kr = KERN_INVALID_ADDRESS;
-		goto out;
+		return KERN_INVALID_ADDRESS;
 	}
 
 	*address = region_info.start_address;
 	*size = region_info.page_count * sysconf(_SC_PAGESIZE);
 
-	if (*infoCnt == VM_REGION_SUBMAP_SHORT_INFO_COUNT_64) {
-		vm_region_submap_info_64_t out = (vm_region_submap_info_64_t)info;
+	// as mach_vm_region's top info; never SM_EMPTY, a swapped-out region has no resident pages either
+	const bool private_file = !region_info.shared && region_info.inode != 0;
+	const unsigned char share_mode = region_info.shared ? SM_SHARED : (private_file ? SM_COW : SM_PRIVATE);
+	const unsigned int ref_count = (region_info.shared || private_file) ? 2 : 1;
 
-		memset(out, 0, sizeof(*out));
+	// as XNU: a count below the V0 full form asks for the short form, whose fields are at other offsets
+	if (*infoCnt < VM_REGION_SUBMAP_INFO_V0_COUNT_64) {
+		vm_region_submap_short_info_64_t out = (vm_region_submap_short_info_64_t)info;
 
-		if (region_info.protection & dtape_memory_protection_read) {
-			out->protection |= VM_PROT_READ;
-		}
-		if (region_info.protection & dtape_memory_protection_write) {
-			out->protection |= VM_PROT_WRITE;
-		}
-		if (region_info.protection & dtape_memory_protection_execute) {
-			out->protection |= VM_PROT_EXECUTE;
-		}
+		*infoCnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+		memset(out, 0, *infoCnt * sizeof(natural_t));
 
+		out->protection = dtape_prot_from_region(region_info.protection);
 		out->offset = region_info.map_offset;
-		out->share_mode = region_info.shared ? SM_SHARED : SM_PRIVATE;
+		out->share_mode = share_mode;
+		out->external_pager = private_file;
+		out->ref_count = ref_count;
 		out->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
 	} else {
-		// in the LKM, only VM_REGION_SUBMAP_SHORT_INFO_COUNT_64 was implemented and everything was fine,
-		// so it's fine to return KERN_INVALID_ARGUMENT here; log a message just in case, though.
-		dtape_stub_safe("unsupported structure size");
-		kr = KERN_INVALID_ARGUMENT;
+		vm_region_submap_info_64_t out = (vm_region_submap_info_64_t)info;
+		uint64_t private_pages = 0;
+		uint64_t shared_pages = 0;
+
+		if (*infoCnt >= VM_REGION_SUBMAP_INFO_V2_COUNT_64) {
+			*infoCnt = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
+		} else if (*infoCnt >= VM_REGION_SUBMAP_INFO_V1_COUNT_64) {
+			*infoCnt = VM_REGION_SUBMAP_INFO_V1_COUNT_64;
+		} else {
+			*infoCnt = VM_REGION_SUBMAP_INFO_V0_COUNT_64;
+		}
+		// the caller's buffer holds only this many words; what the host cannot tell stays zero
+		memset(out, 0, *infoCnt * sizeof(natural_t));
+
+		out->protection = dtape_prot_from_region(region_info.protection);
+		out->offset = region_info.map_offset;
+		out->share_mode = share_mode;
+		out->external_pager = private_file;
+		out->ref_count = ref_count;
+		out->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+
+		if (dtape_hooks->task_get_region_residency(map->dtape_task->context, region_info.start_address, &private_pages, &shared_pages)) {
+			out->pages_resident = (unsigned int)(private_pages + shared_pages);
+			if (region_info.inode == 0) {
+				// no file to read them back from: gcore drops the contents of a region with no dirty pages
+				out->pages_dirtied = out->pages_resident;
+			}
+		}
 	}
 
-	kr = KERN_SUCCESS;
-
-out:
-	return kr;
+	return KERN_SUCCESS;
 };
 
 typedef struct dtape_remap_piece {

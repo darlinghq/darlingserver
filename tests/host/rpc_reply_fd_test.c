@@ -182,6 +182,25 @@ static Result runGetTracer(size_t bytes, int attached, int cmsgType, int number)
 	return r;
 }
 
+// Compile-only: callers pass state addresses as pointers. An integer parameter would sign-extend a 32-bit
+// (ppc) address, and fails the build here through -Werror=int-conversion.
+__attribute__((unused)) static void passStateAddresses(void* state, int32_t* signal) {
+	dserver_rpc_sigprocess(0, 0, 0, 0, state, state, state, 0, 0, 0, false, signal);
+	dserver_rpc_thread_suspended(state, state);
+}
+
+__attribute__((unused)) static void passPsynchAddresses(void* object, void* mutex, uint32_t* retval) {
+	dserver_rpc_psynch_cvbroad(object, 0, 0, 0, mutex, 0, 0, retval);
+	dserver_rpc_psynch_cvclrprepost(object, 0, 0, 0, 0, 0, 0, retval);
+	dserver_rpc_psynch_cvsignal(object, 0, 0, 0, mutex, 0, 0, 0, retval);
+	dserver_rpc_psynch_cvwait(object, 0, 0, mutex, 0, 0, 0, 0, retval);
+	dserver_rpc_psynch_mutexdrop(mutex, 0, 0, 0, 0, retval);
+	dserver_rpc_psynch_mutexwait(mutex, 0, 0, 0, 0, retval);
+	dserver_rpc_psynch_rw_rdlock(object, 0, 0, 0, 0, retval);
+	dserver_rpc_psynch_rw_unlock(object, 0, 0, 0, 0, retval);
+	dserver_rpc_psynch_rw_wrlock(object, 0, 0, 0, 0, retval);
+}
+
 int main() {
 	Result r;
 

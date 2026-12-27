@@ -177,11 +177,11 @@ calls = [
 		('linux_signal_number', 'int32_t'),
 		('sender_pid', 'int32_t'),
 		('code', 'int32_t'),
-		('signal_address', 'uint64_t'),
+		('signal_address', 'void*', 'uint64_t'),
 
 		# these are in/out pointers
-		('thread_state', 'uint64_t'),
-		('float_state', 'uint64_t'),
+		('thread_state', 'void*', 'uint64_t'),
+		('float_state', 'void*', 'uint64_t'),
 
 		# the hardware exception state of the signal frame (x86: trap number, error code and cr2), which
 		# thread_get_state() reports. callers from before these fields were added send a shorter call,
@@ -242,8 +242,8 @@ calls = [
 
 	('thread_suspended', [
 		# these are in/out pointers
-		('thread_state', 'uint64_t'),
-		('float_state', 'uint64_t'),
+		('thread_state', 'void*', 'uint64_t'),
+		('float_state', 'void*', 'uint64_t'),
 	], []),
 
 	('s2c_perform', [], []),
@@ -595,11 +595,11 @@ calls = [
 	#
 
 	('psynch_cvbroad', [
-		('cv', 'uint64_t'),
+		('cv', 'void*', 'uint64_t'),
 		('cvlsgen', 'uint64_t'),
 		('cvudgen', 'uint64_t'),
 		('flags', 'uint32_t'),
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mugen', 'uint64_t'),
 		('tid', 'uint64_t'),
 	], [
@@ -607,7 +607,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_cvclrprepost', [
-		('cv', 'uint64_t'),
+		('cv', 'void*', 'uint64_t'),
 		('cvgen', 'uint32_t'),
 		('cvugen', 'uint32_t'),
 		('cvsgen', 'uint32_t'),
@@ -619,11 +619,11 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_cvsignal', [
-		('cv', 'uint64_t'),
+		('cv', 'void*', 'uint64_t'),
 		('cvlsgen', 'uint64_t'),
 		('cvugen', 'uint32_t'),
 		('threadport', 'int32_t'),
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mugen', 'uint64_t'),
 		('tid', 'uint64_t'),
 		('flags', 'uint32_t'),
@@ -632,10 +632,10 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_cvwait', [
-		('cv', 'uint64_t'),
+		('cv', 'void*', 'uint64_t'),
 		('cvlsgen', 'uint64_t'),
 		('cvugen', 'uint32_t'),
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mugen', 'uint64_t'),
 		('flags', 'uint32_t'),
 		('sec', 'int64_t'),
@@ -645,7 +645,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
 	('psynch_mutexdrop', [
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mgen', 'uint32_t'),
 		('ugen', 'uint32_t'),
 		('tid', 'uint64_t'),
@@ -655,7 +655,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_mutexwait', [
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mgen', 'uint32_t'),
 		('ugen', 'uint32_t'),
 		('tid', 'uint64_t'),
@@ -665,7 +665,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
 	('psynch_rw_rdlock', [
-		('rwlock', 'uint64_t'),
+		('rwlock', 'void*', 'uint64_t'),
 		('lgenval', 'uint32_t'),
 		('ugenval', 'uint32_t'),
 		('rw_wc', 'uint32_t'),
@@ -675,7 +675,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
 	('psynch_rw_unlock', [
-		('rwlock', 'uint64_t'),
+		('rwlock', 'void*', 'uint64_t'),
 		('lgenval', 'uint32_t'),
 		('ugenval', 'uint32_t'),
 		('rw_wc', 'uint32_t'),
@@ -685,7 +685,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_rw_wrlock', [
-		('rwlock', 'uint64_t'),
+		('rwlock', 'void*', 'uint64_t'),
 		('lgenval', 'uint32_t'),
 		('ugenval', 'uint32_t'),
 		('rw_wc', 'uint32_t'),
