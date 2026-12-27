@@ -1021,6 +1021,87 @@ static void testLaunchRequirement() {
 	close(fd);
 }
 
+// Every code page is checked, however large the image is: here more than 256 MiB, in a sparse file.
+static void testLargeImage() {
+	constexpr uint32_t pageSizeLog2 = 16;
+	constexpr uint32_t pageSize = 1u << pageSizeLog2;
+	constexpr uint32_t signedSize = 320u * 1024 * 1024 + 4096; // the last page is a short one
+	constexpr uint32_t slots = signedSize / pageSize + 1;
+	constexpr char identifier[] = "test.large";
+	constexpr uint32_t hashSize = 32;
+	constexpr uint32_t cdOffset = 20;
+	constexpr uint32_t identOffset = offsetof(CS_CodeDirectory, scatterOffset);
+	constexpr uint32_t hashOffset = identOffset + sizeof(identifier);
+	constexpr uint32_t signatureSize = cdOffset + hashOffset + slots * hashSize;
+
+	const uint32_t header[] = {
+		0xfeedfacf, 0x01000007, 3, 2, 1, 16, 0, 0, // mach_header_64: x86_64, MH_EXECUTE, one load command
+		0x1d, 16, signedSize, signatureSize,       // LC_CODE_SIGNATURE
+	};
+	std::vector<uint8_t> firstPage(pageSize);
+	memcpy(firstPage.data(), header, sizeof(header));
+
+	std::vector<uint8_t> signature(signatureSize);
+	uint8_t* sig = signature.data();
+	uint8_t* cd = sig + cdOffset;
+	writeBE32(sig, CSMAGIC_EMBEDDED_SIGNATURE);
+	writeBE32(sig + 4, signatureSize);
+	writeBE32(sig + 8, 1);
+	writeBE32(sig + 12, CSSLOT_CODEDIRECTORY);
+	writeBE32(sig + 16, cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, magic), CSMAGIC_CODEDIRECTORY);
+	writeBE32(cd + offsetof(CS_CodeDirectory, length), signatureSize - cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, version), 0x20001);
+	writeBE32(cd + offsetof(CS_CodeDirectory, flags), CS_ADHOC);
+	writeBE32(cd + offsetof(CS_CodeDirectory, hashOffset), hashOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, identOffset), identOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, nCodeSlots), slots);
+	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize);
+	cd[offsetof(CS_CodeDirectory, hashType)] = CS_HASHTYPE_SHA256;
+	cd[offsetof(CS_CodeDirectory, hashSize)] = hashSize;
+	cd[offsetof(CS_CodeDirectory, pageSize)] = pageSizeLog2;
+	memcpy(cd + identOffset, identifier, sizeof(identifier));
+
+	const std::vector<uint8_t> zeros(pageSize);
+	auto hash = [&](uint32_t slot, const std::vector<uint8_t>& page, size_t length) {
+		return EVP_Digest(page.data(), length, cd + hashOffset + slot * hashSize, nullptr, EVP_sha256(), nullptr) == 1;
+	};
+	bool hashed = hash(0, firstPage, pageSize) && hash(1, zeros, pageSize) && hash(slots - 1, zeros, signedSize % pageSize);
+	CHECK(hashed, "large image: make the page hashes");
+	for (uint32_t slot = 2; slot < slots - 1; ++slot) {
+		memcpy(cd + hashOffset + slot * hashSize, cd + hashOffset + hashSize, hashSize);
+	}
+
+	const std::vector<uint8_t> requirement{DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL,
+		DSERVER_LAUNCH_FACT_IDENTIFIER, 0, 12, 0, 10, 't', 'e', 's', 't', '.', 'l', 'a', 'r', 'g', 'e'};
+	auto check = [&](off_t alteredOffset, const std::string& name) {
+		const bool altered = alteredOffset != 0;
+		int fd = memfd_create("large-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+		const uint8_t byte = 1;
+		bool written = fd >= 0 && pwrite(fd, firstPage.data(), pageSize, 0) == pageSize &&
+			pwrite(fd, signature.data(), signature.size(), signedSize) == static_cast<ssize_t>(signature.size()) &&
+			(!altered || pwrite(fd, &byte, 1, alteredOffset) == 1) &&
+			fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0;
+		CHECK(written, name + ": make the file");
+		if (written) {
+			Image launch;
+			int code = verifyLaunchImage(fd, 0, {requirement.data(), requirement.size()}, {}, launch);
+			CHECK(code == (altered ? -EPERM : 0), name + ": launch requirement (" + launch.error + ")");
+			Image enforced = verifyImage(fd, 0, Checks::Enforce, {});
+			CHECK(enforced.state.status == static_cast<uint32_t>(altered ? dserver_cs_status_invalid : dserver_cs_status_valid),
+				name + ": enforcement (" + enforced.error + ")");
+			Image reported = verifyImage(fd, 0, Checks::Report, {});
+			CHECK(reported.error.empty() != altered, name + ": report (" + reported.error + ")");
+		}
+		if (fd >= 0) {
+			close(fd);
+		}
+	};
+	check(0, "large image");
+	check(300 * 1024 * 1024, "large image, altered after 300 MiB");
+	check(signedSize - 1, "large image, altered in its last byte");
+}
+
 // The result of hashing every code page is kept for a file that has not changed, so that the many
 // processes mapping the same libraries (and the multi-gigabyte shared cache files) do not each make
 // the server hash them again. Only the file as it was read is covered by an answer.
@@ -1091,6 +1172,7 @@ int main(int argc, char** argv) {
 	testAppleSoftwarePlatformBinary();
 	testEntitlementsValidated();
 	testLaunchRequirement();
+	testLargeImage();
 
 	printf("%d failure(s)\n", fails);
 	return fails ? 1 : 0;

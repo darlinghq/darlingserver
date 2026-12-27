@@ -801,13 +801,6 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	// problems with the signed contents; fatal only under enforcement
 	std::string problem;
 
-	bool pagesUnchecked = false;
-	if (checkIntegrity && image.code_limit > maxVerifiedSize) {
-		pagesUnchecked = true;
-		problem = "the image is too large to verify";
-		checkIntegrity = false;
-	}
-
 	if (checkIntegrity) {
 		problem = codePageProblem(fd, imageOffset, image);
 	}
@@ -862,10 +855,8 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	// the tools inside Xcode), not only what the trust cache lists.
 	bool platform = isTrusted || (appleSoftwareSigned && problem.empty());
 	// The CodeDirectory that the CMS signature covers binds the entitlements. A code page that was
-	// found not to match voids them; pages too large to check at once do not (macOS checks them
-	// only as they are paged in).
-	bool entitlementsValidated = image.entitlements && appleIssued &&
-		(problem.empty() || pagesUnchecked);
+	// found not to match voids them.
+	bool entitlementsValidated = image.entitlements && appleIssued && problem.empty();
 	result.state.flags = statusFlags(image, getTaskAllow, platform, entitlementsValidated);
 	result.state.darling_flags = isTrusted ? DSERVER_CS_TRUST_STORE : 0;
 	result.state.hash_type = image.hash_type;
