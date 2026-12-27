@@ -44,6 +44,10 @@ namespace DarlingServer {
 		int _listenerSocket;
 		std::string _prefix;
 		std::string _socketPath;
+		// The clients' watch on the server's life: a FIFO nothing is ever written to, which the server holds open.
+		// A client asks for a SIGKILL from its end, and the kernel sends it when the server's end closes.
+		std::string _alivePath;
+		int _aliveFD;
 		int _epollFD;
 		MessageQueue _inbox;
 		MessageQueue _outbox;

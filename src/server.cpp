@@ -669,12 +669,29 @@ void DarlingServer::checkSocketPathLength(const std::string& path) {
 DarlingServer::Server::Server(std::string prefix):
 	_prefix(prefix),
 	_socketPath(_prefix + "/.darlingserver.sock"),
+	_alivePath(_prefix + "/.darlingserver.alive"),
 	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
 {
 	sharedInstancePointer = this;
 
 	// remove the old socket (if it exists)
 	unlink(_socketPath.c_str());
+
+	// A client blocked in recvmsg() on its datagram socket is not told that the server died; see _aliveFD.
+	// Opening a FIFO for reading and writing does not block, and keeps a writer until this process is gone.
+	unlink(_alivePath.c_str());
+	if (mkfifo(_alivePath.c_str(), 0600) != 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to create the server's life FIFO");
+	}
+	_aliveFD = open(_alivePath.c_str(), O_RDWR | O_CLOEXEC);
+	if (_aliveFD < 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to open the server's life FIFO");
+	}
+	// Nobody else is to open it for writing: another writer would keep it open after the server's death, and
+	// writing to it would signal every process.
+	if (fchmod(_aliveFD, 0400) != 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to set the permissions of the server's life FIFO");
+	}
 
 	// create the socket
 	_listenerSocket = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -759,6 +776,8 @@ DarlingServer::Server::~Server() {
 	close(_wakeupFD);
 	close(_listenerSocket);
 	unlink(_socketPath.c_str());
+	unlink(_alivePath.c_str());
+	close(_aliveFD);
 };
 
 uint64_t DarlingServer::Server::monotonicNs() {
