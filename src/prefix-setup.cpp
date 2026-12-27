@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <map>
 #include <sys/resource.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <vector>
 
@@ -196,6 +197,28 @@ struct CopiedLinks {
 };
 
 bool copyBelow(int lowerFd, int upperFd, const std::string& path, CopiedLinks* links);
+
+void showBelow(int lowerFd, int upperFd, const std::string& path, const char* opaqueMark) {
+	DirList lower(lowerFd);
+	if (!lower.ok()) {
+		failed("read", path.empty() ? std::string("the lower directory") : path);
+		return;
+	}
+
+	while (const char* name = lower.next()) {
+		const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+		// only where both trees have a real directory
+		Fd lowerChild(openat(lower.fd(), name, flags)), upper(openat(upperFd, name, flags));
+		if (!lowerChild.ok() || !upper.ok()) {
+			continue;
+		}
+		std::string childPath = join(path, name);
+		if (fremovexattr(upper.get(), opaqueMark) != 0 && errno != ENODATA && errno != ENOTSUP && errno != EPERM) {
+			failed("show the image's content of", childPath);
+		}
+		showBelow(lowerChild.get(), upper.get(), childPath, opaqueMark);
+	}
+}
 
 // Whether the copy gives files the owners of the lower ones. Only root can; the copy is made by one
 // thread, and this is set once before it starts. Without it the files belong to whoever copies, and
@@ -692,6 +715,10 @@ bool privateRootDirAcceptable(const struct stat& st) {
 
 void mirrorDirectories(int lowerFd, int upperFd) {
 	mirrorBelow(lowerFd, upperFd, "");
+}
+
+void showImageDirectories(int lowerFd, int upperFd, const char* opaqueMark) {
+	showBelow(lowerFd, upperFd, "", opaqueMark);
 }
 
 void mirrorEditedFiles(int lowerFd, int upperFd) {

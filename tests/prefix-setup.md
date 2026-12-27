@@ -18,6 +18,9 @@ temporary directory. It checks:
   where the lower tree has a directory is not followed;
 - a directory of the prefix that the user cannot write to (the guest's root took it over) is left alone by the mirroring:
   a missing directory below it is not created and nothing is reported, while missing directories elsewhere are still created;
+- the opaque mark overlayfs gives a directory made where the image had none: it is removed, at any depth,
+  where the image has a directory now, kept elsewhere, and links are not followed (the test uses a mark in
+  the `user` namespace and reports SKIP without user extended attributes);
 - the files of `/private/etc` that are changed in place (`hosts`, `shells`): the prefix gets the user's own copy,
   one it already has is kept, and links are not followed;
 - the copy mode: new, older, newer and same-time files and links, entries of another kind, and

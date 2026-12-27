@@ -1149,6 +1149,19 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid) {
 	});
 };
 
+// A directory of the prefix that was made where the image had none must not keep hiding what the image
+// has there now. This runs as root: overlayfs keeps the mark in an attribute only root can remove.
+static void showImageDirectoriesInPrefix(int prefixFd) {
+	const std::string& libexec = DarlingServer::Config::libexecPath();
+	int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (lowerFd < 0) {
+		fprintf(stderr, "Cannot open %s: %s\n", libexec.c_str(), strerror(errno));
+		return;
+	}
+	DarlingServer::PrefixSetup::showImageDirectories(lowerFd, prefixFd);
+	close(lowerFd);
+};
+
 // The directories of the system image are mirrored into the prefix when it is created, so that the user owns
 // them and can create files in them (a root-owned directory that only exists in the read-only lower layer
 // refuses the user, also as the guest's root). A newer Darling can bring directories the prefix has never
@@ -1199,7 +1212,7 @@ static bool imageIdentity(std::string& identity) {
 	long long newest = 0;
 	size_t count = 0;
 	measureImage(fd, 0, newest, count);
-	identity = "1 " + std::to_string(newest) + " " + std::to_string(count) + "\n";
+	identity = "2 " + std::to_string(newest) + " " + std::to_string(count) + "\n";
 	return count > 0;
 };
 
@@ -1501,6 +1514,9 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "The Darling image has changed: updating the directories of the prefix\n");
 		}
 		if (fix_permissions || imageChanged) {
+			if (fsMode != FsMode::Copy) {
+				showImageDirectoriesInPrefix(prefixFd);
+			}
 			if (!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID)) {
 				fprintf(stderr, "Cannot create the prefix's directories\n");
 				if (fix_permissions) {
