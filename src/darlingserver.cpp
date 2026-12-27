@@ -1029,11 +1029,22 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	}
 
 	std::string opts = "lowerdir=" + DarlingServer::Config::libexecPath() + ",upperdir=" + upper + ",workdir=" + work;
-	if (mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off").c_str()) != 0 &&
-		(errno != EINVAL || mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0))
-	{
-		fprintf(stderr, "Cannot mount overlay: %s\n", strerror(errno));
-		return -1;
+	// In a user namespace overlayfs cannot write trusted.overlay.* marks, so it needs userxattr to rename
+	// or re-create folders. Not for Root, whose prefixes can hold trusted.* marks, which userxattr ignores.
+	bool rootless = runMode == DarlingServer::RunMode::Mode::Rootless;
+	std::vector<const char*> attempts = { ",index=off", "" };
+	if (rootless) {
+		attempts.insert(attempts.begin(), ",index=off,userxattr");
+	}
+	size_t attempt = 0;
+	while (mount("overlay", merged.c_str(), "overlay", 0, (opts + attempts[attempt]).c_str()) != 0) {
+		if (errno != EINVAL || ++attempt == attempts.size()) {
+			fprintf(stderr, "Cannot mount overlay: %s\n", strerror(errno));
+			return -1;
+		}
+	}
+	if (rootless && attempt > 0) {
+		fprintf(stderr, "Mounted the overlay without userxattr: folder renames and re-creation will fail in this prefix\n");
 	}
 
 	int mergedFd = moveOntoPrefix(merged, prefixFd);
