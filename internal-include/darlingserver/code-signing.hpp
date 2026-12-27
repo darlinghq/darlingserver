@@ -90,10 +90,7 @@ namespace DarlingServer {
 			Image();
 		};
 
-		// when checking integrity: images whose signed range is larger than this are not hashed, and are not valid
-		constexpr uint64_t maxVerifiedSize = 256ull * 1024 * 1024;
-
-		// limits on the parts that are read into memory whole
+		// limits on the parts that are read into memory whole; the code pages are read one at a time
 		constexpr uint64_t maxLoadCommandsSize = 16ull * 1024 * 1024;
 		constexpr uint64_t maxSignatureSize = 16ull * 1024 * 1024;
 

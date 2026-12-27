@@ -69,6 +69,8 @@ code signature parser and `duct-tape/src/csr.c`. It checks:
 - that `cs_update_flags` can only add restrictions (and `CS_KILLED`) and only remove validity,
   privileges or library validation; that `CS_OPS_CLEAR_LV` needs the clear-library-validation
   entitlement only under `enforce`;
+- that every page of an image larger than 256 MiB is checked: a launch requirement and `enforce`
+  accept it, and refuse it when only its last byte changed;
 - the hash page size `cs_verify_image` reports (4 KiB and 16 KiB fixtures, none when unsigned);
 - which Darling bits survive exec (deny-attach, the sandbox mark of `cs_mark_sandboxed`) and
   which a forked child inherits (everything but deny-attach);
