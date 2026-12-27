@@ -147,7 +147,7 @@ add_custom_command(
 	OUTPUT ${gen}/overlay_usable.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/overlay_usable.inc
-		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable mountOverlayfs
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
