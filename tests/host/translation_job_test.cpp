@@ -118,6 +118,7 @@ int main(int argc, char** argv) {
 		write(records + "/d.used", std::string(101 + 100 * i, 'd'));
 		CHECK(job.check() == Result::Nothing);
 	}
+	unlink((records + "/d.used").c_str());
 
 	// a failure is not tried again until there is more to do
 	script(settings.translator, "exit 1");
