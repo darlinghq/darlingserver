@@ -45,8 +45,9 @@ flavor are refused.
 A ppc task and caller case checks that a load from big-endian guest buffers
 saves host-order words (the MIG stubs convert state arrays by the message's NDR
 record), and that a save, after one word of each state was changed, writes the
-buffers back big-endian and otherwise byte for byte. On every host the ppc
-storage helpers are also checked per flavor. The ppc branches in `thread_set_state()` and
+buffers back big-endian and otherwise byte for byte. The vector state is part of
+it, right after the float state in the caller's buffer. On every host the ppc
+storage helpers are also checked per flavor, and the read-only exception state. The ppc branches in `thread_set_state()` and
 `thread_get_state_internal()` that call them are not covered on any host.
 Each case prints `CASE: <name>` first, so a failure or
 ASan report is attributed to it.

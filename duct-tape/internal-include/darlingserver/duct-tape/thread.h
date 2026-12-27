@@ -40,9 +40,10 @@ typedef struct dtape_arm64_float_state {
 } dtape_arm64_float_state_t;
 #endif
 
-// The Mach ppc thread and float state layouts, as words in host byte order.
+// The Mach ppc thread, float and vector state layouts, as words in host byte order.
 typedef struct { uint32_t r[40]; } dtape_ppc_thread_state_t;
 typedef struct { uint32_t r[66]; } dtape_ppc_float_state_t;
+typedef struct { uint32_t r[144]; } dtape_ppc_vector_state_t;
 
 // The Mach x86 thread and FPU state layouts are guest ABI, even on an arm64 server.
 #if __x86_64__ || __i386__
@@ -85,6 +86,7 @@ typedef struct dtape_thread_user_state {
 		struct {
 			dtape_ppc_thread_state_t ppc_thread_state;
 			dtape_ppc_float_state_t ppc_float_state;
+			dtape_ppc_vector_state_t ppc_vector_state;
 		};
 	};
 

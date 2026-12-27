@@ -76,11 +76,16 @@ enum {
 enum {
 	DTAPE_PPC_THREAD_STATE = 1,
 	DTAPE_PPC_FLOAT_STATE = 2,
+	DTAPE_PPC_EXCEPTION_STATE = 3,
+	DTAPE_PPC_VECTOR_STATE = 4,
 	DTAPE_PPC_THREAD_STATE_COUNT = sizeof(dtape_ppc_thread_state_t) / sizeof(natural_t),
 	DTAPE_PPC_FLOAT_STATE_COUNT = sizeof(dtape_ppc_float_state_t) / sizeof(natural_t),
+	DTAPE_PPC_EXCEPTION_STATE_COUNT = 8,
+	DTAPE_PPC_VECTOR_STATE_COUNT = sizeof(dtape_ppc_vector_state_t) / sizeof(natural_t),
 };
 _Static_assert(sizeof(dtape_ppc_thread_state_t) == 160, "Mach ppc general register layout");
 _Static_assert(sizeof(dtape_ppc_float_state_t) == 264, "Mach ppc float register layout");
+_Static_assert(sizeof(dtape_ppc_vector_state_t) == 576, "Mach ppc vector register layout");
 
 // Mach x86 flavors from <mach/i386/thread_status.h>, likewise guest ABI on an arm64 server.
 enum {
@@ -411,6 +416,11 @@ static kern_return_t dtape_thread_ppc_state_set(dtape_thread_user_state_t* user_
 				return KERN_INVALID_ARGUMENT;
 			memcpy(&user_state->ppc_float_state, state, sizeof(user_state->ppc_float_state));
 			return KERN_SUCCESS;
+		case DTAPE_PPC_VECTOR_STATE:
+			if (count < DTAPE_PPC_VECTOR_STATE_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(&user_state->ppc_vector_state, state, sizeof(user_state->ppc_vector_state));
+			return KERN_SUCCESS;
 		default:
 			return KERN_INVALID_ARGUMENT;
 	}
@@ -430,6 +440,28 @@ static kern_return_t dtape_thread_ppc_state_get(dtape_thread_user_state_t* user_
 				return KERN_INVALID_ARGUMENT;
 			memcpy(state, &user_state->ppc_float_state, sizeof(user_state->ppc_float_state));
 			*count = DTAPE_PPC_FLOAT_STATE_COUNT;
+			return KERN_SUCCESS;
+		case DTAPE_PPC_EXCEPTION_STATE:
+		{
+			// dar, dsisr, exception: zeros for a thread that is not handling an exception
+			uint32_t* exception = state;
+
+			if (*count < DTAPE_PPC_EXCEPTION_STATE_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memset(exception, 0, DTAPE_PPC_EXCEPTION_STATE_COUNT * sizeof(*exception));
+			if (user_state->has_exception_state) {
+				exception[0] = (uint32_t)user_state->exception_state.fault_address;
+				exception[1] = user_state->exception_state.err;
+				exception[2] = user_state->exception_state.trapno;
+			}
+			*count = DTAPE_PPC_EXCEPTION_STATE_COUNT;
+			return KERN_SUCCESS;
+		}
+		case DTAPE_PPC_VECTOR_STATE:
+			if (*count < DTAPE_PPC_VECTOR_STATE_COUNT)
+				return KERN_INVALID_ARGUMENT;
+			memcpy(state, &user_state->ppc_vector_state, sizeof(user_state->ppc_vector_state));
+			*count = DTAPE_PPC_VECTOR_STATE_COUNT;
 			return KERN_SUCCESS;
 		default:
 			return KERN_INVALID_ARGUMENT;
@@ -502,16 +534,21 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 	} else if (task->architecture == dserver_rpc_architecture_ppc) {
 		dtape_ppc_thread_state_t tstate;
 		dtape_ppc_float_state_t fstate;
+		dtape_ppc_vector_state_t vstate;
 
-		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
+		// a ppc caller's float state is followed by its vector state
+		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate)) ||
+			copyin(float_state_address + sizeof(fstate), &vstate, sizeof(vstate))) {
 			return -LINUX_EFAULT;
 		}
 		dtape_thread_ppc_swap_words(tstate.r, DTAPE_PPC_THREAD_STATE_COUNT);
 		dtape_thread_ppc_swap_words(fstate.r, DTAPE_PPC_FLOAT_STATE_COUNT);
+		dtape_thread_ppc_swap_words(vstate.r, DTAPE_PPC_VECTOR_STATE_COUNT);
 
 		thread_t current = current_thread();
 		if (thread_set_state(current, DTAPE_PPC_THREAD_STATE, (thread_state_t) &tstate, DTAPE_PPC_THREAD_STATE_COUNT) != KERN_SUCCESS ||
-			thread_set_state(current, DTAPE_PPC_FLOAT_STATE, (thread_state_t) &fstate, DTAPE_PPC_FLOAT_STATE_COUNT) != KERN_SUCCESS) {
+			thread_set_state(current, DTAPE_PPC_FLOAT_STATE, (thread_state_t) &fstate, DTAPE_PPC_FLOAT_STATE_COUNT) != KERN_SUCCESS ||
+			thread_set_state(current, DTAPE_PPC_VECTOR_STATE, (thread_state_t) &vstate, DTAPE_PPC_VECTOR_STATE_COUNT) != KERN_SUCCESS) {
 			return -LINUX_EINVAL;
 		}
 	} else
@@ -591,6 +628,7 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 	} else if (task->architecture == dserver_rpc_architecture_ppc) {
 		dtape_ppc_thread_state_t tstate;
 		dtape_ppc_float_state_t fstate;
+		dtape_ppc_vector_state_t vstate;
 		mach_msg_type_number_t count;
 
 		thread_t current = current_thread();
@@ -604,9 +642,16 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 			return -LINUX_EINVAL;
 		}
 
+		count = DTAPE_PPC_VECTOR_STATE_COUNT;
+		if (thread_get_state(current, DTAPE_PPC_VECTOR_STATE, (thread_state_t) &vstate, &count) != KERN_SUCCESS) {
+			return -LINUX_EINVAL;
+		}
+
 		dtape_thread_ppc_swap_words(tstate.r, DTAPE_PPC_THREAD_STATE_COUNT);
 		dtape_thread_ppc_swap_words(fstate.r, DTAPE_PPC_FLOAT_STATE_COUNT);
-		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
+		dtape_thread_ppc_swap_words(vstate.r, DTAPE_PPC_VECTOR_STATE_COUNT);
+		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate)) ||
+			copyout(&vstate, float_state_address + sizeof(fstate), sizeof(vstate))) {
 			return -LINUX_EFAULT;
 		}
 	} else

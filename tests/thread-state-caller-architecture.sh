@@ -42,7 +42,13 @@ ppc=
     awk '/^\/\/ Mach ppc flavors/ { on = 1 } on { print } on && /^};$/ { exit }' "$work/thread.c"
     if grep -q '^static kern_return_t dtape_thread_ppc_state_set(' "$work/thread.c"; then
         ppc=-DHAVE_PPC_STORAGE
-        echo 'typedef struct { dtape_ppc_thread_state_t ppc_thread_state; dtape_ppc_float_state_t ppc_float_state; } ppc_state_t;'
+        if grep -q 'dtape_ppc_vector_state_t;$' "$work/thread.h"; then
+            ppc="$ppc -DHAVE_PPC_VECTORS"
+        else
+            echo 'typedef struct { uint32_t r[144]; } dtape_ppc_vector_state_t;'
+        fi
+        echo 'typedef struct { dtape_ppc_thread_state_t ppc_thread_state; dtape_ppc_float_state_t ppc_float_state;'
+        echo 'dtape_ppc_vector_state_t ppc_vector_state; bool has_exception_state; dtape_exception_state_t exception_state; } ppc_state_t;'
         sh "$extract" "$work/thread.c" dtape_thread_ppc_state_set dtape_thread_ppc_state_get |
             sed 's/dtape_thread_user_state_t/ppc_state_t/g'
     fi
@@ -109,7 +115,7 @@ typedef arm_neon_state64_t dtape_arm64_float_state_t;
 #define KERN_SUCCESS 0
 #define KERN_INVALID_ARGUMENT 4
 #define LIST_ENTRY(t) struct { void *le_next, **le_prev; }
-typedef struct { unsigned char b[64]; } dtape_exception_state_t;
+typedef struct { uint64_t fault_address; uint32_t trapno, err; } dtape_exception_state_t;
 typedef unsigned int natural_t;
 #define LINUX_ENOSYS 38
 
@@ -129,18 +135,20 @@ static int error_logs;
 #define dtape_log_debug(...) ((void)0)
 
 /* The task's saved state, as thread_set_state() keeps it. */
-static unsigned char saved[2][1024];
+static unsigned char saved[3][1024];
 static int copies;
 static int copyin(uintptr_t user, void *kernel, size_t n) { copies++; memcpy(kernel, (const void *)user, n); return 0; }
 static int copyout(const void *kernel, uintptr_t user, size_t n) { copies++; memcpy((void *)user, kernel, n); return 0; }
-static int is_float(int flavor) {
+static int saved_index(int flavor) {
+    if (the_task.architecture == dserver_rpc_architecture_ppc)
+        return flavor == 4 ? 2 : flavor == 2; /* thread 1, float 2, vector 4 */
     return flavor == x86_FLOAT_STATE64 || flavor == x86_FLOAT_STATE32 || flavor == ARM_NEON_STATE64;
 }
 static kern_return_t thread_set_state(thread_t t, int flavor, thread_state_t s, mach_msg_type_number_t count) {
-    (void)t; memcpy(saved[is_float(flavor)], s, count * 4); return 0;
+    (void)t; memcpy(saved[saved_index(flavor)], s, count * 4); return 0;
 }
 static kern_return_t thread_get_state(thread_t t, int flavor, thread_state_t s, mach_msg_type_number_t *count) {
-    (void)t; memcpy(s, saved[is_float(flavor)], *count * 4); return 0;
+    (void)t; memcpy(s, saved[saved_index(flavor)], *count * 4); return 0;
 }
 
 #include PPC_INC
@@ -245,20 +253,32 @@ static void put_be32(unsigned char *p, uint32_t v) { p[0] = v >> 24; p[1] = v >>
 
 /* A ppc guest's buffers are big-endian; the saved state holds host-order words. */
 static void ppc_round_trip(void) {
-    static const size_t sizes[2] = { 160, 264 };
+    static const size_t sizes[3] = { 160, 264, 576 };
     dtape_thread_t thread;
     unsigned char *guest[2], *expected[2];
+#ifdef HAVE_PPC_VECTORS
+    static const size_t buffer_sizes[2] = { 160, 264 + 576 }; /* the vector state follows the float state */
+    const int states = 3, copies_each_way = 3;
+#else
+    static const size_t buffer_sizes[2] = { 160, 264 };
+    const int states = 2, copies_each_way = 2;
+#endif
     the_task.architecture = dserver_rpc_architecture_ppc;
     begin("ppc task and caller: host-order words saved, big-endian buffers");
-    for (int s = 0; s < 2; s++) {
-        guest[s] = buffer(sizes[s], 0);
-        expected[s] = buffer(sizes[s], 0);
-        for (size_t i = 0; i < sizes[s] / 4; i++) put_be32(guest[s] + 4 * i, ppc_word(100 * s + i));
-        memcpy(expected[s], guest[s], sizes[s]);
+    unsigned char *state[3], *wanted[3];
+    for (int b = 0; b < 2; b++) {
+        guest[b] = buffer(buffer_sizes[b], 0);
+        expected[b] = buffer(buffer_sizes[b], 0);
+    }
+    for (int s = 0; s < states; s++) {
+        state[s] = s == 2 ? guest[1] + 264 : guest[s];
+        wanted[s] = s == 2 ? expected[1] + 264 : expected[s];
+        for (size_t i = 0; i < sizes[s] / 4; i++) put_be32(state[s] + 4 * i, ppc_word(100 * s + i));
+        memcpy(wanted[s], state[s], sizes[s]);
     }
     CHECK(dtape_thread_load_state_from_user(&thread, STATE_ARGS(dserver_rpc_architecture_ppc, (uintptr_t)guest[0], (uintptr_t)guest[1])) == 0);
-    CHECK(copies == 2);
-    for (int s = 0; s < 2; s++) {
+    CHECK(copies == copies_each_way);
+    for (int s = 0; s < states; s++) {
         for (size_t i = 0; i < sizes[s] / 4; i++) {
             uint32_t word;
             memcpy(&word, saved[s] + 4 * i, 4);
@@ -266,27 +286,32 @@ static void ppc_round_trip(void) {
         }
     }
     /* A debugger changes one word of each state while the thread waits in the server. */
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < states; s++) {
         uint32_t changed = 0xa1b2c3d4u;
         memcpy(saved[s] + 8, &changed, 4);
-        put_be32(expected[s] + 8, changed);
+        put_be32(wanted[s] + 8, changed);
     }
     CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(dserver_rpc_architecture_ppc, (uintptr_t)guest[0], (uintptr_t)guest[1])) == 0);
-    CHECK(copies == 4);
-    for (int s = 0; s < 2; s++) {
-        CHECK(memcmp(guest[s], expected[s], sizes[s]) == 0);
-        free(guest[s]);
-        free(expected[s]);
+    CHECK(copies == 2 * copies_each_way);
+    for (int b = 0; b < 2; b++) {
+        CHECK(memcmp(guest[b], expected[b], buffer_sizes[b]) == 0);
+        free(guest[b]);
+        free(expected[b]);
     }
 }
 
 #ifdef HAVE_PPC_STORAGE
 static void ppc_state_storage(void) {
-    static const struct { int flavor; size_t size; } flavors[] = { { 1, 160 }, { 2, 264 } };
+    static const struct { int flavor; size_t size; } flavors[] = {
+        { 1, 160 }, { 2, 264 },
+#ifdef HAVE_PPC_VECTORS
+        { 4, 576 },
+#endif
+    };
     ppc_state_t us;
     begin("ppc guest state is stored and returned per flavor");
     memset(&us, 0, sizeof(us));
-    for (size_t i = 0; i < 2; i++) {
+    for (size_t i = 0; i < sizeof(flavors) / sizeof(*flavors); i++) {
         size_t n = flavors[i].size;
         mach_msg_type_number_t count = n / 4, got = count - 1;
         unsigned char *in = buffer(n, 0xb0 + i), *out = buffer(n, 0), *small = buffer(n - 4, 0);
@@ -300,7 +325,25 @@ static void ppc_state_storage(void) {
     }
     mach_msg_type_number_t got = 1000;
     CHECK(dtape_thread_ppc_state_set(&us, 3, &us, 1000) == KERN_INVALID_ARGUMENT);
+    CHECK(dtape_thread_ppc_state_set(&us, 9, &us, 1000) == KERN_INVALID_ARGUMENT);
+    CHECK(dtape_thread_ppc_state_get(&us, 9, &us, &got) == KERN_INVALID_ARGUMENT);
+#ifdef HAVE_PPC_VECTORS
+    /* the exception state (dar, dsisr, exception and padding) is read only: that of a fault, or zeros */
+    uint32_t exception[8];
+    got = 7;
+    CHECK(dtape_thread_ppc_state_get(&us, 3, exception, &got) == KERN_INVALID_ARGUMENT);
+    for (int fault = 0; fault < 2; fault++) {
+        us.has_exception_state = fault;
+        us.exception_state = (dtape_exception_state_t){ 0xfeed0010u, 0x300, 0x42000000u };
+        memset(exception, 0xff, sizeof(exception));
+        got = 8;
+        CHECK(dtape_thread_ppc_state_get(&us, 3, exception, &got) == KERN_SUCCESS && got == 8);
+        CHECK(exception[0] == (fault ? 0xfeed0010u : 0) && exception[1] == (fault ? 0x42000000u : 0));
+        CHECK(exception[2] == (fault ? 0x300 : 0) && exception[3] == 0 && exception[7] == 0);
+    }
+#else
     CHECK(dtape_thread_ppc_state_get(&us, 3, &us, &got) == KERN_INVALID_ARGUMENT);
+#endif
 }
 #endif
 
