@@ -295,6 +295,10 @@ namespace {
 		if (!readSecureTimestamp(sk_CMS_SignerInfo_value(CMS_get0_SignerInfos(cms), 0), signedAt)) {
 			return false;
 		}
+		// absent (UINT32_MAX) or one of the two that Security.framework's code signing policy accepts
+		if ((X509_get_key_usage(signer) & (KU_DIGITAL_SIGNATURE | KU_NON_REPUDIATION)) == 0) {
+			return false;
+		}
 		auto chain = appleIssuedChain(cms, signer, XKU_CODE_SIGN, signedAt);
 		ObjectPointer leafMarker(OBJ_txt2obj("1.2.840.113635.100.6.1.13", 1));
 		ObjectPointer issuerMarker(OBJ_txt2obj("1.2.840.113635.100.6.2.6", 1));

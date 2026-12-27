@@ -82,7 +82,8 @@ struct Variant {
 	bool wrongLink = false;             // the program's certificate is not signed with its issuer's key
 	int programKeyBits = 2048;
 	const char* teamInCode = "TESTTEAM01";
-	long lastSecond = 3600;             // the end of the validity of the program's certificate, from now
+	long firstSecond = -86400;          // the validity of the program's certificate, from now
+	long lastSecond = 3600;
 	bool timestamp = false;
 	long timestampSecond = 0;           // the time of the timestamp, from now
 	bool timestampOfOtherValue = false;
@@ -158,7 +159,7 @@ static LaunchIdentity identify(X509* root, EVP_PKEY* rootKey, const Variant& var
 	EVP_PKEY* key = newKey(variant.programKeyBits);
 	X509* authority = makeCertificate(authorityKey, root, rootKey, "Developer ID Certification Authority", nullptr, variant.authority);
 	X509* program = makeCertificate(key, authority, variant.wrongLink ? otherKey : authorityKey, "Developer ID Application: Test (TESTTEAM01)",
-		"TESTTEAM01", variant.program, -86400, variant.lastSecond);
+		"TESTTEAM01", variant.program, variant.firstSecond, variant.lastSecond);
 
 	const std::vector<uint8_t> code(64, 'x');
 	BIO* content = need(BIO_new_mem_buf(code.data(), static_cast<int>(code.size())));
@@ -242,6 +243,8 @@ int main(int argc, char** argv) {
 		check("the issuer has no basicConstraints", false, [](Variant& v) { v.authority.erase(v.authority.begin()); });
 		check("the program's certificate is not for code signing", false, [](Variant& v) { v.program[0].second = "critical,clientAuth"; });
 		check("the program's certificate has no extended key usage", false, [](Variant& v) { v.program.erase(v.program.begin()); });
+		check("the program's key is for signatures", true, [](Variant& v) { v.program.push_back({"keyUsage", "critical,digitalSignature"}); });
+		check("the program's key is not for signatures", false, [](Variant& v) { v.program.push_back({"keyUsage", "critical,keyEncipherment"}); });
 		check("the program's certificate is signed with another key", false, [](Variant& v) { v.wrongLink = true; });
 		check("the program's key is too short", false, [](Variant& v) { v.programKeyBits = 1024; });
 		check("the code names another team", false, [](Variant& v) { v.teamInCode = "OTHERTEAM1"; });
@@ -249,6 +252,8 @@ int main(int argc, char** argv) {
 
 		check("expired, without a timestamp", true, [](Variant& v) { v.lastSecond = -600; });
 		check("timestamp", true, [](Variant& v) { v.timestamp = true; });
+		check("not valid yet, without a timestamp", true, [](Variant& v) { v.firstSecond = 600; });
+		check("not valid yet at the timestamp", false, [](Variant& v) { v.firstSecond = 600; v.timestamp = true; });
 		check("expired after the timestamp", true, [](Variant& v) { v.lastSecond = -600; v.timestamp = true; v.timestampSecond = -30 * 60; });
 		check("expired before the timestamp", false, [](Variant& v) { v.lastSecond = -600; v.timestamp = true; });
 		check("timestamp of another signature", false, [](Variant& v) { v.timestamp = v.timestampOfOtherValue = true; });
