@@ -187,14 +187,16 @@ TranslationJob::Result TranslationJob::check() {
 	}
 	closedir(directory);
 
+	if (_settings.turnedOff()) {
+		// Once it is on again the translator looks whether anything is missing
+		_started.clear();
+		return Result::TurnedOff;
+	}
 	if (!grown) {
 		return Result::Nothing;
 	}
 	if (changing) {
 		return Result::TooEarly;
-	}
-	if (_settings.turnedOff()) {
-		return Result::TurnedOff;
 	}
 	if (onBattery(_settings.powerSupplies)) {
 		return Result::OnBattery;
@@ -217,6 +219,9 @@ TranslationJob::Result TranslationJob::check() {
 		int status = 0;
 		const pid_t waited = waitpid(pid, &status, WNOHANG);
 		if (waited == pid) {
+			if (stopped == Result::TurnedOff) {
+				_started.clear();
+			}
 			return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? Result::Finished : stopped;
 		} else if (waited < 0 && errno != EINTR) {
 			return Result::Failed;

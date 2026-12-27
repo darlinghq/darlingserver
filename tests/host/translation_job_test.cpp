@@ -122,6 +122,26 @@ int main(int argc, char** argv) {
 	settings.turnedOff = [&] { return access(pidFile.c_str(), F_OK) == 0; };
 	unlink(pidFile.c_str());
 	CHECK(TranslationJob(settings).check() == Result::TurnedOff);
+
+	// Turned off while it runs or later, and on again: it starts once more.
+	{
+		bool off = false;
+		TranslationJob::Settings other = settings;
+		other.turnedOff = [&] { return off || access(pidFile.c_str(), F_OK) == 0; };
+		job = TranslationJob(other);
+		unlink(pidFile.c_str());
+		CHECK(job.check() == Result::TurnedOff);
+		CHECK(job.check() == Result::TurnedOff);
+		unlink(pidFile.c_str());
+		script(settings.translator, "exit 0");
+		CHECK(job.check() == Result::Finished);
+		CHECK(job.check() == Result::Nothing);
+		off = true;
+		CHECK(job.check() == Result::TurnedOff);
+		off = false;
+		CHECK(job.check() == Result::Finished);
+	}
+
 	settings.turnedOff = [] { return false; };
 	settings.memoryLimit = 64 << 20;
 	script(settings.translator, "exec python3 -I -c 'import time; a = bytearray(200 << 20); a[::4096] = a[::4096]; time.sleep(600)'");
