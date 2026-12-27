@@ -190,13 +190,21 @@ TranslationJob::Result TranslationJob::check() {
 	if (_settings.turnedOff()) {
 		// Once it is on again the translator looks whether anything is missing
 		_started.clear();
+		_waiting.reset();
 		return Result::TurnedOff;
 	}
 	if (!grown) {
+		_waiting.reset();
 		return Result::Nothing;
 	}
 	if (changing) {
-		return Result::TooEarly;
+		const auto time = std::chrono::steady_clock::now();
+		if (!_waiting) {
+			_waiting = time;
+		}
+		if (time - *_waiting < _settings.patience) {
+			return Result::TooEarly;
+		}
 	}
 	if (onBattery(_settings.powerSupplies)) {
 		return Result::OnBattery;
@@ -207,6 +215,7 @@ TranslationJob::Result TranslationJob::check() {
 
 	// Also if it fails: another try only when there is more to translate
 	_started = std::move(records);
+	_waiting.reset();
 
 	const pid_t pid = _spawn();
 	if (pid < 0) {

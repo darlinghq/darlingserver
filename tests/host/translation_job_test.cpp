@@ -106,6 +106,19 @@ int main(int argc, char** argv) {
 	write(records + "/b.used", "b", 60);
 	CHECK(job.check() == Result::Finished);
 
+	// Records that change all the time hold it up only for a while, each time anew.
+	settings.patience = 300ms;
+	job = TranslationJob(settings);
+	for (int i = 0; i < 2; ++i) {
+		write(records + "/d.used", std::string(100 + 100 * i, 'd'));
+		CHECK(job.check() == Result::TooEarly);
+		CHECK(job.check() == Result::TooEarly);
+		std::this_thread::sleep_for(310ms);
+		CHECK(job.check() == Result::Finished);
+		write(records + "/d.used", std::string(101 + 100 * i, 'd'));
+		CHECK(job.check() == Result::Nothing);
+	}
+
 	// a failure is not tried again until there is more to do
 	script(settings.translator, "exit 1");
 	write(records + "/c.used", "c", 60);
