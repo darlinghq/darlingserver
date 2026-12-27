@@ -142,6 +142,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
 		}
 
+		bool newThread = false;
 		thread = threadRegistry().registerIfAbsent(header->tid, [&]() {
 			std::shared_ptr<Thread> tmp = nullptr;
 
@@ -160,8 +161,15 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 			tmp->setAddress(requestMessage.address());
 			tmp->registerWithProcess();
+			newThread = true;
 			return tmp;
 		});
+
+		if (newThread && process->isDead()) {
+			// the process died before the thread was registered with it, so its death did not reach the thread
+			thread->notifyDead();
+			return nullptr;
+		}
 
 		if (!thread) {
 			static std::atomic<uint64_t> unanswered_thread{0};

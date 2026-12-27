@@ -329,14 +329,23 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 
 	lastThreadIDOffset.store(_tid - static_cast<pid_t>(_nstid), std::memory_order_relaxed);
 
-	// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
-	_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
+	{
+		// a worker that destroys the last thread of the process retires the process, and that releases the task. it
+		// marks the process dead under this lock first, so the task stays until we have our reference on it
+		std::shared_lock processLock(process->_rwlock);
+		if (process->_dead) {
+			throw std::system_error(ESRCH, std::generic_category(), "The process of the new thread has died");
+		}
+
+		// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
+		_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
+		_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
+		_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
+		_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
+		_s2cInterruptExitSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
+	}
 	// a new thread starts with the task-wide debug state, as on XNU (machine_thread_inherit_taskwide)
 	dtape_thread_inherit_debug_state(_dtapeThread);
-	_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
-	_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptExitSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
 
 	threadLog.info() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << (process ? process->id() : -1) << " and NSID " << (process ? process->nsid() : -1);
 };
