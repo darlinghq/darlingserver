@@ -11,6 +11,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 using namespace DarlingServer::PrefixSetup;
@@ -244,6 +245,43 @@ static void testMirrorUnwritableDirectory() {
 	CHECK(readFile("u/messages").empty(), "and the update does not report it as an error");
 	CHECK(exists("u/upper/Other/New.framework"), "a missing directory below a writable one is still created");
 	chmod(at("u/upper/System/Frameworks").c_str(), 0755);
+}
+
+// A directory the prefix made where the image had none is marked opaque by overlayfs; once the image has a
+// directory there, the mark goes, at any depth. The test uses a mark an ordinary user can set.
+static void testShowImageDirectories() {
+	const char* mark = "user.overlay.opaque";
+	mkdirs("o");
+	mkdirs("o/lower");
+	mkdirs("o/lower/Panes");
+	mkdirs("o/lower/Panes/A.pane");
+	mkdirs("o/lower/redirected");
+	mkdirs("o/upper");
+	mkdirs("o/upper/Panes");
+	mkdirs("o/upper/Panes/A.pane");
+	mkdirs("o/upper/Own");
+	writeFile("o/upper/Panes/user-file", "x", 0644, 1000);
+	makeOutside("o/outside");
+	mkdirs("o/outside/dir");
+	makeLink("../outside/dir", "o/upper/redirected", 1000);
+	const char* marked[] = { "o/upper/Panes", "o/upper/Panes/A.pane", "o/upper/Own", "o/outside/dir" };
+	for (const char* rel: marked) {
+		if (setxattr(at(rel).c_str(), mark, "y", 1, 0) != 0) {
+			std::printf("SKIP opaque marks: no user extended attributes here\n");
+			return;
+		}
+	}
+
+	int lower = openDir("o/lower"), upper = openDir("o/upper");
+	showImageDirectories(lower, upper, mark);
+	close(lower);
+	close(upper);
+
+	auto isMarked = [mark](const char* rel) { return getxattr(at(rel).c_str(), mark, nullptr, 0) >= 0; };
+	CHECK(!isMarked("o/upper/Panes") && !isMarked("o/upper/Panes/A.pane"), "directories the image has are no longer opaque");
+	CHECK(isMarked("o/upper/Own"), "a directory the image does not have keeps its mark");
+	CHECK(isMarked("o/outside/dir"), "a link in the user's tree is not followed");
+	CHECK(exists("o/upper/Panes/user-file"), "the user's entries stay");
 }
 
 // The files of /etc that are changed in place become the user's own; what the user has is kept.
@@ -678,6 +716,7 @@ int main(int argc, char** argv) {
 	testMirror();
 	testMirrorUnwritableDirectory();
 	testMirrorEditedFiles();
+	testShowImageDirectories();
 	testCopy();
 	testCopyWithoutOwners();
 	testReplacedAliases();
