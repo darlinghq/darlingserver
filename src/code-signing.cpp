@@ -548,9 +548,10 @@ namespace {
 		std::unordered_map<std::string, std::string> _entries;
 	};
 
-	std::string codePageProblem(int fd, uint64_t offset, const dc_cs_image& image) {
+	// `keep` says whether an earlier result may be used and this one kept.
+	std::string codePageProblem(int fd, uint64_t offset, const dc_cs_image& image, bool keep = true) {
 		auto& cache = PageVerificationCache::sharedInstance();
-		auto key = PageVerificationCache::key(fd, offset, image);
+		auto key = keep ? PageVerificationCache::key(fd, offset, image) : std::nullopt;
 		std::string problem;
 		if (key && cache.lookup(*key, problem)) {
 			return problem;
@@ -802,7 +803,9 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	std::string problem;
 
 	if (checkIntegrity) {
-		problem = codePageProblem(fd, imageOffset, image);
+		// A launch hands over a new sealed copy each time. An earlier result for it could only come from
+		// before it was sealed.
+		problem = codePageProblem(fd, imageOffset, image, !launch);
 	}
 
 	bool appleSoftwareSigned = false;

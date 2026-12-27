@@ -1010,6 +1010,22 @@ static void testLaunchRequirement() {
 	}, image) == 0, "launch: the platform trust store authenticates this exact image hash");
 	close(fd);
 
+	// a page that is changed after a check of the unsealed file, through a mapping, which leaves its times alone
+	fd = memfd_create("changed-launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+	CHECK(fd >= 0 && write(fd, binary.data(), binary.size()) == static_cast<ssize_t>(binary.size()), "launch: write an image to change");
+	void* mapping = mmap(nullptr, binary.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(mapping != MAP_FAILED, "launch: map the image to change");
+	if (fd < 0 || mapping == MAP_FAILED)
+		return;
+	auto lastSigned = static_cast<volatile uint8_t*>(mapping) + adHoc.signatureOffset - 1;
+	*lastSigned = *lastSigned;
+	CHECK(verifyImage(fd, 0, Checks::Enforce, {}).state.status == dserver_cs_status_valid, "launch: the unsealed image is valid");
+	*lastSigned ^= 1;
+	munmap(mapping, binary.size());
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0, "launch: seal the changed image");
+	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == -EPERM, "launch: the earlier result is not used");
+	close(fd);
+
 	binary.at(static_cast<size_t>(adHoc.signatureOffset - 1)) ^= 1;
 	fd = memfd_create("tampered-launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
 	CHECK(fd >= 0, "launch: create modified snapshot");
