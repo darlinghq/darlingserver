@@ -31,6 +31,18 @@ DARLING_APPLE_SIGNED_APP=/path/to/App.app/Contents/MacOS/App DARLING_APPLE_SIGNE
 The flag is set only for signatures whose certificate Apple issued; macOS also accepts a
 provisioning profile, which Darling does not check.
 
+To check the launch requirement category of Developer ID, pass a program signed with a Developer
+ID Application certificate (and `DARLING_DEVELOPER_ID_PROGRAM_OFFSET` for a slice):
+
+```sh
+DARLING_DEVELOPER_ID_PROGRAM=/path/to/program tests/run-host.sh code_signing
+```
+
+`tests/run-host.sh launch_category` checks the same category with certificate chains made for the
+run: a chain with Apple's names and markers but another root, and, for a
+build whose root is the test's own, missing markers, an issuer that is no authority, a wrong usage,
+key or team, and expired certificates with and without a secure timestamp.
+
 `code_signing` compiles the unchanged `src/code-signing.cpp` and `src/trust-store.cpp` with the
 code signature parser and `duct-tape/src/csr.c`. It checks:
 

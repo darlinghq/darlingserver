@@ -38,6 +38,7 @@ namespace DarlingServer {
 			unknown = 0,
 			platform = 1,
 			appStore = 4,
+			developerID = 6,
 		};
 
 		struct LaunchIdentity {
