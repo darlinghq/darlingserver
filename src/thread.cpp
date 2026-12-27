@@ -2360,6 +2360,7 @@ dtape_spawn_port_actions_t* DarlingServer::Thread::_takeSpawnPortsLocked() {
 void DarlingServer::Thread::notifyDead() {
 	bool canRelease = false;
 	dtape_spawn_port_actions_t* spawnPorts;
+	dtape_thread_t* dtapeThread;
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -2370,6 +2371,11 @@ void DarlingServer::Thread::notifyDead() {
 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
 		_dead = true;
 		spawnPorts = _takeSpawnPortsLocked();
+
+		// once the lock is released, a worker that finishes the active call releases the duct-taped thread, so it needs
+		// a reference of our own
+		dtapeThread = _dtapeThread;
+		dtape_thread_retain(dtapeThread);
 
 		// the thread's TSD may be unmapped from now on
 		_cancelMarkedAddress = 0;
@@ -2387,13 +2393,15 @@ void DarlingServer::Thread::notifyDead() {
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();
 
+	dtape_thread_dying(dtapeThread);
+
 	// S2C calls other threads wait for on this one are never answered now
-	kernelAsync([self = shared_from_this(), spawnPorts]() {
+	// dtape_thread_release needs a microthread context
+	kernelAsync([self = shared_from_this(), spawnPorts, dtapeThread]() {
 		self->_s2cWakeForDeath();
 		dtape_spawn_port_actions_destroy(spawnPorts);
+		dtape_thread_release(dtapeThread);
 	});
-
-	dtape_thread_dying(_dtapeThread);
 
 	if (canRelease) {
 		_scheduleRelease();
