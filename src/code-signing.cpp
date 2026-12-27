@@ -548,9 +548,10 @@ namespace {
 		std::unordered_map<std::string, std::string> _entries;
 	};
 
-	std::string codePageProblem(int fd, uint64_t offset, const dc_cs_image& image) {
+	// `keep` says whether an earlier result may be used and this one kept.
+	std::string codePageProblem(int fd, uint64_t offset, const dc_cs_image& image, bool keep = true) {
 		auto& cache = PageVerificationCache::sharedInstance();
-		auto key = PageVerificationCache::key(fd, offset, image);
+		auto key = keep ? PageVerificationCache::key(fd, offset, image) : std::nullopt;
 		std::string problem;
 		if (key && cache.lookup(*key, problem)) {
 			return problem;
@@ -801,15 +802,10 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	// problems with the signed contents; fatal only under enforcement
 	std::string problem;
 
-	bool pagesUnchecked = false;
-	if (checkIntegrity && image.code_limit > maxVerifiedSize) {
-		pagesUnchecked = true;
-		problem = "the image is too large to verify";
-		checkIntegrity = false;
-	}
-
 	if (checkIntegrity) {
-		problem = codePageProblem(fd, imageOffset, image);
+		// A launch hands over a new sealed copy each time. An earlier result for it could only come from
+		// before it was sealed.
+		problem = codePageProblem(fd, imageOffset, image, !launch);
 	}
 
 	bool appleSoftwareSigned = false;
@@ -862,10 +858,8 @@ DarlingServer::CodeSigning::Image DarlingServer::CodeSigning::readImage(int fd, 
 	// the tools inside Xcode), not only what the trust cache lists.
 	bool platform = isTrusted || (appleSoftwareSigned && problem.empty());
 	// The CodeDirectory that the CMS signature covers binds the entitlements. A code page that was
-	// found not to match voids them; pages too large to check at once do not (macOS checks them
-	// only as they are paged in).
-	bool entitlementsValidated = image.entitlements && appleIssued &&
-		(problem.empty() || pagesUnchecked);
+	// found not to match voids them.
+	bool entitlementsValidated = image.entitlements && appleIssued && problem.empty();
 	result.state.flags = statusFlags(image, getTaskAllow, platform, entitlementsValidated);
 	result.state.darling_flags = isTrusted ? DSERVER_CS_TRUST_STORE : 0;
 	result.state.hash_type = image.hash_type;
