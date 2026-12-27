@@ -992,8 +992,7 @@ static void testLaunchRequirement() {
 	auto assertedTeam = adHoc;
 	std::strcpy(assertedTeam.state.team_id, "TEAM");
 	std::array<uint8_t, 11> team{1, 1, DSERVER_LAUNCH_FACT_TEAM, 0, 6, 0, 4, 'T', 'E', 'A', 'M'};
-	CHECK(checkLaunchRequirement(assertedTeam, {team.data(), team.size()}) == -EPERM,
-		"launch: a CodeDirectory cannot assert a team identity without its authenticated signer");
+	CHECK(checkLaunchRequirement(assertedTeam, {team.data(), team.size()}) == 0, "launch: claimed team");
 
 	auto binary = readFile(fixtureDir + "/adhoc");
 	int fd = memfd_create("launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);

@@ -939,8 +939,10 @@ int DarlingServer::CodeSigning::checkLaunchRequirement(const Image& image, Launc
 					value[0] == static_cast<uint8_t>(image.launchIdentity.category);
 			} else {
 				std::string_view expected(kind == DSERVER_LAUNCH_FACT_IDENTIFIER ? image.state.identifier : image.state.team_id);
-				bool authenticated = kind == DSERVER_LAUNCH_FACT_IDENTIFIER || image.launchIdentity.teamVerified;
-				factMatched |= authenticated && !expected.empty() && expected.size() == value.size() &&
+				// QUIRK: a team identifier that the signature only claims counts, whoever signed. Evidence:
+				// black-box observation of macOS's on-disk checks (darlinghq/darling#6022), applied to launches
+				// because Darling enforces nothing by default. Test: testLaunchRequirement, "claimed team".
+				factMatched |= !expected.empty() && expected.size() == value.size() &&
 					std::memcmp(expected.data(), value.data(), value.size()) == 0;
 			}
 		}
