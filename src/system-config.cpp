@@ -47,6 +47,7 @@ static dserver_system_config_t defaultConfig() {
 	config.csr_active_config = dtape_csr_default_config();
 	config.seal_images = 0;
 	config.disable_pointer_authentication = 0;
+	config.disable_shared_cache_translation = 0;
 	config.generation = 0;
 	return config;
 };
@@ -103,7 +104,11 @@ int DarlingServer::SystemConfig::validate(const dserver_system_config_t& pushed)
 		return -EINVAL;
 	}
 
-	if (pushed.reserved != 0) {
+	if (pushed.present & DSERVER_SYSTEM_CONFIG_HAS_DISABLE_SHARED_CACHE_TRANSLATION) {
+		if (pushed.disable_shared_cache_translation > 1) {
+			return -EINVAL;
+		}
+	} else if (pushed.disable_shared_cache_translation != 0) {
 		return -EINVAL;
 	}
 
@@ -142,6 +147,9 @@ int DarlingServer::SystemConfig::apply(const dserver_system_config_t& pushed, bo
 	}
 	if (pushed.present & DSERVER_SYSTEM_CONFIG_HAS_DISABLE_POINTER_AUTHENTICATION) {
 		next.disable_pointer_authentication = pushed.disable_pointer_authentication;
+	}
+	if (pushed.present & DSERVER_SYSTEM_CONFIG_HAS_DISABLE_SHARED_CACHE_TRANSLATION) {
+		next.disable_shared_cache_translation = pushed.disable_shared_cache_translation;
 	}
 	if (pushed.present & DSERVER_SYSTEM_CONFIG_HAS_TRUST_STORE_PATH) {
 		// `validate` made sure the string is terminated within the buffer

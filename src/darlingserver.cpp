@@ -60,6 +60,8 @@
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
+#include <darlingserver/system-config.hpp>
+#include <darlingserver/translation-job.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -1698,6 +1700,12 @@ int main(int argc, char** argv) {
 
 	detachStdio();
 	leaveEvidence(prefix);
+
+	auto translationSettings = DarlingServer::TranslationJob::settingsFor(prefix, DarlingServer::Config::libexecPath(), geteuid());
+	translationSettings.turnedOff = [] {
+		return DarlingServer::SystemConfig::sharedInstance().current().disable_shared_cache_translation != 0;
+	};
+	DarlingServer::TranslationJob::start(std::move(translationSettings));
 
 	// tell the child to go ahead; the socket has been created
 	sendReadyByte(childWaitFDs[1]);

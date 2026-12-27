@@ -417,9 +417,9 @@ typedef union dserver_s2c_call {
 //
 
 /**
- * The system configuration holds the values of the `org.darlinghq.security`
- * preferences domain that darlingserver is the authority for. A guest daemon
- * reads the domain through CFPreferences and pushes it with
+ * The system configuration holds the values of the `org.darlinghq.security` and
+ * `org.darlinghq.translation` preferences domains that darlingserver is the
+ * authority for. A guest daemon reads the domains and pushes them with
  * `set_system_config`; darlingserver itself parses no plists.
  *
  * Until the first push, darlingserver uses built-in defaults (no enforcement).
@@ -442,13 +442,15 @@ typedef union dserver_s2c_call {
 #define DSERVER_SYSTEM_CONFIG_HAS_SEAL_IMAGES         (1u << 2)
 #define DSERVER_SYSTEM_CONFIG_HAS_TRUST_STORE_PATH    (1u << 3)
 #define DSERVER_SYSTEM_CONFIG_HAS_DISABLE_POINTER_AUTHENTICATION (1u << 4)
+#define DSERVER_SYSTEM_CONFIG_HAS_DISABLE_SHARED_CACHE_TRANSLATION (1u << 5)
 
 #define DSERVER_SYSTEM_CONFIG_HAS_ALL ( \
 		DSERVER_SYSTEM_CONFIG_HAS_CODE_SIGNING_POLICY | \
 		DSERVER_SYSTEM_CONFIG_HAS_CSR_ACTIVE_CONFIG | \
 		DSERVER_SYSTEM_CONFIG_HAS_SEAL_IMAGES | \
 		DSERVER_SYSTEM_CONFIG_HAS_TRUST_STORE_PATH | \
-		DSERVER_SYSTEM_CONFIG_HAS_DISABLE_POINTER_AUTHENTICATION \
+		DSERVER_SYSTEM_CONFIG_HAS_DISABLE_POINTER_AUTHENTICATION | \
+		DSERVER_SYSTEM_CONFIG_HAS_DISABLE_SHARED_CACHE_TRANSLATION \
 	)
 
 // values of `CodeSigningPolicy` ("off", "warn" and "enforce" in the domain)
@@ -504,9 +506,10 @@ typedef struct dserver_system_config {
 	uint32_t disable_pointer_authentication;
 
 	/**
-	 * Must be zero.
+	 * 0 or 1. Default: 0. When 1, darlingserver does not have the parts of dyld shared caches that arm64
+	 * programs use translated ahead of time. Translations that exist already are still used.
 	 */
-	uint32_t reserved;
+	uint32_t disable_shared_cache_translation;
 
 	/**
 	 * Number of pushes accepted so far; 0 means the built-in defaults are in effect.
