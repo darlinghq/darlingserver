@@ -507,7 +507,8 @@ typedef struct dserver_system_config {
 
 	/**
 	 * 0 or 1. Default: 0. When 1, darlingserver does not have the parts of dyld shared caches that arm64
-	 * programs use translated ahead of time. Translations that exist already are still used.
+	 * programs use translated ahead of time, and mldr neither records those parts nor uses translations
+	 * that exist.
 	 */
 	uint32_t disable_shared_cache_translation;
 
