@@ -81,6 +81,29 @@ int main(int, char**) {
 	CHECK(clientRead(p[0]) == 1, "the client receives its byte for the second push");
 	close(p[0]);
 
+	// a call number this server does not know, from a client built for a newer one
+	reset();
+	{
+		auto& sent = Server::sharedInstance().sent;
+		auto unknown = [](uid_t uid) {
+			Message m;
+			m.bytes.resize(sizeof(dserver_rpc_callhdr_t));
+			auto header = reinterpret_cast<dserver_rpc_callhdr_t*>(m.bytes.data());
+			header->number = 0x7ffffff0;
+			header->pid = 100;
+			header->tid = 101;
+			m.kernelPid = 500;
+			m.kernelUid = uid;
+			m.addr = "client";
+			return m;
+		};
+		CHECK(!threw(unknown(getuid())), "an unknown call number is not dropped");
+		CHECK(sent.size() == 1 && sent[0].bytes.size() == sizeof(dserver_rpc_replyhdr_t) && sent[0].addr == "client", "its client gets a reply");
+		auto reply = sent.empty() ? nullptr : reinterpret_cast<dserver_rpc_replyhdr_t*>(sent[0].bytes.data());
+		CHECK(reply && reply->number == 0x7ffffff0 && reply->code == -ENOSYS, "which says ENOSYS");
+		CHECK(threw(unknown(getuid() + 1)) && sent.size() == 1, "another user's gets none");
+	}
+
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
 }

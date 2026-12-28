@@ -82,6 +82,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	std::shared_ptr<Process> process = nullptr;
 	std::shared_ptr<Thread> thread = nullptr;
 
+	static const uid_t serverUid = getuid();
+
 	// first, make sure we know this call number
 	switch (header->number) {
 		case dserver_callnum_s2c:
@@ -89,11 +91,21 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		DSERVER_VALID_CALLNUM_CASES
 			break;
 
-		default:
-			throw std::invalid_argument("Invalid call number");
+		default: {
+			if (requestMessage.uid() != serverUid) {
+				throw std::invalid_argument("Invalid call number");
+			}
+			// a client built for a newer server: it gets an error for this call instead of waiting for ever
+			Message reply(sizeof(dserver_rpc_replyhdr_t), 0);
+			reply.setAddress(requestMessage.address());
+			auto replyHeader = reinterpret_cast<dserver_rpc_replyhdr_t*>(reply.data().data());
+			replyHeader->number = header->number;
+			replyHeader->code = -ENOSYS;
+			callLog.error() << "Unknown call number " << static_cast<uint32_t>(header->number) << " from PID " << requestMessage.pid() << ", answered with ENOSYS" << callLog.endLog;
+			Server::sharedInstance().sendMessage(std::move(reply));
+			return nullptr;
+		}
 	}
-
-	static const uid_t serverUid = getuid();
 
 	if (requestMessage.uid() != serverUid) {
 		throw std::runtime_error("System-reported message UID != darlingserver UID");
