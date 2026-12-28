@@ -325,6 +325,11 @@ bool DarlingServer::Process::stoppedAtStart() const {
 	return _stoppedAtStart;
 };
 
+bool DarlingServer::Process::signalsReported() const {
+	std::shared_lock lock(_rwlock);
+	return _dtapeTask && dtape_task_sigexc_enabled(_dtapeTask);
+};
+
 void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
 	std::unique_lock lock(_rwlock);
 	if (stoppedAtStart && !_stoppedAtStart) {

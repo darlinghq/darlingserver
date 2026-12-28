@@ -1112,6 +1112,20 @@ void DarlingServer::Call::DatalessMaterialization::processCall() {
 	_sendReply(-ESRCH, false);
 };
 
+void DarlingServer::Call::SignalsReported::processCall() {
+	bool reported = false;
+
+	if (_body.target == 0) {
+		for (const auto& process: processRegistry().copyEntries()) {
+			reported = reported || process->signalsReported();
+		}
+	} else if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		reported = (*maybeTargetProcess)->signalsReported();
+	}
+
+	_sendReply(0, reported);
+};
+
 void DarlingServer::Call::TakeSigexcStop::processCall() {
 	int code = 0;
 	int32_t signal = 0;
@@ -1263,7 +1277,14 @@ void DarlingServer::Call::PthreadKill::processCall() {
 
 	if (auto targetThread = Thread::threadForPort(_body.thread_port)) {
 		try {
-			targetThread->sendSignal(_body.signal);
+			int signal = _body.signal;
+			auto process = targetThread->process();
+			// SIGSTKFLT stands for a SIGSTOP that the target handles, in order to report it to its debugger. Without
+			// one the kernel stops the process.
+			if (signal == SIGSTKFLT && process && !process->signalsReported()) {
+				signal = SIGSTOP;
+			}
+			targetThread->sendSignal(signal);
 		} catch (std::system_error e) {
 			code = -e.code().value();
 		}

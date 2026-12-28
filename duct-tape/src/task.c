@@ -680,6 +680,10 @@ void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
 	}
 };
 
+bool dtape_task_sigexc_enabled(dtape_task_t* task) {
+	return task->has_sigexc;
+};
+
 void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
 	libsimple_lock_lock(&task->sigexc_stop_lock);
 	++task->sigexc_stops;
