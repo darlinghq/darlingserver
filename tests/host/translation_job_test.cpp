@@ -48,8 +48,9 @@ int main(int argc, char** argv) {
 	settings.powerSupplies = power;
 	settings.quiet = 10s;
 	settings.watchInterval = 5ms;
+	settings.controlGroups = root + "/groups";
 	const std::string logs = "echo \"$@\" >> " + log + "\n";
-	script(settings.translator, logs + "[ ! -e /proc/$$/fd/200 ] && [ $(nice) = 19 ] || exit 3");
+	script(settings.translator, logs + "[ ! -e /proc/$$/fd/200 ] && [ $(nice) = 19 ] && [ $(cat /proc/$$/oom_score_adj) = 1000 ] || exit 3");
 
 	// a descriptor that must not reach the translator
 	const int extra = fcntl(STDOUT_FILENO, F_DUPFD, 200);
@@ -85,7 +86,8 @@ int main(int argc, char** argv) {
 		TranslationJob::Settings other = settings;
 		other.memoryInformation = root + "/meminfo";
 		CHECK(TranslationJob(other).check() == Result::LittleMemory); // it cannot be told
-		write(other.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    2621439 kB\nBuffers: 5 kB\n");
+		// 1 GiB, 64 MiB and 160 bytes for each of the record
+		write(other.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114268 kB\nBuffers: 5 kB\n");
 		CHECK(TranslationJob(other).check() == Result::LittleMemory);
 		other = settings;
 		other.turnedOff = [] { return true; };
@@ -93,18 +95,104 @@ int main(int argc, char** argv) {
 	}
 	CHECK(TranslationJob::availableMemory("/proc/meminfo") > 0);
 	settings.memoryInformation = root + "/meminfo";
-	write(settings.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    2621440 kB\nBuffers: 5 kB\n");
+	write(settings.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114269 kB\nBuffers: 5 kB\n");
 	job = TranslationJob(settings);
 	CHECK(firstLine(log).empty());
 	CHECK(job.check() == Result::Finished);
 	CHECK(firstLine(log) == "--update " + records);
 	CHECK(job.check() == Result::Nothing);
+	write(settings.memoryInformation, "MemAvailable: 8000000 kB\n");
 	write(records + "/a.used", std::string(1200, 'a'), 60);
 	CHECK(job.check() == Result::Nothing);
 	write(records + "/a.used", std::string(1201, 'a'), 60);
 	CHECK(job.check() == Result::Finished);
 	write(records + "/b.used", "b", 60);
 	CHECK(job.check() == Result::Finished);
+
+	// A large record needs more, up to the limit.
+	write(settings.memoryInformation, "MemAvailable: 2000000 kB\n");
+	write(records + "/large.used", "");
+	const auto grow = [&](off_t size) {
+		const std::string path = records + "/large.used";
+		const struct utimbuf times = { time(nullptr) - 60, time(nullptr) - 60 };
+		return truncate(path.c_str(), size) == 0 && utime(path.c_str(), &times) == 0;
+	};
+	CHECK(grow(6176776));
+	CHECK(TranslationJob(settings).check() == Result::LittleMemory);
+	write(settings.memoryInformation, "MemAvailable: 2621440 kB\n");
+	CHECK(TranslationJob(settings).check() == Result::Finished);
+	CHECK(grow(600000000));
+	CHECK(TranslationJob(settings).check() == Result::Finished);
+	write(settings.memoryInformation, "MemAvailable: 2621439 kB\n");
+	CHECK(TranslationJob(settings).check() == Result::LittleMemory);
+	unlink((records + "/large.used").c_str());
+
+	// Limits of control groups
+	{
+		const std::string groups = settings.controlGroups, inner = groups + "/outer/inner", membership = root + "/membership";
+		const uint64_t gibibyte = 1ull << 30;
+		const auto left = [&] { return TranslationJob::availableGroupMemory(groups, membership); };
+		mkdir(groups.c_str(), 0700);
+		mkdir((groups + "/outer").c_str(), 0700);
+		mkdir(inner.c_str(), 0700);
+		CHECK(!left()); // no such file
+		write(membership, "12:memory:/outer/inner\n");
+		CHECK(!left()); // version 1 only
+		write(membership, "0::/outer/inner\n");
+		CHECK(!left()); // no limits
+		write(inner + "/memory.max", "max\n");
+		write(inner + "/memory.high", "max\n");
+		write(inner + "/memory.current", "1000\n");
+		CHECK(!left());
+		write(groups + "/outer/memory.max", std::to_string(8 * gibibyte) + "\n");
+		write(groups + "/outer/memory.current", std::to_string(7 * gibibyte) + "\n");
+		CHECK(left() == gibibyte);
+		write(groups + "/outer/memory.stat", "anon 5\ninactive_file 100\nactive_file 50\nfile 1000\n");
+		CHECK(left() == gibibyte + 125);
+		write(inner + "/memory.high", "3000\n");
+		CHECK(left() == 2000u);
+		write(inner + "/memory.max", "2500\n");
+		CHECK(left() == 1500u);
+		write(inner + "/memory.max", "500\n");
+		CHECK(left() == 0u);
+		write(membership, "0::/outer\n");
+		CHECK(left() == gibibyte + 125);
+		write(membership, "0::/\n");
+		CHECK(!left());
+		write(membership, "0::/../elsewhere\n");
+		CHECK(!left());
+		write(groups + "/memory.max", "70\n");
+		write(groups + "/memory.current", "30\n");
+		CHECK(left() == 40u);
+		unlink((groups + "/memory.max").c_str());
+
+		// The limit counts even if the system has enough.
+		TranslationJob::Settings other = settings;
+		write(other.memoryInformation, "MemAvailable: 8000000 kB\n");
+		other.controlGroup = membership;
+		write(membership, "0::/outer\n");
+		CHECK(TranslationJob(other).check() == Result::LittleMemory);
+		write(groups + "/outer/memory.current", std::to_string(6 * gibibyte) + "\n");
+		CHECK(TranslationJob(other).check() == Result::Finished);
+
+		// Others need the memory while it runs: it stops, and tries again when there is enough and some time has passed.
+		const std::string marker = root + "/started", current = groups + "/outer/memory.current";
+		script(settings.translator, "echo " + std::to_string(8 * gibibyte - gibibyte / 2 + 1000) + " > " + current + ".new; mv " + current + ".new " +
+			current + "\n: > " + marker + "\nexec sleep 600");
+		other.patience = 300ms;
+		job = TranslationJob(other);
+		CHECK(job.check() == Result::LittleMemory);
+		CHECK(access(marker.c_str(), F_OK) == 0);
+		unlink(marker.c_str());
+		script(settings.translator, logs + ": > " + marker);
+		write(current, std::to_string(gibibyte) + "\n");
+		CHECK(job.check() == Result::LittleMemory);
+		CHECK(access(marker.c_str(), F_OK) != 0);
+		std::this_thread::sleep_for(310ms);
+		CHECK(job.check() == Result::Finished);
+		CHECK(access(marker.c_str(), F_OK) == 0);
+		CHECK(job.check() == Result::Nothing);
+	}
 
 	// Records that change all the time hold it up only for a while, each time anew.
 	settings.patience = 300ms;

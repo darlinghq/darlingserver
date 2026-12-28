@@ -56,9 +56,12 @@ namespace DarlingServer {
 			// Resident without files, in bytes. The space for translations of shared caches is limited; a file that fills it
 			// takes about 1.2 GiB.
 			uint64_t memoryLimit = 3ull << 29;
-			// Not started with less than this available on top of the limit
+			// Not started with less than this available on top of what it will take, and stopped when half of it is left
 			uint64_t spareMemory = 1ull << 30;
 			std::string memoryInformation = "/proc/meminfo";
+			// A container or a service can have a limit of its own, below what the system has.
+			std::string controlGroups = "/sys/fs/cgroup";
+			std::string controlGroup = "/proc/self/cgroup";
 			std::function<bool()> turnedOff = [] { return false; };
 		};
 
@@ -67,7 +70,7 @@ namespace DarlingServer {
 			TooEarly,  // records still change
 			TurnedOff, // also: stopped because it was turned off
 			OnBattery,
-			LittleMemory,
+			LittleMemory, // also: stopped because others need the memory
 			Finished,
 			Failed,
 			TooSlow,   // stopped at the time limit
@@ -79,7 +82,10 @@ namespace DarlingServer {
 		std::map<std::string, uint64_t> _started; // the sizes of the records at the last start
 		std::optional<std::chrono::steady_clock::time_point> _waiting; // since when there is something to do but records change
 
+		std::optional<std::chrono::steady_clock::time_point> _retry; // not before this, after it was stopped for others
+
 		pid_t _spawn() const;
+		uint64_t _availableMemory() const;
 
 	public:
 		explicit TranslationJob(Settings settings);
@@ -100,6 +106,15 @@ namespace DarlingServer {
 
 		/** The memory the system can give to programs without swapping, in bytes; 0 if it cannot be told. */
 		static uint64_t availableMemory(const std::string& memoryInformation);
+
+		/**
+		 * What is left below the lowest memory limit of a control group (version 2) and the groups around it, in bytes;
+		 * nothing if there is no limit.
+		 */
+		static std::optional<uint64_t> availableGroupMemory(const std::string& controlGroups, const std::string& controlGroup);
+
+		/** About what the translator takes at its peak for a record of this size, in bytes. */
+		static uint64_t expectedMemory(uint64_t recordSize);
 	};
 };
 
