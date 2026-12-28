@@ -1161,7 +1161,8 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid) {
 };
 
 // A directory of the prefix that was made where the image had none must not keep hiding what the image
-// has there now. This runs as root: overlayfs keeps the mark in an attribute only root can remove.
+// has there now. overlayfs keeps the mark in trusted.*, which only root can remove, or, for the rootless
+// mount with userxattr (mountOverlayfs), in user.*.
 static void showImageDirectoriesInPrefix(int prefixFd) {
 	const std::string& libexec = DarlingServer::Config::libexecPath();
 	int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1169,7 +1170,8 @@ static void showImageDirectoriesInPrefix(int prefixFd) {
 		fprintf(stderr, "Cannot open %s: %s\n", libexec.c_str(), strerror(errno));
 		return;
 	}
-	DarlingServer::PrefixSetup::showImageDirectories(lowerFd, prefixFd);
+	const char* mark = runMode == DarlingServer::RunMode::Mode::Rootless ? "user.overlay.opaque" : "trusted.overlay.opaque";
+	DarlingServer::PrefixSetup::showImageDirectories(lowerFd, prefixFd, mark);
 	close(lowerFd);
 };
 
