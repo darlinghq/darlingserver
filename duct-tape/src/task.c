@@ -377,6 +377,9 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		task->bsd_proc->p_pgrpid = old->p_pgrpid;
 		task->bsd_proc->p_uniqueid = old->p_uniqueid;
 		task->bsd_proc->p_puniqueid = old->p_puniqueid;
+		// so does P_LSIGEXC: whoever traces the process goes on getting its signals as exceptions, starting with the
+		// SIGTRAP that reports the exec
+		task->has_sigexc = parent_task->has_sigexc;
 	} else if (parent_task && parent_task->bsd_proc) {
 		task->bsd_proc->p_ppid = parent_task->bsd_proc->p_pid;
 		task->bsd_proc->p_puniqueid = parent_task->bsd_proc->p_uniqueid;
