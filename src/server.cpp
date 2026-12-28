@@ -1109,6 +1109,33 @@ void DarlingServer::Server::start() {
 	dtape_deinit();
 };
 
+void DarlingServer::Server::monitorInitProcess(pid_t pid, int launcherPipe) {
+	int pidfd = syscall(SYS_pidfd_open, pid, 0);
+	if (pidfd < 0) {
+		serverLog.error() << "cannot watch launchd's process: " << strerror(errno) << serverLog.endLog;
+		return;
+	}
+
+	addMonitor(std::make_shared<Monitor>(std::make_shared<FD>(pidfd), Monitor::Event::Readable, false, false, [pid, launcherPipe](std::shared_ptr<Monitor>, Monitor::Event) {
+		int status;
+		if (waitpid(pid, &status, WNOHANG) != pid) {
+			return;
+		}
+
+		if (WIFSIGNALED(status)) {
+			serverLog.error() << "launchd was killed by signal " << WTERMSIG(status) << " (" << strsignal(WTERMSIG(status)) << "); stopping" << serverLog.endLog;
+		} else if (WEXITSTATUS(status) != 0) {
+			serverLog.error() << "launchd exited with status " << WEXITSTATUS(status) << "; stopping" << serverLog.endLog;
+		}
+
+		// the launcher may be gone (EPIPE; SIGPIPE is ignored)
+		if (write(launcherPipe, &status, sizeof(status)) < 0) {
+			serverLog.debug() << "no launcher is waiting for launchd's status" << serverLog.endLog;
+		}
+		_exit(1);
+	}));
+};
+
 void DarlingServer::Server::monitorProcess(std::shared_ptr<Process> process) {
 	// the this-capture here is safe because the Server will always out-live everything else
 	std::weak_ptr<Process> weakProcess = process;

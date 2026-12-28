@@ -110,6 +110,13 @@ namespace DarlingServer {
 
 		void monitorProcess(std::shared_ptr<Process> process);
 
+		/**
+		 * Ends the server when launchd's process (a child of the server) exits, as nothing in the container can
+		 * run without it, and writes its wait status to `launcherPipe` for a launcher that is still waiting for
+		 * the container to start.
+		 */
+		void monitorInitProcess(pid_t pid, int launcherPipe);
+
 		std::string prefix() const;
 
 		static Server& sharedInstance();
