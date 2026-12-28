@@ -990,7 +990,8 @@ calls = [
 
 	# for a tracer's wait4(): whether a process it traces is held while its debugger handles a signal exception that
 	# no earlier call reported. Reports each stop once; `signal` is the BSD signal number, 0 if there is nothing to
-	# report. Only the target's tracer may ask (-EPERM otherwise). appended so existing call numbers stay stable
+	# report, and -1 if it is classically traced (ptrace_classic) and all its stops have been reported. Only the
+	# target's tracer may ask (-EPERM otherwise). appended so existing call numbers stay stable
 	('take_sigexc_stop', [
 		('target', 'int32_t'),
 	], [
@@ -1321,6 +1322,24 @@ calls = [
 		('target', 'int32_t'),
 	], [
 		('reported', 'bool'),
+	]),
+
+	# PT_ATTACH and PT_TRACE_ME: `target` is traced the classic way, where a signal stops it until its tracer resumes
+	# it (ptrace(2)). Only the tracer or the target may ask. Appended so existing call numbers stay stable.
+	('ptrace_classic', [
+		('target', 'int32_t'),
+	], []),
+
+	# PT_CONTINUE and PT_DETACH of a classically traced process. Ends the stop `target` is held in and delivers the
+	# signal `signal` (0: none) in place of the one that stopped it. `classic` says whether the target is traced that
+	# way at all, which any process may learn; if it is but is not stopped, EBUSY. `detach` ends the tracing. Only the
+	# tracer may resume (-EPERM otherwise).
+	('ptrace_resume', [
+		('target', 'int32_t'),
+		('signal', 'int32_t'),
+		('detach', 'bool'),
+	], [
+		('classic', 'bool'),
 	]),
 ]
 

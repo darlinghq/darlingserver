@@ -184,6 +184,13 @@ bool dtape_task_try_resume(dtape_task_t* task);
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
 
 /**
+ * Stops the task for a classic ptrace stop (XNU's task_suspend_internal()) and records the signal for
+ * dtape_task_take_sigexc_stop(). dtape_task_classic_resume() ends it.
+ */
+void dtape_task_classic_stop(dtape_task_t* task, int bsd_signal_number);
+void dtape_task_classic_resume(dtape_task_t* task);
+
+/**
  * Looks up a live process by its PID.
  *
  * Returns NULL if no such process is currently tracked.
