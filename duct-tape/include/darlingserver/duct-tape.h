@@ -183,6 +183,12 @@ bool dtape_task_try_resume(dtape_task_t* task);
  */
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
 
+// the stop of a classically traced process: its suspension, and the stop that take_sigexc_stop reports
+void dtape_task_classic_suspend(dtape_task_t* task);
+void dtape_task_classic_unsuspend(dtape_task_t* task);
+void dtape_task_classic_report(dtape_task_t* task, int bsd_signal_number);
+void dtape_task_classic_clear_report(dtape_task_t* task);
+
 /**
  * Looks up a live process by its PID.
  *

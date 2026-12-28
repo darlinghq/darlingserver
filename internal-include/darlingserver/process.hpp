@@ -200,6 +200,10 @@ namespace DarlingServer {
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
+		// classic ptrace tracing (PT_ATTACH, PT_TRACE_ME), and the signal of the stop or of the resume from it
+		bool _classicTraced = false;
+		bool _classicStopped = false;
+		int _classicResumeSignal = 0;
 		std::string _executablePath;
 		std::array<uint8_t, 16> _executableUuid = {};
 		uint32_t _executablePlatform = 0;
@@ -382,6 +386,22 @@ namespace DarlingServer {
 
 		std::shared_ptr<Process> tracerProcess() const;
 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
+
+		void setClassicTraced();
+		bool classicTraced() const;
+		enum class ClassicStop {
+			/** The process isn't traced the classic way: the signal is taken as usual. */
+			None,
+			/** The process is held for this signal: wait, then take classicResumeSignal(). */
+			Stopped,
+			/** The process is held for another thread's signal: wait, then try again. */
+			Busy,
+		};
+		/** Holds the process for its tracer because the calling thread is about to take `bsdSignal`. */
+		ClassicStop beginClassicStop(int bsdSignal);
+		int classicResumeSignal() const;
+		/** Returns 0, or EBUSY if the process is not stopped. */
+		int resumeClassicStop(int bsdSignal, bool detach);
 		/**
 		 * Forgets the tracer, but only if it is `tracerProcess`. Returns whether the process has no tracer afterwards.
 		 */

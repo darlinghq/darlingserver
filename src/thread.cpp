@@ -1408,6 +1408,22 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 	// until thread_resume() is called.
 	dtape_thread_wait_while_user_suspended(_dtapeThread);
 
+	// a classically traced process stops for the signal it is about to take, and takes what its tracer chooses
+	if (auto process = this->process()) {
+		while (pendingSignal() != 0) {
+			auto stop = process->beginClassicStop(pendingSignal());
+			if (stop == Process::ClassicStop::None) {
+				break;
+			}
+			dtape_thread_wait_while_user_suspended(_dtapeThread);
+			if (stop == Process::ClassicStop::Stopped) {
+				setPendingSignal(process->classicResumeSignal());
+				break;
+			}
+			// that was another thread's stop; this signal gets its own
+		}
+	}
+
 	{
 		std::unique_lock lock(_rwlock);
 		_processingSignal = false;

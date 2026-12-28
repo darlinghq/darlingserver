@@ -1112,6 +1112,44 @@ void DarlingServer::Call::DatalessMaterialization::processCall() {
 	_sendReply(-ESRCH, false);
 };
 
+void DarlingServer::Call::PtraceClassic::processCall() {
+	int code = 0;
+
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		code = _mediateTracing(*maybeTargetProcess);
+		if (code == 0) {
+			(*maybeTargetProcess)->setClassicTraced();
+		}
+	} else {
+		code = ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::PtraceResume::processCall() {
+	int code = 0;
+	bool classic = false;
+	std::shared_ptr<Process> caller;
+
+	if (auto thread = _thread.lock()) {
+		caller = thread->process();
+	}
+
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		auto target = *maybeTargetProcess;
+		classic = target->classicTraced();
+		if (classic) {
+			code = (caller && caller == target->tracerProcess()) ? target->resumeClassicStop(_body.signal, _body.detach) : EPERM;
+		}
+	} else {
+		// not negated, like the other errors of the tracing calls
+		code = ESRCH;
+	}
+
+	_sendReply(code, classic);
+};
+
 void DarlingServer::Call::SignalsReported::processCall() {
 	bool reported = false;
 
@@ -1147,6 +1185,10 @@ void DarlingServer::Call::TakeSigexcStop::processCall() {
 				code = -ESRCH;
 			} else if (dtape_task_take_sigexc_stop(targetProcess->_dtapeTask, &bsdSignal)) {
 				signal = bsdSignal;
+			} else if (targetProcess->_classicTraced) {
+				// all stops of a classically traced process are reported here, so wait4(2) must not report a Linux
+				// stop of it a second time
+				signal = -1;
 			}
 		} else {
 			code = -EPERM;

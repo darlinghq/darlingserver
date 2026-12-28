@@ -20,6 +20,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -327,7 +328,7 @@ bool DarlingServer::Process::stoppedAtStart() const {
 
 bool DarlingServer::Process::signalsReported() const {
 	std::shared_lock lock(_rwlock);
-	return _dtapeTask && dtape_task_sigexc_enabled(_dtapeTask);
+	return _dtapeTask && (dtape_task_sigexc_enabled(_dtapeTask) || (_classicTraced && !_tracerProcess.expired()));
 };
 
 void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
@@ -1499,6 +1500,91 @@ bool DarlingServer::Process::setTracerProcess(std::shared_ptr<Process> tracerPro
 	return true;
 };
 
+void DarlingServer::Process::setClassicTraced() {
+	std::unique_lock lock(_rwlock);
+	_classicTraced = true;
+};
+
+bool DarlingServer::Process::classicTraced() const {
+	std::shared_lock lock(_rwlock);
+	return _classicTraced && !_tracerProcess.expired();
+};
+
+DarlingServer::Process::ClassicStop DarlingServer::Process::beginClassicStop(int bsdSignal) {
+	auto parent = parentProcess();
+	dtape_task_t* task;
+
+	{
+		std::shared_lock lock(_rwlock);
+		// a process under a debugger that takes its signals as exceptions is not stopped here
+		if (!_classicTraced || _tracerProcess.expired() || !_dtapeTask || dtape_task_sigexc_enabled(_dtapeTask)) {
+			return ClassicStop::None;
+		}
+		if (_classicStopped) {
+			return ClassicStop::Busy;
+		}
+		task = _dtapeTask;
+	}
+
+	// suspended before the stop is published: a tracer that resumes as soon as it can must find the suspension
+	dtape_task_classic_suspend(task);
+
+	std::unique_lock lock(_rwlock);
+	auto tracer = _tracerProcess.lock();
+	if (!_classicTraced || !tracer || _classicStopped) {
+		// detached meanwhile, or another thread was first
+		auto result = (_classicTraced && tracer) ? ClassicStop::Busy : ClassicStop::None;
+		lock.unlock();
+		dtape_task_classic_unsuspend(task);
+		return result;
+	}
+	_classicStopped = true;
+	_classicResumeSignal = 0;
+	dtape_task_classic_report(task, bsdSignal);
+	// a tracer that is the parent may block in the Linux wait4(2), which only learns of Linux stops. sent under the
+	// lock, so that it comes before the SIGCONT of the resume
+	if (tracer == parent) {
+		::kill(id(), SIGSTOP);
+	}
+	lock.unlock();
+	::kill(tracer->id(), SIGCHLD);
+	return ClassicStop::Stopped;
+};
+
+int DarlingServer::Process::classicResumeSignal() const {
+	std::shared_lock lock(_rwlock);
+	return _classicResumeSignal;
+};
+
+int DarlingServer::Process::resumeClassicStop(int bsdSignal, bool detach) {
+	bool stoppedInLinux = parentProcess() == tracerProcess();
+	std::unique_lock lock(_rwlock);
+
+	if (!_classicStopped || !_dtapeTask) {
+		return EBUSY;
+	}
+
+	// before the stop ends: the SIGCONT must not undo the SIGSTOP of the next stop
+	if (stoppedInLinux) {
+		// marked as the debugger's resume, which the target's handler does not report as a signal
+		siginfo_t info = {};
+		info.si_signo = SIGCONT;
+		info.si_code = -100 /* SIGEXC_SI_RESUME */;
+		syscall(SYS_rt_sigqueueinfo, id(), SIGCONT, &info);
+	}
+	_classicStopped = false;
+	_classicResumeSignal = bsdSignal;
+	if (detach) {
+		_classicTraced = false;
+		_tracerProcess.reset();
+	}
+	auto task = _dtapeTask;
+	dtape_task_classic_clear_report(task);
+	lock.unlock();
+	dtape_task_classic_unsuspend(task);
+	return 0;
+};
+
 bool DarlingServer::Process::clearTracerProcess(std::shared_ptr<Process> tracerProcess) {
 	std::unique_lock lock(_rwlock);
 	auto current = _tracerProcess.lock();
@@ -1893,6 +1979,18 @@ void DarlingServer::Process::notifyDead() {
 
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();
+
+	// the processes this one traced the classic way die with it
+	for (auto& process: processRegistry().copyEntries()) {
+		bool mine = false;
+		{
+			std::shared_lock lock(process->_rwlock);
+			mine = process->_classicTraced && !process->_tracerProcess.owner_before(weak_from_this()) && !weak_from_this().owner_before(process->_tracerProcess);
+		}
+		if (mine) {
+			::kill(process->id(), SIGKILL);
+		}
+	}
 
 	// a dead process holds no IOSurfaces
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
