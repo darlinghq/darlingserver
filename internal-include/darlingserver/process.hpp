@@ -389,11 +389,16 @@ namespace DarlingServer {
 
 		void setClassicTraced();
 		bool classicTraced() const;
-		/**
-		 * If the process is classically traced, holds its task for the signal about to be delivered and tells the
-		 * tracer. Returns whether it did; the caller then waits while suspended and takes classicResumeSignal().
-		 */
-		bool beginClassicStop(int bsdSignal);
+		enum class ClassicStop {
+			/** The process isn't traced the classic way: the signal is taken as usual. */
+			None,
+			/** The process is held for this signal: wait, then take classicResumeSignal(). */
+			Stopped,
+			/** The process is held for another thread's signal: wait, then try again. */
+			Busy,
+		};
+		/** Holds the process for its tracer because the calling thread is about to take `bsdSignal`. */
+		ClassicStop beginClassicStop(int bsdSignal);
 		int classicResumeSignal() const;
 		/** Returns 0, or EBUSY if the process is not stopped. */
 		int resumeClassicStop(int bsdSignal, bool detach);

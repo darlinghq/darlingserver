@@ -1510,30 +1510,45 @@ bool DarlingServer::Process::classicTraced() const {
 	return _classicTraced && !_tracerProcess.expired();
 };
 
-bool DarlingServer::Process::beginClassicStop(int bsdSignal) {
-	std::shared_ptr<Process> tracer;
+DarlingServer::Process::ClassicStop DarlingServer::Process::beginClassicStop(int bsdSignal) {
+	auto parent = parentProcess();
+	dtape_task_t* task;
 
 	{
-		std::unique_lock lock(_rwlock);
-		tracer = _tracerProcess.lock();
+		std::shared_lock lock(_rwlock);
 		// a process under a debugger that takes its signals as exceptions is not stopped here
-		if (!_classicTraced || !tracer || !_dtapeTask || dtape_task_sigexc_enabled(_dtapeTask)) {
-			return false;
+		if (!_classicTraced || _tracerProcess.expired() || !_dtapeTask || dtape_task_sigexc_enabled(_dtapeTask)) {
+			return ClassicStop::None;
 		}
 		if (_classicStopped) {
-			return false;
+			return ClassicStop::Busy;
 		}
-		_classicStopped = true;
-		_classicResumeSignal = 0;
+		task = _dtapeTask;
 	}
-	dtape_task_classic_stop(_dtapeTask, bsdSignal);
 
-	// a tracer that is the parent may block in the Linux wait4(2), which only learns of Linux stops
-	if (tracer == parentProcess()) {
+	// suspended before the stop is published: a tracer that resumes as soon as it can must find the suspension
+	dtape_task_classic_suspend(task);
+
+	std::unique_lock lock(_rwlock);
+	auto tracer = _tracerProcess.lock();
+	if (!_classicTraced || !tracer || _classicStopped) {
+		// detached meanwhile, or another thread was first
+		auto result = (_classicTraced && tracer) ? ClassicStop::Busy : ClassicStop::None;
+		lock.unlock();
+		dtape_task_classic_unsuspend(task);
+		return result;
+	}
+	_classicStopped = true;
+	_classicResumeSignal = 0;
+	dtape_task_classic_report(task, bsdSignal);
+	// a tracer that is the parent may block in the Linux wait4(2), which only learns of Linux stops. sent under the
+	// lock, so that it comes before the SIGCONT of the resume
+	if (tracer == parent) {
 		::kill(id(), SIGSTOP);
 	}
+	lock.unlock();
 	::kill(tracer->id(), SIGCHLD);
-	return true;
+	return ClassicStop::Stopped;
 };
 
 int DarlingServer::Process::classicResumeSignal() const {
@@ -1549,15 +1564,7 @@ int DarlingServer::Process::resumeClassicStop(int bsdSignal, bool detach) {
 		return EBUSY;
 	}
 
-	_classicStopped = false;
-	_classicResumeSignal = bsdSignal;
-	if (detach) {
-		_classicTraced = false;
-		_tracerProcess.reset();
-	}
-	auto task = _dtapeTask;
-	lock.unlock();
-	dtape_task_classic_resume(task);
+	// before the stop ends: the SIGCONT must not undo the SIGSTOP of the next stop
 	if (stoppedInLinux) {
 		// marked as the debugger's resume, which the target's handler does not report as a signal
 		siginfo_t info = {};
@@ -1565,6 +1572,16 @@ int DarlingServer::Process::resumeClassicStop(int bsdSignal, bool detach) {
 		info.si_code = -100 /* SIGEXC_SI_RESUME */;
 		syscall(SYS_rt_sigqueueinfo, id(), SIGCONT, &info);
 	}
+	_classicStopped = false;
+	_classicResumeSignal = bsdSignal;
+	if (detach) {
+		_classicTraced = false;
+		_tracerProcess.reset();
+	}
+	auto task = _dtapeTask;
+	dtape_task_classic_clear_report(task);
+	lock.unlock();
+	dtape_task_classic_unsuspend(task);
 	return 0;
 };
 
