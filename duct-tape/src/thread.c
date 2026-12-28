@@ -203,6 +203,12 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 
 	thread->xnu_thread.turnstile = turnstile_alloc();
 
+	// a task's hold is one hold on each of its threads (task_hold_locked()), so a thread that joins a suspended task
+	// takes it, too. the signal waits: a new thread blocks all signals until it has checked in
+	if (task->xnu_task.suspend_count > 0) {
+		thread_hold(&thread->xnu_thread);
+	}
+
 	task_unlock(&task->xnu_task);
 
 	thread->xnu_thread.thread_id = nsid;
