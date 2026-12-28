@@ -386,6 +386,13 @@ namespace DarlingServer {
 
 		std::shared_ptr<Process> tracerProcess() const;
 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
+		/**
+		 * `reaper` has waited for its child `nsid`, which is gone now. If another process traces the child, its wait
+		 * status is kept for that one.
+		 */
+		static void noteTraceeStatus(NSID nsid, const std::shared_ptr<Process>& reaper, int status);
+		/** The status noted for the process `nsid`, once, if `tracer` traced it. */
+		static std::optional<int> takeTraceeStatus(NSID nsid, const std::shared_ptr<Process>& tracer);
 
 		void setClassicTraced();
 		bool classicTraced() const;
