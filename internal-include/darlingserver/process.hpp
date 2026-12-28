@@ -386,6 +386,10 @@ namespace DarlingServer {
 		 * Forgets the tracer, but only if it is `tracerProcess`. Returns whether the process has no tracer afterwards.
 		 */
 		bool clearTracerProcess(std::shared_ptr<Process> tracerProcess);
+		/**
+		 * Whether signals sent to the process are reported to a debugger as exceptions.
+		 */
+		bool signalsReported() const;
 
 		/**
 		 * The process's (guest) user ID, as the process itself set it.

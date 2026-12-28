@@ -1314,6 +1314,14 @@ calls = [
 		('event', 'int32_t'),
 		('pending', 'bool'),
 	]),
+
+	# For kill(): whether the signals sent to the process `target`, or to any process if it is 0, are reported to a
+	# debugger as exceptions (PT_ATTACHEXC, PT_SIGEXC). Appended so existing call numbers stay stable.
+	('signals_reported', [
+		('target', 'int32_t'),
+	], [
+		('reported', 'bool'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
