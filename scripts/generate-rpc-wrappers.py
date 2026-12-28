@@ -1358,6 +1358,30 @@ calls = [
 		('known', 'bool'),
 		('wait_status', 'int32_t'),
 	]),
+
+	# pthread_setname_np(): the name of the calling thread, at most 63 bytes without the NUL. Appended so existing call
+	# numbers stay stable.
+	('set_thread_name', [
+		('name', 'const char*', 'uint64_t'),
+		('name_length', 'uint64_t'),
+	], []),
+
+	# proc_pidinfo() with PROC_PIDTHREADINFO (`thread` is the thread's handle) or PROC_PIDTHREADID64INFO (its ID). The
+	# name goes to `name`, which has room for 64 bytes.
+	('proc_thread_info', [
+		('pid', 'int32_t'),
+		('thread', 'uint64_t'),
+		('by_id', 'bool'),
+		('name', 'char*', 'uint64_t'),
+	], [
+		('user_time', 'uint64_t'),
+		('system_time', 'uint64_t'),
+		('policy', 'int32_t'),
+		('run_state', 'int32_t'),
+		('current_priority', 'int32_t'),
+		('priority', 'int32_t'),
+		('max_priority', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

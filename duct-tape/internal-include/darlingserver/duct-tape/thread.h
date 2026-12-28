@@ -104,6 +104,7 @@ struct dtape_thread {
 	void* context;
 	dtape_mutex_link_t mutex_link;
 	const char* name;
+	char user_name[MAXTHREADNAMESIZE]; // set by pthread_setname_np()
 	uintptr_t pthread_handle;
 	uintptr_t dispatch_qaddr;
 	struct kevent_ctx_s kevent_ctx;

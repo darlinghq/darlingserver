@@ -153,6 +153,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->sq_local_wait = false;
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;
+	thread->user_name[0] = '\0';
 	thread->waiting_suspended = false;
 	thread->debug_state_set = false;
 	memset(thread->debug_state, 0, sizeof(thread->debug_state));
@@ -304,6 +305,36 @@ void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, 
 	thread->pthread_handle = pthread_handle;
 	thread->dispatch_qaddr = dispatch_qaddr;
 	thread_unlock(&thread->xnu_thread);
+};
+
+void dtape_thread_set_user_name(dtape_thread_t* thread, const char* name) {
+	thread_lock(&thread->xnu_thread);
+	strlcpy(thread->user_name, name, sizeof(thread->user_name));
+	thread_unlock(&thread->xnu_thread);
+};
+
+bool dtape_thread_user_info(dtape_thread_t* thread, uint64_t key, bool by_id, dtape_thread_user_info_t* out) {
+	thread_extended_info_data_t info;
+	mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+
+	thread_lock(&thread->xnu_thread);
+	bool matches = key == (by_id ? thread->xnu_thread.thread_id : thread->pthread_handle);
+	thread_unlock(&thread->xnu_thread);
+
+	if (!matches || thread_info(&thread->xnu_thread, THREAD_EXTENDED_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS) {
+		return false;
+	}
+
+	out->user_time = info.pth_user_time;
+	out->system_time = info.pth_system_time;
+	out->policy = info.pth_policy;
+	out->run_state = info.pth_run_state;
+	out->current_priority = info.pth_curpri;
+	out->priority = info.pth_priority;
+	out->max_priority = info.pth_maxpriority;
+	_Static_assert(sizeof(out->name) == sizeof(info.pth_name), "one length of a thread's name");
+	memcpy(out->name, info.pth_name, sizeof(out->name));
+	return true;
 };
 
 dtape_thread_t* dtape_thread_for_port(uint32_t thread_port) {
@@ -2577,11 +2608,10 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 
 			// the CPU time of the thread as Linux counts it
 			{
-				char name[MAXTHREADNAMESIZE];
 				uint64_t user_ns;
 				uint64_t system_ns;
 
-				if (dtape_hooks->thread_get_stats(thread->context, name, sizeof(name), &user_ns, &system_ns)) {
+				if (dtape_hooks->thread_get_stats(thread->context, &user_ns, &system_ns)) {
 					info->user_time.seconds = user_ns / NSEC_PER_SEC;
 					info->user_time.microseconds = (user_ns % NSEC_PER_SEC) / NSEC_PER_USEC;
 					info->system_time.seconds = system_ns / NSEC_PER_SEC;
@@ -2641,8 +2671,8 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 
 			memset(info, 0, sizeof(*info));
 
-			// the name and CPU times of the thread come from Linux; the thread's state is derived the same way as for THREAD_BASIC_INFO
-			if (!dtape_hooks->thread_get_stats(thread->context, info->pth_name, sizeof(info->pth_name), &user_ns, &system_ns)) {
+			// the CPU times of the thread come from Linux; the thread's state is derived the same way as for THREAD_BASIC_INFO
+			if (!dtape_hooks->thread_get_stats(thread->context, &user_ns, &system_ns)) {
 				// the thread has already exited
 				return KERN_TERMINATED;
 			}
@@ -2653,6 +2683,12 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			if (kr != KERN_SUCCESS) {
 				return kr;
 			}
+
+			// empty until the thread names itself, also for a main thread. Linux's own thread name would be that of the
+			// program that loads the Mach-O file, and cuts names to 15 characters
+			thread_lock(xthread);
+			strlcpy(info->pth_name, thread->user_name, sizeof(info->pth_name));
+			thread_unlock(xthread);
 
 			info->pth_user_time = user_ns;
 			info->pth_system_time = system_ns;
@@ -2886,8 +2922,7 @@ void bank_swap_thread_bank_ledger(thread_t thread, ledger_t new_ledger) {
 
 	dtape_thread_t* dtape_thread = dtape_thread_for_xnu_thread(thread);
 	uint64_t user_ns, system_ns;
-	char name[1];
-	bool sampled = dtape_hooks->thread_get_stats(dtape_thread->context, name, sizeof(name), &user_ns, &system_ns);
+	bool sampled = dtape_hooks->thread_get_stats(dtape_thread->context, &user_ns, &system_ns);
 	uint64_t elapsed = sampled ? user_ns + system_ns : 0;
 
 	thread_lock(thread);

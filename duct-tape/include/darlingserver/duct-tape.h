@@ -124,6 +124,21 @@ void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
 void dtape_thread_entering(dtape_thread_t* thread);
 void dtape_thread_exiting(dtape_thread_t* thread);
 void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, uintptr_t dispatch_qaddr);
+/** Sets the name that the thread gave itself. @p name is at most 63 characters long. */
+void dtape_thread_set_user_name(dtape_thread_t* thread, const char* name);
+
+typedef struct dtape_thread_user_info {
+	uint64_t user_time, system_time; // in nanoseconds
+	int policy, run_state, current_priority, priority, max_priority;
+	char name[64];
+} dtape_thread_user_info_t;
+
+/**
+ * What proc_pidinfo() reports of the thread.
+ *
+ * @returns `false` if @p key is not the ID (@p by_id) or the handle of the thread, or if the thread has exited.
+ */
+bool dtape_thread_user_info(dtape_thread_t* thread, uint64_t key, bool by_id, dtape_thread_user_info_t* out);
 /**
  * Returns the thread corresponding to the given thread port.
  *
