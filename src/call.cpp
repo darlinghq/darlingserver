@@ -3300,7 +3300,7 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 			trustAnswers.emplace_back(hash, answer);
 			return answer;
 		};
-		auto sharedCache = CodeSigning::verifySharedCache(call->_body.image, call->_body.image_offset);
+		auto sharedCache = CodeSigning::verifySharedCache(call->_body.image, call->_body.image_offset, checks);
 		*inSharedCache = sharedCache.has_value();
 		*library = sharedCache ? std::move(*sharedCache) :
 			CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, checks, trusted);
@@ -3354,18 +3354,21 @@ void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
 
 void DarlingServer::Call::CsVerifyDyldCache::processCall() {
 	auto thread = _thread.lock();
-	if (!thread || !thread->process()) {
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
 		_sendReply(-ESRCH);
 		return;
 	}
+	auto checks = CodeSigning::checksForPolicy(process->codeSigningState().code_signing_policy);
+	process.reset();
 
 	// Keep the request and its file descriptor alive if the guest thread
 	// exits while the blocking worker is still reading the cache.
 	auto call = std::static_pointer_cast<CsVerifyDyldCache>(thread->activeCall());
 	thread.reset();
 	auto result = std::make_shared<int>(-EIO);
-	Thread::runBlocking([call = std::move(call), result] {
-		*result = CodeSigning::verifyDyldCache(call->_body.file, call->_body.signature_offset, call->_body.signature_size);
+	Thread::runBlocking([call = std::move(call), result, checks] {
+		*result = CodeSigning::verifyDyldCache(call->_body.file, call->_body.signature_offset, call->_body.signature_size, checks);
 	});
 	_sendReply(*result);
 }
