@@ -2177,6 +2177,53 @@ void DarlingServer::Call::S2CPerform::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::SetThreadName::processCall() {
+	int code = 0;
+	char name[64] = {};
+
+	if (auto thread = _thread.lock()) {
+		auto process = thread->process();
+		if (!process) {
+			code = -ESRCH;
+		} else if (_body.name_length >= sizeof(name)) {
+			code = -ENAMETOOLONG;
+		} else if (_body.name_length > 0 && !process->readMemory((uintptr_t)_body.name, name, _body.name_length, &code)) {
+			code = -code;
+		} else {
+			dtape_thread_set_user_name(thread->_dtapeThread, name);
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+}
+
+void DarlingServer::Call::ProcThreadInfo::processCall() {
+	int code = -ESRCH;
+	dtape_thread_user_info_t info = {};
+
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (process && target) {
+		for (const auto& candidate : (*target)->threads()) {
+			std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)> dtapeThread(
+				candidate->retainDuctTapeThread(), dtape_thread_release);
+			if (dtapeThread && dtape_thread_user_info(dtapeThread.get(), _body.thread, _body.by_id, &info)) {
+				code = 0;
+				break;
+			}
+		}
+		if (code == 0 && !process->writeMemory((uintptr_t)_body.name, info.name, sizeof(info.name), &code)) {
+			code = -code;
+		}
+	}
+
+	_sendReply(code, info.user_time, info.system_time, info.policy, info.run_state, info.current_priority, info.priority,
+		info.max_priority);
+}
+
 void DarlingServer::Call::SetExecutablePath::processCall() {
 	int code = 0;
 

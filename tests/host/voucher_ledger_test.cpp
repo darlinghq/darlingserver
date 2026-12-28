@@ -35,7 +35,7 @@ static uint64_t cpuTime = 0;
 static bool billedDead = false;
 static struct { int cpu_time; } bank_ledgers;
 
-static bool threadStats(void*, char*, size_t, uint64_t* user, uint64_t* system) {
+static bool threadStats(void*, uint64_t* user, uint64_t* system) {
 	*user = cpuTime;
 	*system = 0;
 	return true;
