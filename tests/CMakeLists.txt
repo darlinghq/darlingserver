@@ -350,7 +350,10 @@ set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
 dserver_host_test(voucher_ledger SOURCES ${host}/voucher_ledger_test.cpp ${gen}/voucher_ledger.inc)
 target_include_directories(dserver_voucher_ledger_test PRIVATE ${gen})
 
+# two tests include it: without a target of its own, a parallel make runs its rule for both at the same time
+add_custom_target(dserver_monitor_registration_inc DEPENDS ${gen}/monitor_registration.inc)
 dserver_host_test(monitor_registration SOURCES ${host}/monitor_registration_test.cpp ${gen}/monitor_registration.inc ${root}/src/utility.cpp)
+add_dependencies(dserver_monitor_registration_test dserver_monitor_registration_inc)
 target_compile_definitions(dserver_monitor_registration_test PRIVATE MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc")
 if (DSERVER_ASAN OR DSERVER_UBSAN)
 	target_compile_options(dserver_monitor_registration_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-sanitize-recover=undefined)
@@ -375,6 +378,7 @@ target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)
 # a kqchan's outbox is retried on a timer after ENOBUFS or ENOMEM
 dserver_host_test(kqchan_send_stall SOURCES ${host}/kqchan_send_stall_test.cpp ${gen}/monitor_registration.inc ${gen}/kqchan_send.inc
 	${root}/src/message.cpp ${root}/src/utility.cpp ${host}/log_stub.cpp)
+add_dependencies(dserver_kqchan_send_stall_test dserver_monitor_registration_inc)
 target_include_directories(dserver_kqchan_send_stall_test BEFORE PRIVATE ${host}/kqchan-stubs)
 target_compile_definitions(dserver_kqchan_send_stall_test PRIVATE
 	MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc"
