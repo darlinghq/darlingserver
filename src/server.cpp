@@ -1118,8 +1118,15 @@ void DarlingServer::Server::monitorInitProcess(pid_t pid, int launcherPipe) {
 
 	addMonitor(std::make_shared<Monitor>(std::make_shared<FD>(pidfd), Monitor::Event::Readable, false, false, [pid, launcherPipe](std::shared_ptr<Monitor>, Monitor::Event) {
 		int status;
-		if (waitpid(pid, &status, WNOHANG) != pid) {
+		const pid_t waited = waitpid(pid, &status, WNOHANG);
+		if (waited == 0) {
 			return;
+		}
+
+		if (waited != pid) {
+			// reaped by the ptrace attach to launchd's main thread (Thread::Thread()), which waits for the same pid
+			serverLog.error() << "launchd exited; stopping" << serverLog.endLog;
+			_exit(1);
 		}
 
 		if (WIFSIGNALED(status)) {
