@@ -1150,6 +1150,24 @@ void DarlingServer::Call::PtraceResume::processCall() {
 	_sendReply(code, classic);
 };
 
+void DarlingServer::Call::ChildReaped::processCall() {
+	if (auto thread = _thread.lock()) {
+		Process::noteTraceeStatus(_body.pid, thread->process(), _body.wait_status);
+	}
+
+	_sendReply(0);
+};
+
+void DarlingServer::Call::TakeTraceeStatus::processCall() {
+	std::optional<int> status;
+
+	if (auto thread = _thread.lock()) {
+		status = Process::takeTraceeStatus(_body.target, thread->process());
+	}
+
+	_sendReply(0, status.has_value(), status.value_or(0));
+};
+
 void DarlingServer::Call::SignalsReported::processCall() {
 	bool reported = false;
 

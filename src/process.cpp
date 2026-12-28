@@ -1491,12 +1491,52 @@ std::shared_ptr<DarlingServer::Process> DarlingServer::Process::tracerProcess() 
 	return _tracerProcess.lock();
 };
 
+// The traced processes with the wait status of those that are gone, by NSID. Not kept in the Process: its parent may
+// reap it, and report the status, after the Process has been retired.
+struct TraceeStatus {
+	std::weak_ptr<DarlingServer::Process> tracer;
+	std::optional<int> status;
+};
+static std::mutex traceeStatusLock;
+static std::unordered_map<DarlingServer::Process::NSID, TraceeStatus> traceeStatuses;
+
+void DarlingServer::Process::noteTraceeStatus(NSID nsid, const std::shared_ptr<Process>& reaper, int status) {
+	std::unique_lock lock(traceeStatusLock);
+	auto entry = traceeStatuses.find(nsid);
+	if (entry == traceeStatuses.end()) {
+		return;
+	}
+	auto tracer = entry->second.tracer.lock();
+	if (!tracer || tracer == reaper) {
+		traceeStatuses.erase(entry);
+	} else if (!entry->second.status) {
+		entry->second.status = status;
+	}
+};
+
+std::optional<int> DarlingServer::Process::takeTraceeStatus(NSID nsid, const std::shared_ptr<Process>& tracer) {
+	std::unique_lock lock(traceeStatusLock);
+	auto entry = traceeStatuses.find(nsid);
+	if (entry == traceeStatuses.end() || !entry->second.status || !tracer || entry->second.tracer.lock() != tracer) {
+		return std::nullopt;
+	}
+	auto status = entry->second.status;
+	traceeStatuses.erase(entry);
+	return status;
+};
+
 bool DarlingServer::Process::setTracerProcess(std::shared_ptr<Process> tracerProcess) {
 	std::unique_lock lock(_rwlock);
 	if (!_tracerProcess.expired()) {
 		return false;
 	}
 	_tracerProcess = tracerProcess;
+
+	std::unique_lock statusLock(traceeStatusLock);
+	for (auto entry = traceeStatuses.begin(); entry != traceeStatuses.end();) {
+		entry = entry->second.tracer.expired() ? traceeStatuses.erase(entry) : std::next(entry);
+	}
+	traceeStatuses.insert_or_assign(_nspid, TraceeStatus { tracerProcess, std::nullopt });
 	return true;
 };
 
@@ -1592,6 +1632,9 @@ bool DarlingServer::Process::clearTracerProcess(std::shared_ptr<Process> tracerP
 		return false;
 	}
 	_tracerProcess.reset();
+
+	std::unique_lock statusLock(traceeStatusLock);
+	traceeStatuses.erase(_nspid);
 	return true;
 };
 

@@ -1341,6 +1341,23 @@ calls = [
 	], [
 		('classic', 'bool'),
 	]),
+
+	# For wait4() and waitid(): the caller has reaped its child `pid`, which ended with the BSD wait status `wait_status`.
+	# Recorded if another process traces the child: nobody can learn the status from Linux any more. Appended so
+	# existing call numbers stay stable.
+	('child_reaped', [
+		('pid', 'int32_t'),
+		('wait_status', 'int32_t'),
+	], []),
+
+	# For the wait4() of a tracer: the BSD wait status that the parent of `target` reported (child_reaped). `known` is
+	# false if there is none (yet) or the caller did not trace the target. Reports each status once.
+	('take_tracee_status', [
+		('target', 'int32_t'),
+	], [
+		('known', 'bool'),
+		('wait_status', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
