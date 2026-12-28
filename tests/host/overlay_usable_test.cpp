@@ -1,6 +1,6 @@
 // Copyright (C) 2026 Lubos Dolezel
 //
-// Runs overlayIsUsable() and mountOverlayfs() of src/darlingserver.cpp, cut out by
+// Runs overlayIsUsable(), mountOverlayfs() and showImageDirectoriesInPrefix() of src/darlingserver.cpp, cut out by
 // tests/host/extract-static.sh into the file named by OVERLAY_USABLE_INC, with errors injected into the
 // calls they make, and on real overlays mounted in a new user namespace (skipped where that is not allowed).
 #include <cerrno>
@@ -21,6 +21,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
 
 static int statvfsError, openError;
@@ -235,6 +236,53 @@ static int rootlessCase(const std::string& dir) {
 	return WEXITSTATUS(status);
 }
 
+// In a new user namespace: a folder deleted and created again through the rootless overlay is opaque;
+// showImageDirectoriesInPrefix() makes the files of a newer image show in it. Exits 2 where such an overlay
+// cannot be had.
+static int opaqueCase(const std::string& dir) {
+	for (const char* sub: { "/lower/Panes/Later", "/upper", "/work", "/work2", "/probe/upper", "/probe/work", "/probe/merged" })
+		fs::create_directories(dir + sub);
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		std::string probe = "lowerdir=" + dir + "/lower,upperdir=" + dir + "/probe/upper,workdir=" + dir + "/probe/work,userxattr";
+		if (!enterNamespace() || setxattr((dir + "/probe/upper").c_str(), "user.probe", "", 0, 0) != 0
+			|| mount("overlay", (dir + "/probe/merged").c_str(), "overlay", 0, probe.c_str()) != 0)
+			_exit(2);
+		fails = 0; // the exit status reports this child's checks only
+		realMounts = true;
+		runMode = DarlingServer::RunMode::Mode::Rootless;
+		setupPath = dir + "/setup";
+		const std::string merged = setupPath + "/merged";
+		int upper = open((dir + "/upper").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		int work = open((dir + "/work").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		int work2 = open((dir + "/work2").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		int mounted = mountOverlayfs(upper, work);
+		if (mounted < 0)
+			_exit(1);
+		// overlayfs marks a folder opaque that is made where a folder of the lower layer was deleted
+		fs::remove(merged + "/Panes/Later");
+		fs::create_directory(merged + "/Panes/Later");
+		close(mounted);
+		if (umount(merged.c_str()) != 0)
+			_exit(1);
+		CHECK(getxattr((dir + "/upper/Panes/Later").c_str(), "user.overlay.opaque", nullptr, 0) >= 0,
+			"the rootless overlay marks a re-created folder in user.*");
+
+		std::ofstream(dir + "/lower/Panes/Later/file").put('x'); // a newer image has a file there
+		showImageDirectoriesInPrefix(upper);
+		if (mountOverlayfs(upper, work2) < 0)
+			_exit(1);
+		CHECK(fs::exists(merged + "/Panes/Later/file"), "the image's files show in the folder again");
+		std::fflush(stdout);
+		_exit(fails ? 1 : 0);
+	}
+	int status = 0;
+	if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+		return -1;
+	return WEXITSTATUS(status);
+}
+
 // overlayfs leaves directories without permissions behind
 static void allowRemoval(const std::string& path) {
 	chmod((path + "/work/work").c_str(), 0700);
@@ -286,6 +334,14 @@ int main(int argc, char** argv) {
 		CHECK(rootless == 0, "folders on a real rootless overlay");
 	allowRemoval(root + "/rootless");
 	allowRemoval(root + "/rootless/probe");
+	int opaque = opaqueCase(root + "/opaque");
+	if (opaque == 2)
+		std::printf("SKIP rootless opaque folders: no overlay with user xattrs in a new user namespace\n");
+	else
+		CHECK(opaque == 0, "opaque folders on a real rootless overlay");
+	for (const char* sub: { "", "/probe" })
+		allowRemoval(root + "/opaque" + sub);
+	chmod((root + "/opaque/work2/work").c_str(), 0700);
 
 	return fails ? 1 : 0;
 }

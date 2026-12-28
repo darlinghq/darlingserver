@@ -147,7 +147,7 @@ add_custom_command(
 	OUTPUT ${gen}/overlay_usable.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/overlay_usable.inc
-		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable mountOverlayfs
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable mountOverlayfs showImageDirectoriesInPrefix
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -321,7 +321,7 @@ add_dependencies(dserver_prefix_preinit_walk_test dserver_prefix_preinit_inc)
 dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp ${gen}/launchd_handshake.inc)
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
 
-dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc)
+dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc ${root}/src/prefix-setup.cpp)
 target_compile_definitions(dserver_overlay_usable_test PRIVATE OVERLAY_USABLE_INC="${gen}/overlay_usable.inc")
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")

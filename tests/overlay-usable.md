@@ -20,6 +20,10 @@ inside a folder of the lower layer can be renamed and that a deleted folder of t
 created again. The real overlay needs user xattrs on the temporary directory's filesystem (`TMPDIR`)
 and prints `SKIP` without them.
 
+Last, on a real rootless overlay, a folder of the lower layer that is deleted and created again is marked
+opaque in `user.*`; `showImageDirectoriesInPrefix()` removes the mark, so that the files a newer lower layer
+has there show.
+
 Known limits of `userxattr`, which only the Rootless mode uses:
 
 - A local upper filesystem without user xattrs mounts without an error, and folders still cannot be renamed
