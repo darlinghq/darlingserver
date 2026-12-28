@@ -1581,8 +1581,9 @@ int main(int argc, char** argv) {
 	regain_privileges();
 
 	// Tell the parent we're ready
+	// The pipe stays open: if launchd exits, its status goes to the launcher through it (monitorInitProcess()).
 	write(pipefd, ".", 1);
-	close(pipefd);
+	fcntl(pipefd, F_SETFD, FD_CLOEXEC);
 
 	setsid();
 
@@ -1739,6 +1740,8 @@ int main(int argc, char** argv) {
 	// tell the child to go ahead; the socket has been created
 	sendReadyByte(childWaitFDs[1]);
 	close(childWaitFDs[1]);
+
+	server->monitorInitProcess(launchdGlobalPID, pipefd);
 
 	// start the main loop
 	server->start();
