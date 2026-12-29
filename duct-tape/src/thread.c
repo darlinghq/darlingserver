@@ -20,8 +20,10 @@
 #include <mach/thread_act.h>
 #if defined(__aarch64__)
 #include <mach/arm/thread_status.h>
-#include <mach/arm/exception.h>
 #endif
+// the codes of an exception are those of the task's architecture, not the host's
+#include <mach/arm/exception.h>
+#include <mach/i386/exception.h>
 #include <sys/systm.h>
 #include <sys/ux_exception.h>
 
@@ -49,6 +51,7 @@
 
 #define LINUX_SI_USER 0
 #define LINUX_SI_KERNEL 0x80
+#define LINUX_TRAP_BRKPT 1
 #define LINUX_TRAP_TRACE 2
 #define LINUX_TRAP_HWBKPT 4
 #define LINUX_TRAP_PERF 6
@@ -66,11 +69,18 @@
 // Mach ARM flavors from <mach/arm/thread_status.h>. The names in the
 // native headers are architecture-specific.
 enum {
+	DTAPE_ARM_THREAD_STATE = 1,
 	DTAPE_ARM_THREAD_STATE64 = 6,
+	DTAPE_ARM_DEBUG_STATE64 = 15,
 	DTAPE_ARM_NEON_STATE64 = 17,
 	DTAPE_ARM_THREAD_STATE64_COUNT = sizeof(dtape_arm64_thread_state_t) / sizeof(natural_t),
 	DTAPE_ARM_NEON_STATE64_COUNT = sizeof(dtape_arm64_float_state_t) / sizeof(natural_t),
+	DTAPE_ARM_DEBUG_STATE64_COUNT = sizeof(dtape_arm64_debug_state_t) / sizeof(natural_t),
 };
+
+// The software step bits of ARM_DEBUG_STATE64's mdscr_el1 and of a saved cpsr (PSTATE.SS)
+#define DTAPE_ARM_MDSCR_SS 1ull
+#define DTAPE_ARM_PSTATE_SS (1u << 21)
 
 // Mach ppc flavors from <mach/ppc/thread_status.h>.
 enum {
@@ -115,6 +125,9 @@ _Static_assert(DTAPE_ARM_THREAD_STATE64 == ARM_THREAD_STATE64, "Mach ARM64 threa
 _Static_assert(DTAPE_ARM_NEON_STATE64 == ARM_NEON_STATE64, "Mach ARM64 NEON state flavor");
 _Static_assert(DTAPE_ARM_THREAD_STATE64_COUNT == ARM_THREAD_STATE64_COUNT, "Mach ARM64 thread state count");
 _Static_assert(DTAPE_ARM_NEON_STATE64_COUNT == ARM_NEON_STATE64_COUNT, "Mach ARM64 NEON state count");
+_Static_assert(DTAPE_ARM_THREAD_STATE == ARM_THREAD_STATE, "Mach ARM unified thread state flavor");
+_Static_assert(DTAPE_ARM_DEBUG_STATE64 == ARM_DEBUG_STATE64, "Mach ARM64 debug state flavor");
+_Static_assert(DTAPE_ARM_DEBUG_STATE64_COUNT == ARM_DEBUG_STATE64_COUNT, "Mach ARM64 debug state count");
 #endif
 
 // stub
@@ -563,6 +576,9 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 			return -LINUX_EFAULT;
 		}
 
+		// no register of the program: a step that a signal came before (dtape_thread_save_state_to_user())
+		tstate.cpsr &= ~DTAPE_ARM_PSTATE_SS;
+
 		thread_t current = current_thread();
 		if (thread_set_state(current, DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_ARM_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
 			thread_set_state(current, DTAPE_ARM_NEON_STATE64, (thread_state_t) &fstate, DTAPE_ARM_NEON_STATE64_COUNT) != KERN_SUCCESS) {
@@ -659,6 +675,16 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 			return -LINUX_EINVAL;
 		}
 
+#if !__aarch64__
+		// the translation of an arm64 program runs one instruction of a thread that resumes with PSTATE.SS and then
+		// raises SIGTRAP (TRAP_TRACE)
+		thread_lock(&thread->xnu_thread);
+		if (thread->arm_debug_state.mdscr_el1 & DTAPE_ARM_MDSCR_SS) {
+			tstate.cpsr |= DTAPE_ARM_PSTATE_SS;
+		}
+		thread_unlock(&thread->xnu_thread);
+#endif
+
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
 			return -LINUX_EFAULT;
 		}
@@ -728,11 +754,9 @@ static kern_return_t dtape_thread_arm_hw_breakpoints(dtape_thread_t* thread, con
 	}
 };
 
-#if __aarch64__
 // The ARM_DEBUG_STATE64 registers (ARM Architecture Reference Manual, "AArch64 Debug registers"; XNU osfmk/arm64/status.c,
 // machine_thread_set_state() and osfmk/arm/proc_reg.h)
 #define DTAPE_ARM_DEBUG_REGISTERS 16
-#define DTAPE_ARM_MDSCR_SS 1ull
 #define DTAPE_ARM_DBG_VR_ADDRESS_MASK64 0xFFFFFFFFFFFFFFFCull
 #define DTAPE_ARM_DBG_CR_ENABLE 1ull
 #define DTAPE_ARM_DBG_CR_MODE_CONTROL_USER (2ull << 1)
@@ -743,6 +767,7 @@ static kern_return_t dtape_thread_arm_hw_breakpoints(dtape_thread_t* thread, con
 #define DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK 0x1FE0ull
 #define DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK (3ull << 3)
 
+#if __aarch64__
 // the slot of a breakpoint register or a watchpoint register in dtape_hw_breakpoint_t arrays
 #define DTAPE_ARM_BREAKPOINT_SLOT(i) (i)
 #define DTAPE_ARM_WATCHPOINT_SLOT(i) (DTAPE_ARM_DEBUG_REGISTERS + (i))
@@ -752,7 +777,7 @@ _Static_assert(DTAPE_HW_BREAKPOINT_COUNT == 2 * DTAPE_ARM_DEBUG_REGISTERS, "a sl
 // What the host can arm of a state that XNU accepts. Hardware breakpoints are for A64 instructions (BAS 0b1111) and
 // the watched bytes of a watchpoint are one run of the bytes of a doubleword (DBGWVR is the doubleword's address),
 // which is what a perf breakpoint event expresses. Anything else fails loudly instead of being armed differently.
-static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* state, dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT]) {
+static kern_return_t dtape_arm_debug_state_to_slots(const dtape_arm64_debug_state_t* state, dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT]) {
 	memset(slots, 0, sizeof(*slots) * DTAPE_HW_BREAKPOINT_COUNT);
 
 	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
@@ -790,26 +815,27 @@ static kern_return_t dtape_arm_debug_state_to_slots(const arm_debug_state64_t* s
 	return KERN_SUCCESS;
 };
 
+#endif
+
 // XNU's machine_thread_set_state() for ARM_DEBUG_STATE64: validate, mask the registers and keep them with the thread
 // (a state with nothing enabled, SS included, is not kept: get then returns zeros). What is enabled is armed on the
 // host; when that fails, the previous state stays armed and kept. SS is armed when the thread returns to user code
 // (dtape_thread_sigexc_exit()).
-static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, const arm_debug_state64_t* state) {
-	arm_debug_state64_t masked;
-	arm_debug_state64_t previous;
-	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
+// On an x86 host only SS can be set: the translation of the arm64 program has no breakpoint or watchpoint registers.
+static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, const dtape_arm64_debug_state_t* state) {
+	dtape_arm64_debug_state_t masked;
+	bool registers = false;
 	bool enabled = false;
 
 	memset(&masked, 0, sizeof(masked));
 	masked.mdscr_el1 = state->mdscr_el1 & DTAPE_ARM_MDSCR_SS;
-	enabled = masked.mdscr_el1 != 0;
 	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
 		// no context ID breakpoints and no linked breakpoints or watchpoints
 		if ((state->bcr[i] & DTAPE_ARM_DBGBCR_TYPE_MASK) || (state->bcr[i] & DTAPE_ARM_DBG_CR_LINKED_MASK) || (state->wcr[i] & DTAPE_ARM_DBG_CR_LINKED_MASK)) {
 			return KERN_PROTECTION_FAILURE;
 		}
 		if ((state->bcr[i] | state->wcr[i]) & DTAPE_ARM_DBG_CR_ENABLE) {
-			enabled = true;
+			registers = true;
 		}
 
 		masked.bcr[i] = (state->bcr[i] & (DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK | DTAPE_ARM_DBG_CR_ENABLE)) | DTAPE_ARM_DBG_CR_MODE_CONTROL_USER;
@@ -818,10 +844,14 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 		masked.wvr[i] = state->wvr[i] & DTAPE_ARM_DBG_VR_ADDRESS_MASK64;
 	}
 
+	enabled = registers || masked.mdscr_el1 != 0;
 	if (!enabled) {
 		memset(&masked, 0, sizeof(masked));
 	}
 
+#if __aarch64__
+	dtape_arm64_debug_state_t previous;
+	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
 	kern_return_t kr = dtape_arm_debug_state_to_slots(&masked, slots);
 	if (kr != KERN_SUCCESS) {
 		return kr;
@@ -840,15 +870,26 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 		thread_unlock(&thread->xnu_thread);
 	}
 	return kr;
+#else
+	if (registers) {
+		return KERN_NOT_SUPPORTED;
+	}
+	thread_lock(&thread->xnu_thread);
+	thread->arm_debug_state = masked;
+	thread_unlock(&thread->xnu_thread);
+	return KERN_SUCCESS;
+#endif
 };
+
+#if __aarch64__
 
 // A hardware breakpoint or watchpoint of the thread triggered (the host reports the address of the slot, for a watchpoint
 // its first watched byte, not the exact address of the access): sets the codes of the Mach exception for it as XNU's
 // sleh.c handle_breakpoint() and handle_watchpoint() do. Returns false when no enabled register matches (e.g. the
 // debugger disarmed it after the host had queued the signal).
 static bool dtape_thread_arm_debug_hit_codes(dtape_thread_t* thread, uint64_t address, mach_exception_data_type_t* codes) {
-	arm_debug_state64_t snapshot;
-	const arm_debug_state64_t* state = &snapshot;
+	dtape_arm64_debug_state_t snapshot;
+	const dtape_arm64_debug_state_t* state = &snapshot;
 
 	thread_lock(&thread->xnu_thread);
 	snapshot = thread->arm_debug_state;
@@ -900,7 +941,7 @@ static bool dtape_thread_arm_step_hit(dtape_thread_t* thread, uint64_t address) 
 // Arms the debugger's breakpoints and watchpoints and, with_step, execute breakpoints on the step targets in breakpoint
 // registers the debugger leaves free.
 static kern_return_t dtape_thread_arm_debug_slots(dtape_thread_t* thread, bool with_step) {
-	arm_debug_state64_t snapshot;
+	dtape_arm64_debug_state_t snapshot;
 	uint64_t targets[2];
 	unsigned count;
 	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
@@ -1164,6 +1205,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 		goto out;
 	}
 
+	const bool arm = task->architecture == dserver_rpc_architecture_arm64;
 	int mach_exception = 0;
 	switch (linux_signal_number) {
 		// as in XNU's page fault handling, the code is the reason the access failed and the subcode its address;
@@ -1184,20 +1226,12 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 				codes[0] = KERN_MEMORY_ERROR;
 				codes[1] = signal_address;
 			} else {
-#if defined(__aarch64__)
-				codes[0] = EXC_ARM_DA_ALIGN;
-#else
-				codes[0] = EXC_I386_ALIGNFLT;
-#endif
+				codes[0] = arm ? EXC_ARM_DA_ALIGN : EXC_I386_ALIGNFLT;
 			}
 			break;
 		case LINUX_SIGILL:
 			mach_exception = EXC_BAD_INSTRUCTION;
-#if defined(__aarch64__)
-			codes[0] = EXC_ARM_UNDEFINED;
-#else
-			codes[0] = EXC_I386_INVOP;
-#endif
+			codes[0] = arm ? EXC_ARM_UNDEFINED : EXC_I386_INVOP;
 			break;
 		case LINUX_SIGFPE:
 			mach_exception = EXC_ARITHMETIC;
@@ -1205,9 +1239,24 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 			break;
 		case LINUX_SIGTRAP:
 			mach_exception = EXC_BREAKPOINT;
-#if defined(__aarch64__)
+			if (!arm) {
+				codes[0] = (code == LINUX_SI_KERNEL) ? EXC_I386_BPT : EXC_I386_SGL;
+#if __x86_64__ || __i386__
+				// a single step, or a hardware breakpoint (a perf event's or, from ptrace, the kernel's): the subcode
+				// stays 0 and dr6 says which, as macOS reports a watchpoint hit (EXC_I386_SGL, subcode 0)
+				if (code == LINUX_TRAP_TRACE || code == LINUX_TRAP_HWBKPT || code == LINUX_TRAP_PERF) {
+					debug_trap_set_dr6(thread, code, signal_address);
+				}
+#endif
+				break;
+			}
 			codes[0] = EXC_ARM_BREAKPOINT;
-
+			// a BRK has its address as the subcode; a debugger takes {1, 0} for a single step
+			if (code == LINUX_TRAP_BRKPT) {
+				codes[1] = signal_address;
+				break;
+			}
+#if __aarch64__
 			// a single step's breakpoint (codes {1, 0}), or a hardware breakpoint or watchpoint armed through
 			// ARM_DEBUG_STATE64; the host reports its address
 			if (code == LINUX_TRAP_PERF && dtape_thread_arm_step_hit(thread, signal_address)) {
@@ -1217,12 +1266,11 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 				goto out;
 			}
 #else
-			codes[0] = (code == LINUX_SI_KERNEL) ? EXC_I386_BPT : EXC_I386_SGL;
-
-			// a single step, or a hardware breakpoint (a perf event's or, from ptrace, the kernel's): the subcode
-			// stays 0 and dr6 says which, as macOS reports a watchpoint hit (EXC_I386_SGL, subcode 0)
-			if (code == LINUX_TRAP_TRACE || code == LINUX_TRAP_HWBKPT || code == LINUX_TRAP_PERF) {
-				debug_trap_set_dr6(thread, code, signal_address);
+			// the translation's step is done: SS clears (see dtape_thread_arm_step_hit())
+			if (code == LINUX_TRAP_TRACE) {
+				thread_lock(&thread->xnu_thread);
+				thread->arm_debug_state.mdscr_el1 &= ~DTAPE_ARM_MDSCR_SS;
+				thread_unlock(&thread->xnu_thread);
 			}
 #endif
 			break;
@@ -1962,8 +2010,7 @@ thread_set_state(
 				memcpy(&user_state->arm_float_state, s, sizeof(*s));
 				return KERN_SUCCESS;
 			}
-#if __aarch64__
-			case ARM_THREAD_STATE:
+			case DTAPE_ARM_THREAD_STATE:
 			{
 				// Unified thread state: auto-select 64-bit for ARM64 tasks
 				dtape_arm64_thread_state_t* s64 = (dtape_arm64_thread_state_t*) state;
@@ -1974,14 +2021,13 @@ thread_set_state(
 				user_state->has_thread_state = true;
 				return KERN_SUCCESS;
 			}
-			case ARM_DEBUG_STATE64:
+			case DTAPE_ARM_DEBUG_STATE64:
 			{
-				if (state_count != ARM_DEBUG_STATE64_COUNT)
+				if (state_count != DTAPE_ARM_DEBUG_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				return dtape_thread_set_arm_debug_state64(dthread, (const arm_debug_state64_t*) state);
+				return dtape_thread_set_arm_debug_state64(dthread, (const dtape_arm64_debug_state_t*) state);
 			}
-#endif
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}
@@ -2312,8 +2358,7 @@ thread_get_state_internal(
 
 				return KERN_SUCCESS;
 			}
-#if __aarch64__
-			case ARM_THREAD_STATE:
+			case DTAPE_ARM_THREAD_STATE:
 			{
 				// Unified thread state: return 64-bit for ARM64 tasks
 				dtape_arm64_thread_state_t* s = (dtape_arm64_thread_state_t*) state;
@@ -2325,18 +2370,17 @@ thread_get_state_internal(
 
 				return KERN_SUCCESS;
 			}
-			case ARM_DEBUG_STATE64:
+			case DTAPE_ARM_DEBUG_STATE64:
 			{
-				if (*state_count < ARM_DEBUG_STATE64_COUNT)
+				if (*state_count < DTAPE_ARM_DEBUG_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 				// all zero for a thread with nothing armed, as XNU returns for a thread with no DebugData
 				thread_lock(thread);
-				memcpy(state, &dthread->arm_debug_state, sizeof(arm_debug_state64_t));
+				memcpy(state, &dthread->arm_debug_state, sizeof(dtape_arm64_debug_state_t));
 				thread_unlock(thread);
-				*state_count = ARM_DEBUG_STATE64_COUNT;
+				*state_count = DTAPE_ARM_DEBUG_STATE64_COUNT;
 				return KERN_SUCCESS;
 			}
-#endif
 			default:
 				return KERN_INVALID_ARGUMENT;
 		}

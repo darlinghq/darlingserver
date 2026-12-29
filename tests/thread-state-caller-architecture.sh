@@ -64,6 +64,11 @@ if grep -q '^static kern_return_t dtape_thread_x86_state_set(' "$work/thread.c";
     } >"$work/real.inc"
 fi
 
+# The single step bits of a translated arm64 thread, where the revision has them.
+grep '^#define DTAPE_ARM_\(MDSCR\|PSTATE\)_SS ' "$work/thread.c" >"$work/step.inc" || true
+step=
+if grep -q DTAPE_ARM_PSTATE_SS "$work/step.inc"; then step=-DHAVE_ARM_STEP; fi
+
 cat >"$work/harness.c" <<'C'
 #include <stdbool.h>
 #include <stdint.h>
@@ -77,7 +82,7 @@ typedef struct { uint64_t r[21]; } x86_thread_state64_t;                     /* 
 typedef struct { unsigned char b[524]; } x86_float_state64_t;                /* 524 */
 typedef struct { uint32_t r[16]; } x86_thread_state32_t;                     /* 64 */
 typedef struct { unsigned char b[524]; } x86_float_state32_t;                /* 524 */
-typedef struct { uint64_t r[34]; } arm_thread_state64_t;                     /* 272 */
+typedef struct { uint64_t r[33]; uint32_t cpsr, flags; } arm_thread_state64_t; /* 272 */
 typedef struct { __uint128_t v[32]; uint32_t fpsr, fpcr; } arm_neon_state64_t; /* 528 */
 _Static_assert(sizeof(x86_thread_state64_t) == 168 && sizeof(arm_thread_state64_t) == 272, "sizes");
 _Static_assert(sizeof(x86_float_state64_t) == 524 && sizeof(arm_neon_state64_t) == 528, "sizes");
@@ -125,7 +130,10 @@ typedef int kern_return_t;
 typedef unsigned int mach_msg_type_number_t, *thread_state_t;
 typedef void *thread_t;
 typedef struct { dserver_rpc_architecture_t architecture; } dtape_task_t;
-typedef struct { int unused; } dtape_thread_t;
+typedef struct { int xnu_thread; struct { uint64_t mdscr_el1; } arm_debug_state; } dtape_thread_t;
+#define thread_lock(thread) ((void)(thread))
+#define thread_unlock(thread) ((void)(thread))
+#include STEP_INC
 
 static dtape_task_t the_task;
 static dtape_task_t *dtape_task_for_thread(dtape_thread_t *thread) { (void)thread; return &the_task; }
@@ -182,7 +190,7 @@ static unsigned char *buffer(size_t n, unsigned char fill) {
 static void begin(const char *name) { printf("CASE: %s\n", name); fflush(stdout); copies = 0; }
 
 static void round_trip(const char *name, dserver_rpc_architecture_t architecture, const size_t sizes[2]) {
-    dtape_thread_t thread;
+    dtape_thread_t thread = {0};
     unsigned char *t = buffer(sizes[0], 0x11), *f = buffer(sizes[1], 0x22);
     the_task.architecture = architecture;
     begin(name);
@@ -196,6 +204,26 @@ static void round_trip(const char *name, dserver_rpc_architecture_t architecture
     free(t);
     free(f);
 }
+
+#if defined(HAVE_ARM_STEP) && defined(__x86_64__)
+/* MDSCR_EL1.SS reaches the translation of an arm64 program as PSTATE.SS in the state its handler returns with, and is
+   never in the saved registers a debugger reads. */
+static void arm_step(void) {
+    dtape_thread_t thread = {0};
+    arm_thread_state64_t t = { .cpsr = 0x60000000u | 1u << 21 }, saved_state;
+    arm_neon_state64_t f = {0};
+    the_task.architecture = dserver_rpc_architecture_arm64;
+    begin("single step of a translated ARM64 thread");
+    CHECK(dtape_thread_load_state_from_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm64, (uintptr_t)&t, (uintptr_t)&f)) == 0);
+    memcpy(&saved_state, saved[0], sizeof(saved_state));
+    CHECK(saved_state.cpsr == 0x60000000u);
+    CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm64, (uintptr_t)&t, (uintptr_t)&f)) == 0);
+    CHECK(t.cpsr == 0x60000000u);
+    thread.arm_debug_state.mdscr_el1 = 1;
+    CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm64, (uintptr_t)&t, (uintptr_t)&f)) == 0);
+    CHECK(t.cpsr == (0x60000000u | 1u << 21));
+}
+#endif
 
 static const size_t x86_64_sizes[2] = { sizeof(x86_thread_state64_t), sizeof(x86_float_state64_t) };
 static const size_t i386_sizes[2] = { sizeof(x86_thread_state32_t), sizeof(x86_float_state32_t) };
@@ -382,6 +410,9 @@ int main(void) {
     foreign_save();
 #if defined(__x86_64__)
     round_trip("ARM64 task and caller on x86-64", foreign, foreign_sizes);
+#ifdef HAVE_ARM_STEP
+    arm_step();
+#endif
 #endif
     /* An x86 guest on an arm64 server (FEX): the guest's own layouts, not skipped and not ENOSYS. */
     round_trip("x86_64 task and caller", dserver_rpc_architecture_x86_64, x86_64_sizes);
@@ -399,5 +430,5 @@ int main(void) {
 }
 C
 ${CC:-cc} -std=gnu11 -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-    -Wall -Wno-unused-function $real $ppc -DSTATE_INC="\"$work/state.inc\"" -DREAL_INC="\"$work/real.inc\"" -DPPC_INC="\"$work/ppc.inc\"" "$work/harness.c" -o "$work/harness"
+    -Wall -Wno-unused-function $real $ppc $step -DSTEP_INC="\"$work/step.inc\"" -DSTATE_INC="\"$work/state.inc\"" -DREAL_INC="\"$work/real.inc\"" -DPPC_INC="\"$work/ppc.inc\"" "$work/harness.c" -o "$work/harness"
 "$work/harness"
