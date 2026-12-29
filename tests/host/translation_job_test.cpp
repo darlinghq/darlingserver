@@ -208,6 +208,18 @@ int main(int argc, char** argv) {
 	}
 	unlink((records + "/d.used").c_str());
 
+	// Large ones do not wait, first at a certain size and then each time one has grown by half.
+	settings.earlySize = 2000;
+	settings.patience = 60s;
+	job = TranslationJob(settings);
+	CHECK(job.check() == Result::Finished); // those that are there and do not change
+	for (const auto& [size, result] : { std::pair(1999, Result::TooEarly), std::pair(2000, Result::Finished), std::pair(2300, Result::Nothing),
+	                                    std::pair(2999, Result::TooEarly), std::pair(3000, Result::Finished), std::pair(3000, Result::Nothing) }) {
+		write(records + "/e.used", std::string(size, 'e'));
+		CHECK(job.check() == result);
+	}
+	unlink((records + "/e.used").c_str());
+
 	// a failure is not tried again until there is more to do
 	script(settings.translator, "exit 1");
 	write(records + "/c.used", "c", 60);
