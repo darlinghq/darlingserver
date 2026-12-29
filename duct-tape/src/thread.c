@@ -337,9 +337,22 @@ void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, 
 	thread_unlock(&thread->xnu_thread);
 };
 
+// Copies a thread name, cut to fit and always terminated. Not strlcpy: the duct tape links against the host's C
+// library, and glibc before 2.38 (Debian 12, which the host archives are built on) has none.
+static void dtape_copy_thread_name(char* destination, const char* source, size_t size) {
+	size_t i = 0;
+	if (size == 0) {
+		return;
+	}
+	for (; i + 1 < size && source[i] != '\0'; ++i) {
+		destination[i] = source[i];
+	}
+	destination[i] = '\0';
+};
+
 void dtape_thread_set_user_name(dtape_thread_t* thread, const char* name) {
 	thread_lock(&thread->xnu_thread);
-	strlcpy(thread->user_name, name, sizeof(thread->user_name));
+	dtape_copy_thread_name(thread->user_name, name, sizeof(thread->user_name));
 	thread_unlock(&thread->xnu_thread);
 };
 
@@ -2773,7 +2786,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			// empty until the thread names itself, also for a main thread. Linux's own thread name would be that of the
 			// program that loads the Mach-O file, and cuts names to 15 characters
 			thread_lock(xthread);
-			strlcpy(info->pth_name, thread->user_name, sizeof(info->pth_name));
+			dtape_copy_thread_name(info->pth_name, thread->user_name, sizeof(info->pth_name));
 			thread_unlock(xthread);
 
 			info->pth_user_time = user_ns;
