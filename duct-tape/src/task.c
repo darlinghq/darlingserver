@@ -954,6 +954,22 @@ kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mac
 #endif
 };
 
+#ifndef TASK_BASIC_INFO_64_2
+// <mach/task_info.h> has the flavor for arm64 only, where it is TASK_BASIC_INFO: a translated arm64 program asks an x86
+// server for it
+#define TASK_BASIC_INFO_64_2 18
+struct task_basic_info_64_2 {
+	integer_t suspend_count;
+	mach_vm_size_t virtual_size;
+	mach_vm_size_t resident_size;
+	time_value_t user_time;
+	time_value_t system_time;
+	policy_t policy;
+} __attribute__((packed, aligned(4)));
+#define TASK_BASIC_INFO_64_2_COUNT (sizeof(struct task_basic_info_64_2) / sizeof(natural_t))
+_Static_assert(TASK_BASIC_INFO_64_2_COUNT == 10, "the size of task_basic_info_64_2");
+#endif
+
 kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
 	if (xtask == TASK_NULL) {
 		return KERN_INVALID_ARGUMENT;
@@ -964,9 +980,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 	switch (flavor) {
 		case TASK_BASIC_INFO_32:
 		case TASK_BASIC_INFO_64:
-#ifdef TASK_BASIC_INFO_64_2
 		case TASK_BASIC_INFO_64_2:
-#endif
 		case MACH_TASK_BASIC_INFO: {
 			uint64_t utimeus;
 			uint64_t stimeus;
@@ -1025,7 +1039,6 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
 				info->policy = POLICY_TIMESHARE;
-#ifdef TASK_BASIC_INFO_64_2
 			} else if (flavor == TASK_BASIC_INFO_64_2) {
 				struct task_basic_info_64_2* info = (void*)task_info_out;
 
@@ -1043,7 +1056,6 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
 				info->policy = POLICY_TIMESHARE;
-#endif
 			} else {
 				struct mach_task_basic_info* info = (void*)task_info_out;
 
