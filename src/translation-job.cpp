@@ -180,9 +180,9 @@ std::optional<uint64_t> TranslationJob::availableGroupMemory(const std::string& 
 };
 
 uint64_t TranslationJob::expectedMemory(uint64_t recordSize) {
-	// Measured: 681 MB for a record of 6.3 MB (784,000 blocks) that is translated for the first time. When it has grown
-	// and only the new blocks are added, a quarter less.
-	return (64ull << 20) + recordSize * 105;
+	// Measured: 714 MB for a record of 5.9 MB (743,000 blocks) that is translated for the first time. When it has grown
+	// and only the new blocks are added, it is less.
+	return (64ull << 20) + recordSize * 112;
 };
 
 uint64_t TranslationJob::_availableMemory() const {
