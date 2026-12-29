@@ -901,8 +901,11 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 	thread->arm_debug_state = masked;
 	thread_unlock(&thread->xnu_thread);
 
-	// A thread stopped for an exception or suspended reads the state when it goes on. Any other one, the caller itself
-	// included, goes through its signal handler for it (see thread_hold(); without a suspension it returns at once).
+	// A thread stopped for an exception or suspended reads the state when it goes on: it copies the registers out
+	// (dtape_thread_save_state_to_user()) only after it has cleared processing_signal, or seen a suspend_count of zero,
+	// and the lock below orders the registers before both reads here. Any other thread, the caller itself included, goes
+	// through its signal handler for it (see thread_hold(); without a suspension it returns at once). When it has just
+	// copied the state out, the signal waits until that handler has returned.
 	if (registers || was_armed) {
 		libsimple_lock_lock(&thread->suspension_gate);
 		bool suspended = thread->xnu_thread.suspend_count > 0;
