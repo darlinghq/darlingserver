@@ -58,7 +58,7 @@ namespace DarlingServer {
 			std::chrono::milliseconds timeLimit = std::chrono::minutes(15);
 			std::chrono::milliseconds watchInterval = std::chrono::seconds(1);
 			// Resident without files, in bytes. The space for translations of shared caches is limited; a file that fills it
-			// takes about 1.2 GiB.
+			// takes about 800 MiB.
 			uint64_t memoryLimit = 3ull << 29;
 			// Not started with less than this available on top of what it will take, and stopped when half of it is left
 			uint64_t spareMemory = 1ull << 30;
