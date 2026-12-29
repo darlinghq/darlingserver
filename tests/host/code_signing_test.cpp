@@ -336,12 +336,12 @@ static void testDyldCacheSignature() {
 		return;
 	}
 
-	const auto verify = [](const std::string& path, uint64_t offset, uint64_t size) {
+	const auto verify = [](const std::string& path, uint64_t offset, uint64_t size, Checks checks = Checks::Enforce) {
 		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
 		if (fd < 0) {
 			return -errno;
 		}
-		int result = verifyDyldCache(fd, offset, size);
+		int result = verifyDyldCache(fd, offset, size, checks);
 		close(fd);
 		return result;
 	};
@@ -376,10 +376,16 @@ static void testDyldCacheSignature() {
 	data[offset - 1] ^= 0x80;
 	CHECK(verify(writeWork("cache-corrupt", data), offset, size) == -EBADMSG,
 		"changed byte inside the signed cache range is rejected");
+	CHECK(verify(workDir + "/cache-corrupt", offset, size, Checks::Report) == -EBADMSG,
+		"changed byte inside the signed cache range is found under warn");
+	CHECK(verify(workDir + "/cache-corrupt", offset, size, Checks::Signature) == 0,
+		"without a policy the pages of a dyld cache are not hashed");
 	data[offset - 1] ^= 0x80;
 	data[offset] ^= 0x80;
 	CHECK(verify(writeWork("cache-bad-signature", data), offset, size) == -EBADMSG,
 		"malformed cache signature is rejected");
+	CHECK(verify(workDir + "/cache-bad-signature", offset, size, Checks::Signature) == -EBADMSG,
+		"malformed cache signature is rejected without a policy too");
 }
 
 // a signature that cannot be fully parsed: without enforcement, csops must not report anything
@@ -813,10 +819,10 @@ static void testSharedCacheSignature() {
 		return;
 	}
 
-	auto verifyCache = [&](const char* name) {
+	auto verifyCache = [&](const char* name, Checks checks = Checks::Enforce) {
 		auto path = writeWork(name, cache);
 		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-		auto result = verifySharedCache(fd, 0);
+		auto result = verifySharedCache(fd, 0, checks);
 		close(fd);
 		return result;
 	};
@@ -830,6 +836,14 @@ static void testSharedCacheSignature() {
 	cache[signedSize - 1] ^= 1;
 	auto badPage = verifyCache("shared-cache-bad-page");
 	CHECK(badPage && badPage->state.status == dserver_cs_status_invalid, "reject a changed shared cache page");
+	uint64_t runs = pageVerificationRuns();
+	auto unchecked = verifyCache("shared-cache-unchecked", Checks::Signature);
+	CHECK(unchecked && unchecked->state.status == dserver_cs_status_valid && unchecked->state.code_limit == signedSize
+		&& unchecked->pageSizeLog2 == 12, "without a policy the signature alone gives the covered range");
+	CHECK(pageVerificationRuns() == runs, "without a policy the pages of a shared cache are not hashed");
+	auto reported = verifyCache("shared-cache-reported", Checks::Report);
+	CHECK(reported && reported->state.status == dserver_cs_status_invalid && pageVerificationRuns() == runs + 1,
+		"a changed shared cache page is found under warn");
 	cache[signedSize - 1] ^= 1;
 
 	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize - 1);
@@ -857,7 +871,7 @@ static void testSharedCacheSignature() {
 			close(fd);
 			return std::nullopt;
 		}
-		auto result = verifySharedCache(fd, 0);
+		auto result = verifySharedCache(fd, 0, Checks::Signature);
 		close(fd);
 		return result;
 	};

@@ -132,12 +132,13 @@ namespace DarlingServer {
 		 */
 		Image verifyImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted);
 
-		// Validate a dyld cache's embedded CodeDirectory and its covered pages.
+		// Validate a dyld cache's embedded CodeDirectory and, unless @p checks is Checks::Signature, its covered pages.
 		// Returns -ENOEXEC for a non-cache so fcntl can preserve its Mach-O behavior.
-		int verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize);
-		// The receipt for registering a shared-cache file's signature. Cache pages are verified
-		// before reporting a covered range. Non-cache files still go through verifyImage.
-		std::optional<Image> verifySharedCache(int fd, uint64_t imageOffset);
+		int verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize, Checks checks);
+		// The receipt for registering a shared-cache file's signature. As for other images, the pages
+		// are compared with their hashes unless @p checks is Checks::Signature: the caches of one system
+		// are gigabytes, and whoever maps them waits. Non-cache files still go through verifyImage.
+		std::optional<Image> verifySharedCache(int fd, uint64_t imageOffset, Checks checks);
 
 		/**
 		 * Like verifyImage, but the flags are exactly what macOS reports, whatever @p checks is.

@@ -681,7 +681,7 @@ uint64_t DarlingServer::CodeSigning::pageVerificationRuns() {
 	return pageVerificationCount.load(std::memory_order_relaxed);
 }
 
-std::optional<DarlingServer::CodeSigning::Image> DarlingServer::CodeSigning::verifySharedCache(int fd, uint64_t imageOffset) {
+std::optional<DarlingServer::CodeSigning::Image> DarlingServer::CodeSigning::verifySharedCache(int fd, uint64_t imageOffset, Checks checks) {
 	// Leading fields of Apple's public dyld_cache_header. Each cache or subcache is a separate file.
 	struct CacheHeader {
 		char magic[16];
@@ -746,9 +746,11 @@ std::optional<DarlingServer::CodeSigning::Image> DarlingServer::CodeSigning::ver
 		result.error = "the signature does not cover the whole shared cache";
 		return result;
 	}
-	result.error = codePageProblem(fd, 0, image);
-	if (!result.error.empty()) {
-		return result;
+	if (checks != Checks::Signature) {
+		result.error = codePageProblem(fd, 0, image);
+		if (!result.error.empty()) {
+			return result;
+		}
 	}
 
 	if (image.cms && image.cms_length > 0) {
@@ -1082,7 +1084,7 @@ int DarlingServer::CodeSigning::verifySimulatorLoader(int fd, uint64_t imageOffs
 	return 0;
 }
 
-int DarlingServer::CodeSigning::verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize) {
+int DarlingServer::CodeSigning::verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize, Checks checks) {
 	// The common dyld cache header places the signature offset and size
 	// at bytes 40 and 48 respectively. Both fields are little-endian.
 	std::array<uint8_t, 56> head;
@@ -1129,6 +1131,10 @@ int DarlingServer::CodeSigning::verifyDyldCache(int fd, uint64_t signatureOffset
 		if (verifyCms(image, signerKey, cmsError) != 0) {
 			return -EBADMSG;
 		}
+	}
+
+	if (checks == Checks::Signature) {
+		return 0;
 	}
 
 	// Batch file reads while verifying the original per-page hashes. A
