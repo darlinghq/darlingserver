@@ -34,8 +34,10 @@ namespace DarlingServer {
 	 * Has the parts of a dyld shared cache that arm64 programs use translated ahead of time.
 	 *
 	 * The programs record what they needed (`<name>.used` in a private directory of their user). When the records have
-	 * not changed for a while, or have kept changing for a longer while, this starts `darling-aot --update`, which decides what there is to do. Nothing waits
-	 * for the result: without it, the programs translate for themselves, as before.
+	 * not changed for a while, or have kept changing for a longer while, this starts `darling-aot --update`, which decides
+	 * what there is to do. Records that grow fast do not wait: when many programs start for the first time, each would keep
+	 * translations of its own, and those that start later can share them already. Nothing waits for the result: without it,
+	 * the programs translate for themselves, as before.
 	 *
 	 * The translator is a process of its own with the lowest priority, limited in time and memory. It ends with the
 	 * server.
@@ -46,11 +48,13 @@ namespace DarlingServer {
 			std::string translator; // darling-aot
 			std::string directory;  // of the records
 			std::string powerSupplies = "/sys/class/power_supply";
-			std::chrono::milliseconds interval = std::chrono::minutes(1);  // between two looks at the records
+			std::chrono::milliseconds interval = std::chrono::seconds(5);  // between two looks at the records
 			std::chrono::milliseconds quiet = std::chrono::minutes(2);     // without a new record before a start
 			// Long-running programs keep finding something new: after this time a start does not wait for them any more.
 			// It is also the shortest time between two starts while they do.
 			std::chrono::milliseconds patience = std::chrono::minutes(10);
+			// Records that still change are translated once one has this many bytes, and again whenever one has grown by half
+			uint64_t earlySize = 100000;
 			std::chrono::milliseconds timeLimit = std::chrono::minutes(15);
 			std::chrono::milliseconds watchInterval = std::chrono::seconds(1);
 			// Resident without files, in bytes. The space for translations of shared caches is limited; a file that fills it

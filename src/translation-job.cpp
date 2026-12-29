@@ -245,7 +245,7 @@ pid_t TranslationJob::_spawn() const {
 TranslationJob::Result TranslationJob::check() {
 	std::map<std::string, uint64_t> records;
 	const time_t now = time(nullptr);
-	bool grown = false, changing = false;
+	bool grown = false, changing = false, early = false;
 	uint64_t largest = 0;
 
 	DIR* directory = opendir(_settings.directory.c_str());
@@ -261,6 +261,7 @@ TranslationJob::Result TranslationJob::check() {
 		const uint64_t size = static_cast<uint64_t>(info.st_size);
 		const auto started = _started.find(entry->d_name);
 		grown = grown || started == _started.end() || size > started->second + started->second / 5;
+		early = early || (size >= _settings.earlySize && (started == _started.end() || size >= started->second + started->second / 2));
 		changing = changing || std::chrono::seconds(now - info.st_mtime) < _settings.quiet;
 		largest = std::max(largest, size); // the files of a cache are translated one after the other
 		records[entry->d_name] = size;
@@ -278,7 +279,7 @@ TranslationJob::Result TranslationJob::check() {
 		_waiting.reset();
 		return Result::Nothing;
 	}
-	if (changing) {
+	if (changing && !early) {
 		const auto time = std::chrono::steady_clock::now();
 		if (!_waiting) {
 			_waiting = time;
