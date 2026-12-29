@@ -21,7 +21,7 @@ typedef int64_t mach_exception_subcode_t;
 typedef int mach_msg_type_number_t;
 typedef int exception_type_t;
 
-typedef struct thread { int unused; } *thread_t;
+typedef struct thread { int suspend_count; } *thread_t;
 // ARM_DEBUG_STATE64 (<mach/arm/_structs.h>)
 typedef struct {
 	uint64_t bvr[16];
@@ -41,7 +41,7 @@ typedef struct dtape_thread {
 	bool processing_signal;
 	void* context;
 	struct thread xnu_thread;
-	int suspension_mutex, suspension_condvar;
+	int suspension_mutex, suspension_condvar, suspension_gate;
 	bool debug_state_set;
 	uint64_t debug_state[8];
 	dtape_arm64_debug_state_t arm_debug_state;
@@ -109,10 +109,20 @@ static int set_hw_breakpoints(void* context, const dtape_hw_breakpoint_t breakpo
 	return arm_result;
 }
 
+// the host signal that sends a running thread through its handler
+#define LINUX_SIGRTMIN 32
+static int signals_sent;
+static int send_host_signal(void* context, int signal) {
+	(void)context;
+	signals_sent += signal == LINUX_SIGRTMIN;
+	return 0;
+}
+
 static const struct {
+	int (*thread_send_signal)(void*, int);
 	void (*thread_set_pending_signal)(void*, int);
 	int (*thread_set_hw_breakpoints)(void*, const dtape_hw_breakpoint_t*);
-} hooks = { .thread_set_pending_signal = set_pending_signal, .thread_set_hw_breakpoints = set_hw_breakpoints };
+} hooks = { .thread_send_signal = send_host_signal, .thread_set_pending_signal = set_pending_signal, .thread_set_hw_breakpoints = set_hw_breakpoints };
 static const typeof(hooks)* dtape_hooks = &hooks;
 
 #define dtape_log_debug(...) ((void)0)
@@ -238,7 +248,8 @@ static void test_arm64_codes(void) {
 }
 
 #if !defined(__aarch64__)
-// ARM_DEBUG_STATE64 of a translated thread: SS is kept, breakpoint and watchpoint registers cannot be enabled
+// ARM_DEBUG_STATE64 of a translated thread is kept for the translation, which a running thread is told of with a signal;
+// a stopped thread, or one with SS only, is not
 static void test_translated_debug_state(void) {
 	dtape_thread_t thread = {0};
 	dtape_arm64_debug_state_t state = {0};
@@ -248,11 +259,25 @@ static void test_translated_debug_state(void) {
 	CHECK(thread.arm_debug_state.mdscr_el1 == 1 && thread.arm_debug_state.bvr[2] == 0x4000, "SS %#llx, bvr %#llx",
 		(unsigned long long)thread.arm_debug_state.mdscr_el1, (unsigned long long)thread.arm_debug_state.bvr[2]);
 
-	state.bcr[2] = 0x1e0 | (2 << 1) | 1;
-	CHECK(dtape_thread_set_arm_debug_state64(&thread, &state) == KERN_NOT_SUPPORTED, "an enabled breakpoint is accepted");
-	state.bcr[2] = 0;
-	state.wcr[1] = (0xff << 5) | (2 << 3) | (2 << 1) | 1;
-	CHECK(dtape_thread_set_arm_debug_state64(&thread, &state) == KERN_NOT_SUPPORTED, "an enabled watchpoint is accepted");
+	CHECK(signals_sent == 0, "a signal for SS");
+
+	// the last breakpoint register, and a watchpoint with an address mask
+	state.bcr[15] = 0x1e0 | (3 << 14) | 1;
+	state.wcr[1] = (12 << 24) | (0xff << 5) | (2 << 3) | 1;
+	CHECK(dtape_thread_set_arm_debug_state64(&thread, &state) == KERN_SUCCESS, "enabled registers are refused");
+	CHECK(thread.arm_debug_state.bcr[15] == (0x1e0 | (2 << 1) | 1), "bcr %#llx", (unsigned long long)thread.arm_debug_state.bcr[15]);
+	CHECK(thread.arm_debug_state.wcr[1] == ((12 << 24) | (0xff << 5) | (2 << 3) | (2 << 1) | 1), "wcr %#llx",
+		(unsigned long long)thread.arm_debug_state.wcr[1]);
+	CHECK(signals_sent == 1, "%d signals to a running thread, want 1", signals_sent);
+	thread.processing_signal = true;
+	CHECK(dtape_thread_set_arm_debug_state64(&thread, &state) == KERN_SUCCESS && signals_sent == 1, "a signal to a stopped thread");
+	thread.processing_signal = false;
+	thread.xnu_thread.suspend_count = 1;
+	CHECK(dtape_thread_set_arm_debug_state64(&thread, &state) == KERN_SUCCESS && signals_sent == 1, "a signal to a suspended thread");
+	thread.xnu_thread.suspend_count = 0;
+	state.bcr[15] = 0;
+	state.wcr[1] = 0;
+	CHECK(dtape_thread_set_arm_debug_state64(&thread, &state) == KERN_SUCCESS && signals_sent == 2, "no signal to disarm a running thread");
 	state.wcr[1] = 1 << 20;
 	CHECK(dtape_thread_set_arm_debug_state64(&thread, &state) == KERN_PROTECTION_FAILURE, "a linked watchpoint is accepted");
 	CHECK(thread.arm_debug_state.mdscr_el1 == 1 && thread.arm_debug_state.wcr[1] == (2 << 1), "a refused state was kept");
@@ -367,13 +392,19 @@ static void test_debug_traps(void) {
 	check_thread(&plain, "single step without debug state", LINUX_SIGTRAP, TRAP_TRACE_, 0, EXC_BREAKPOINT, EXC_I386_SGL, 0, SIGTRAP);
 	CHECK(plain.debug_state[6] == 0, "dr6 set for a thread without debug state: %llx", (unsigned long long)plain.debug_state[6]);
 }
-#else
-// a hit of a hardware breakpoint or watchpoint armed through ARM_DEBUG_STATE64 (the event's SIGTRAP carries the
-// slot's address): EXC_BREAKPOINT with EXC_ARM_BREAKPOINT and the pc, or EXC_ARM_DA_DEBUG and the watched address,
+#endif
+
+// a hit of a hardware breakpoint or watchpoint armed through ARM_DEBUG_STATE64 (the SIGTRAP carries the slot's address,
+// or the accessed one): EXC_BREAKPOINT with EXC_ARM_BREAKPOINT and the pc, or EXC_ARM_DA_DEBUG and the watched address,
 // as XNU's handle_breakpoint() and handle_watchpoint() (osfmk/arm64/sleh.c) report them
 static void test_arm64_debug_traps(void) {
-	enum { TRAP_PERF_ = 6 };
+#if defined(__aarch64__)
+	enum { TRAP_HIT = 6 }; // TRAP_PERF, the event's
+#else
+	enum { TRAP_HIT = 4 }; // TRAP_HWBKPT, the translation's
+#endif
 	dtape_thread_t thread = {0};
+	task.architecture = dserver_rpc_architecture_arm64;
 	// breakpoint register 3 at 0x4000 (enabled, EL0, BAS 0b1111)
 	thread.arm_debug_state.bvr[3] = 0x4000;
 	thread.arm_debug_state.bcr[3] = 0x1e0 | (2 << 1) | 1;
@@ -381,15 +412,24 @@ static void test_arm64_debug_traps(void) {
 	thread.arm_debug_state.wvr[1] = 0x8000;
 	thread.arm_debug_state.wcr[1] = (0xf0 << 5) | (2 << 3) | (2 << 1) | 1;
 
-	check_thread(&thread, "arm64 breakpoint hit", LINUX_SIGTRAP, TRAP_PERF_, 0x4000, EXC_BREAKPOINT, EXC_ARM_BREAKPOINT, 0x4000, SIGTRAP);
-	check_thread(&thread, "arm64 watchpoint hit", LINUX_SIGTRAP, TRAP_PERF_, 0x8004, EXC_BREAKPOINT, EXC_ARM_DA_DEBUG, 0x8004, SIGTRAP);
+	check_thread(&thread, "arm64 breakpoint hit", LINUX_SIGTRAP, TRAP_HIT, 0x4000, EXC_BREAKPOINT, EXC_ARM_BREAKPOINT, 0x4000, SIGTRAP);
+	check_thread(&thread, "arm64 watchpoint hit", LINUX_SIGTRAP, TRAP_HIT, 0x8004, EXC_BREAKPOINT, EXC_ARM_DA_DEBUG, 0x8004, SIGTRAP);
 
 	// no enabled register claims the address (disarmed after the host queued the signal): no exception
 	raised = 0;
-	dtape_thread_process_signal(&thread, 0, LINUX_SIGTRAP, TRAP_PERF_, 0x8000);
+	dtape_thread_process_signal(&thread, 0, LINUX_SIGTRAP, TRAP_HIT, 0x8000);
 	CHECK(raised == 0, "an unclaimed hardware breakpoint trap raised an exception");
+
+	// a watched region of 4 KiB
+	thread.arm_debug_state.wcr[1] = (12 << 24) | (0xff << 5) | (3 << 3) | (2 << 1) | 1;
+	check_thread(&thread, "arm64 watched region hit", LINUX_SIGTRAP, TRAP_HIT, 0x8ff0, EXC_BREAKPOINT, EXC_ARM_DA_DEBUG, 0x8ff0, SIGTRAP);
+	raised = 0;
+	dtape_thread_process_signal(&thread, 0, LINUX_SIGTRAP, TRAP_HIT, 0x9000);
+	CHECK(raised == 0, "a trap behind the watched region raised an exception");
+	task.architecture = HOST_ARCHITECTURE;
 }
 
+#if defined(__aarch64__)
 // MDSCR_EL1.SS: execute breakpoints on the successors of the instruction at pc in the registers the debugger leaves
 // free, then one EXC_BREAKPOINT {EXC_ARM_BREAKPOINT, 0} at either, which clears SS as XNU's handle_sw_step_debug() does
 static void test_arm64_single_step(void) {
@@ -515,6 +555,7 @@ int main(void) {
 	test_arm64_codes();
 #if !defined(__aarch64__)
 	test_translated_debug_state();
+	test_arm64_debug_traps();
 	test_validate();
 	test_arming();
 	test_debug_traps();

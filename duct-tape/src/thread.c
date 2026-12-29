@@ -81,6 +81,23 @@ enum {
 // The software step bits of ARM_DEBUG_STATE64's mdscr_el1 and of a saved cpsr (PSTATE.SS)
 #define DTAPE_ARM_MDSCR_SS 1ull
 #define DTAPE_ARM_PSTATE_SS (1u << 21)
+// Not a bit of the architecture (it is reserved in SPSR_EL1): the thread of a translated arm64 program resumes with
+// breakpoint or watchpoint registers, which follow the vector state. The guest's signal handler (darling-xnu's sigexc.c)
+// passes both on to the translation, which compares the registers itself.
+#define DTAPE_ARM_PSTATE_DEBUG (1u << 27)
+
+// The ARM_DEBUG_STATE64 registers (ARM Architecture Reference Manual, "AArch64 Debug registers"; XNU osfmk/arm64/status.c,
+// machine_thread_set_state() and osfmk/arm/proc_reg.h)
+#define DTAPE_ARM_DEBUG_REGISTERS 16
+#define DTAPE_ARM_DBG_VR_ADDRESS_MASK64 0xFFFFFFFFFFFFFFFCull
+#define DTAPE_ARM_DBG_CR_ENABLE 1ull
+#define DTAPE_ARM_DBG_CR_MODE_CONTROL_USER (2ull << 1)
+#define DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK 0x1E0ull
+#define DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK 0x1F000000ull
+#define DTAPE_ARM_DBGBCR_TYPE_MASK (1ull << 21)
+#define DTAPE_ARM_DBG_CR_LINKED_MASK (1ull << 20)
+#define DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK 0x1FE0ull
+#define DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK (3ull << 3)
 
 // Mach ppc flavors from <mach/ppc/thread_status.h>.
 enum {
@@ -576,8 +593,9 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 			return -LINUX_EFAULT;
 		}
 
-		// no register of the program: a step that a signal came before (dtape_thread_save_state_to_user())
-		tstate.cpsr &= ~DTAPE_ARM_PSTATE_SS;
+		// no register of the program: a step that a signal came before, and that the debug registers are armed
+		// (dtape_thread_save_state_to_user())
+		tstate.cpsr &= ~(DTAPE_ARM_PSTATE_SS | DTAPE_ARM_PSTATE_DEBUG);
 
 		thread_t current = current_thread();
 		if (thread_set_state(current, DTAPE_ARM_THREAD_STATE64, (thread_state_t) &tstate, DTAPE_ARM_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
@@ -612,6 +630,17 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, dserver_rpc_archit
 
 	return 0;
 };
+
+#if !__aarch64__
+static bool dtape_arm_debug_registers_enabled(const dtape_arm64_debug_state_t* state) {
+	for (size_t i = 0; i < DTAPE_ARM_DEBUG_REGISTERS; ++i) {
+		if ((state->bcr[i] | state->wcr[i]) & DTAPE_ARM_DBG_CR_ENABLE) {
+			return true;
+		}
+	}
+	return false;
+};
+#endif
 
 int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architecture_t caller_architecture, uintptr_t thread_state_address, uintptr_t float_state_address) {
 	dtape_task_t* task = dtape_task_for_thread(thread);
@@ -678,11 +707,19 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 #if !__aarch64__
 		// the translation of an arm64 program runs one instruction of a thread that resumes with PSTATE.SS and then
 		// raises SIGTRAP (TRAP_TRACE)
+		dtape_arm64_debug_state_t debug;
 		thread_lock(&thread->xnu_thread);
-		if (thread->arm_debug_state.mdscr_el1 & DTAPE_ARM_MDSCR_SS) {
+		debug = thread->arm_debug_state;
+		thread_unlock(&thread->xnu_thread);
+		if (debug.mdscr_el1 & DTAPE_ARM_MDSCR_SS) {
 			tstate.cpsr |= DTAPE_ARM_PSTATE_SS;
 		}
-		thread_unlock(&thread->xnu_thread);
+		if (dtape_arm_debug_registers_enabled(&debug)) {
+			tstate.cpsr |= DTAPE_ARM_PSTATE_DEBUG;
+			if (copyout(&debug, float_state_address + sizeof(fstate), offsetof(dtape_arm64_debug_state_t, mdscr_el1))) {
+				return -LINUX_EFAULT;
+			}
+		}
 #endif
 
 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
@@ -754,19 +791,6 @@ static kern_return_t dtape_thread_arm_hw_breakpoints(dtape_thread_t* thread, con
 	}
 };
 
-// The ARM_DEBUG_STATE64 registers (ARM Architecture Reference Manual, "AArch64 Debug registers"; XNU osfmk/arm64/status.c,
-// machine_thread_set_state() and osfmk/arm/proc_reg.h)
-#define DTAPE_ARM_DEBUG_REGISTERS 16
-#define DTAPE_ARM_DBG_VR_ADDRESS_MASK64 0xFFFFFFFFFFFFFFFCull
-#define DTAPE_ARM_DBG_CR_ENABLE 1ull
-#define DTAPE_ARM_DBG_CR_MODE_CONTROL_USER (2ull << 1)
-#define DTAPE_ARM_DBG_CR_BYTE_ADDRESS_SELECT_MASK 0x1E0ull
-#define DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK 0x1F000000ull
-#define DTAPE_ARM_DBGBCR_TYPE_MASK (1ull << 21)
-#define DTAPE_ARM_DBG_CR_LINKED_MASK (1ull << 20)
-#define DTAPE_ARM_DBGWCR_BYTE_ADDRESS_SELECT_MASK 0x1FE0ull
-#define DTAPE_ARM_DBGWCR_ACCESS_CONTROL_MASK (3ull << 3)
-
 #if __aarch64__
 // the slot of a breakpoint register or a watchpoint register in dtape_hw_breakpoint_t arrays
 #define DTAPE_ARM_BREAKPOINT_SLOT(i) (i)
@@ -821,7 +845,8 @@ static kern_return_t dtape_arm_debug_state_to_slots(const dtape_arm64_debug_stat
 // (a state with nothing enabled, SS included, is not kept: get then returns zeros). What is enabled is armed on the
 // host; when that fails, the previous state stays armed and kept. SS is armed when the thread returns to user code
 // (dtape_thread_sigexc_exit()).
-// On an x86 host only SS can be set: the translation of the arm64 program has no breakpoint or watchpoint registers.
+// On an x86 host the translation of the arm64 program does all of it, from the state the thread returns to user code
+// with; a thread that is running is made to return there once more.
 static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, const dtape_arm64_debug_state_t* state) {
 	dtape_arm64_debug_state_t masked;
 	bool registers = false;
@@ -871,22 +896,30 @@ static kern_return_t dtape_thread_set_arm_debug_state64(dtape_thread_t* thread, 
 	}
 	return kr;
 #else
-	if (registers) {
-		return KERN_NOT_SUPPORTED;
-	}
 	thread_lock(&thread->xnu_thread);
+	const bool was_armed = dtape_arm_debug_registers_enabled(&thread->arm_debug_state);
 	thread->arm_debug_state = masked;
 	thread_unlock(&thread->xnu_thread);
+
+	// A thread stopped for an exception or suspended reads the state when it goes on. Any other one, the caller itself
+	// included, goes through its signal handler for it (see thread_hold(); without a suspension it returns at once).
+	if (registers || was_armed) {
+		libsimple_lock_lock(&thread->suspension_gate);
+		bool suspended = thread->xnu_thread.suspend_count > 0;
+		libsimple_lock_unlock(&thread->suspension_gate);
+		if (!suspended && !thread->processing_signal) {
+			dtape_hooks->thread_send_signal(thread->context, LINUX_SIGRTMIN);
+		}
+	}
 	return KERN_SUCCESS;
 #endif
 };
 
-#if __aarch64__
-
-// A hardware breakpoint or watchpoint of the thread triggered (the host reports the address of the slot, for a watchpoint
-// its first watched byte, not the exact address of the access): sets the codes of the Mach exception for it as XNU's
-// sleh.c handle_breakpoint() and handle_watchpoint() do. Returns false when no enabled register matches (e.g. the
-// debugger disarmed it after the host had queued the signal).
+// A hardware breakpoint or watchpoint of the thread triggered: sets the codes of the Mach exception for it as XNU's
+// sleh.c handle_breakpoint() and handle_watchpoint() do. An arm64 host reports the address of the slot, for a watchpoint
+// its first watched byte and not the exact address of the access; the translation on an x86 host reports the first
+// watched byte that is accessed. Returns false when no enabled register matches (e.g. the debugger disarmed it after the
+// signal was queued).
 static bool dtape_thread_arm_debug_hit_codes(dtape_thread_t* thread, uint64_t address, mach_exception_data_type_t* codes) {
 	dtape_arm64_debug_state_t snapshot;
 	const dtape_arm64_debug_state_t* state = &snapshot;
@@ -908,9 +941,10 @@ static bool dtape_thread_arm_debug_hit_codes(dtape_thread_t* thread, uint64_t ad
 		if (!(state->wcr[i] & DTAPE_ARM_DBG_CR_ENABLE) || bas == 0) {
 			continue;
 		}
-		uint64_t start = state->wvr[i] + __builtin_ctzll(bas);
-		uint64_t length = __builtin_popcountll(bas);
-		if (address >= start && address < start + length) {
+		uint64_t mask = (state->wcr[i] & DTAPE_ARM_DBG_CR_ADDRESS_MASK_MASK) >> 24;
+		uint64_t offset = address - state->wvr[i];
+		// the selected bytes from the address on, or the region of 2^MASK bytes around it
+		if (mask >= 3 ? ((address ^ state->wvr[i]) >> mask) == 0 : offset < 8 && ((bas >> offset) & 1)) {
 			codes[0] = EXC_ARM_DA_DEBUG;
 			codes[1] = address;
 			return true;
@@ -919,6 +953,8 @@ static bool dtape_thread_arm_debug_hit_codes(dtape_thread_t* thread, uint64_t ad
 
 	return false;
 };
+
+#if __aarch64__
 
 // A trap at a step target armed by dtape_thread_arm_step(): the step is done, so SS clears and the targets are
 // forgotten, as XNU's handle_sw_step_debug() (osfmk/arm64/sleh.c) does before it reports EXC_BREAKPOINT {1, 0}.
@@ -1271,6 +1307,9 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 				thread_lock(&thread->xnu_thread);
 				thread->arm_debug_state.mdscr_el1 &= ~DTAPE_ARM_MDSCR_SS;
 				thread_unlock(&thread->xnu_thread);
+			} else if (code == LINUX_TRAP_HWBKPT && !dtape_thread_arm_debug_hit_codes(thread, signal_address, codes)) {
+				// disarmed since the translation read the registers
+				goto out;
 			}
 #endif
 			break;

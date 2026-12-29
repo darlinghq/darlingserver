@@ -68,9 +68,20 @@ fi
 grep '^#define DTAPE_ARM_\(MDSCR\|PSTATE\)_SS ' "$work/thread.c" >"$work/step.inc" || true
 step=
 if grep -q DTAPE_ARM_PSTATE_SS "$work/step.inc"; then step=-DHAVE_ARM_STEP; fi
+# Its debug registers, likewise.
+if grep -q '^#define DTAPE_ARM_PSTATE_DEBUG ' "$work/thread.c"; then
+    step="$step -DHAVE_ARM_DEBUG_REGISTERS"
+    grep '^#define DTAPE_ARM_\(PSTATE_DEBUG\|DEBUG_REGISTERS\|DBG_CR_ENABLE\) ' "$work/thread.c" >>"$work/step.inc"
+    {
+        sh "$extract" "$work/thread.c" dtape_arm_debug_registers_enabled
+        cat "$work/state.inc"
+    } >"$work/state2.inc"
+    mv "$work/state2.inc" "$work/state.inc"
+fi
 
 cat >"$work/harness.c" <<'C'
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,7 +141,8 @@ typedef int kern_return_t;
 typedef unsigned int mach_msg_type_number_t, *thread_state_t;
 typedef void *thread_t;
 typedef struct { dserver_rpc_architecture_t architecture; } dtape_task_t;
-typedef struct { int xnu_thread; struct { uint64_t mdscr_el1; } arm_debug_state; } dtape_thread_t;
+typedef struct { uint64_t bvr[16], bcr[16], wvr[16], wcr[16], mdscr_el1; } dtape_arm64_debug_state_t;
+typedef struct { int xnu_thread; dtape_arm64_debug_state_t arm_debug_state; } dtape_thread_t;
 #define thread_lock(thread) ((void)(thread))
 #define thread_unlock(thread) ((void)(thread))
 #include STEP_INC
@@ -222,6 +234,29 @@ static void arm_step(void) {
     thread.arm_debug_state.mdscr_el1 = 1;
     CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm64, (uintptr_t)&t, (uintptr_t)&f)) == 0);
     CHECK(t.cpsr == (0x60000000u | 1u << 21));
+}
+#endif
+
+#if defined(HAVE_ARM_DEBUG_REGISTERS) && defined(__x86_64__)
+/* Enabled breakpoint and watchpoint registers follow the vector state, with a bit in the cpsr that says so. A caller
+   without them gets nothing behind its vector state (round_trip() has buffers of the exact size). */
+static void arm_debug_registers(void) {
+    dtape_thread_t thread = {0};
+    arm_thread_state64_t t = { .cpsr = 0x60000000u | 1u << 27 }, saved_state;
+    struct { arm_neon_state64_t f; uint64_t registers[4][16], end; } f = { .end = 0x33 };
+    the_task.architecture = dserver_rpc_architecture_arm64;
+    begin("debug registers of a translated ARM64 thread");
+    CHECK(dtape_thread_load_state_from_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm64, (uintptr_t)&t, (uintptr_t)&f)) == 0);
+    memcpy(&saved_state, saved[0], sizeof(saved_state));
+    CHECK(saved_state.cpsr == 0x60000000u);
+    thread.arm_debug_state.wvr[15] = 0x4000;
+    thread.arm_debug_state.mdscr_el1 = 1;
+    CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm64, (uintptr_t)&t, (uintptr_t)&f)) == 0);
+    CHECK(t.cpsr == (0x60000000u | 1u << 21) && f.registers[2][15] == 0);
+    thread.arm_debug_state.wcr[15] = 0x1ff5;
+    CHECK(dtape_thread_save_state_to_user(&thread, STATE_ARGS(dserver_rpc_architecture_arm64, (uintptr_t)&t, (uintptr_t)&f)) == 0);
+    CHECK(t.cpsr == (0x60000000u | 1u << 21 | 1u << 27));
+    CHECK(f.registers[2][15] == 0x4000 && f.registers[3][15] == 0x1ff5 && f.end == 0x33);
 }
 #endif
 
@@ -412,6 +447,9 @@ int main(void) {
     round_trip("ARM64 task and caller on x86-64", foreign, foreign_sizes);
 #ifdef HAVE_ARM_STEP
     arm_step();
+#endif
+#if defined(HAVE_ARM_DEBUG_REGISTERS) && defined(__x86_64__)
+    arm_debug_registers();
 #endif
 #endif
     /* An x86 guest on an arm64 server (FEX): the guest's own layouts, not skipped and not ENOSYS. */

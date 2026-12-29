@@ -207,8 +207,8 @@ struct dtape_thread {
 	// ARM_DEBUG_STATE64 as XNU keeps it per thread (bvr/bcr, wvr/wcr, mdscr_el1), after XNU's masking of the
 	// registers; the registers it enables are armed as perf events (thread_set_hw_breakpoints hook). All zero for a
 	// thread that has none armed.
-	// On an x86 host the arm64 program is translated: MDSCR_EL1.SS goes to the translation in the thread state its
-	// signal handler returns with (dtape_thread_save_state_to_user()), and the registers cannot be enabled.
+	// On an x86 host the arm64 program is translated: the registers and MDSCR_EL1.SS go to the translation in the state
+	// the thread's signal handler returns with (dtape_thread_save_state_to_user()).
 	dtape_arm64_debug_state_t arm_debug_state;
 
 #if __aarch64__
