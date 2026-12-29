@@ -147,8 +147,11 @@ int main(int argc, char** argv) {
 		write(groups + "/outer/memory.max", std::to_string(8 * gibibyte) + "\n");
 		write(groups + "/outer/memory.current", std::to_string(7 * gibibyte) + "\n");
 		CHECK(left() == gibibyte);
-		write(groups + "/outer/memory.stat", "anon 5\ninactive_file 100\nactive_file 50\nfile 1000\n");
-		CHECK(left() == gibibyte + 125);
+		write(groups + "/outer/memory.stat", "anon 5\ninactive_file 100\nactive_file 50\nfile 1000\nslab_reclaimable 7\nslab 2000\n");
+		CHECK(left() == gibibyte + 157);
+		write(groups + "/outer/memory.stat", "active_file " + std::to_string(9 * gibibyte) + "\n");
+		CHECK(left() == 8 * gibibyte); // never more than the limit
+		write(groups + "/outer/memory.stat", "inactive_file 157\n");
 		write(inner + "/memory.high", "3000\n");
 		CHECK(left() == 2000u);
 		write(inner + "/memory.max", "2500\n");
@@ -156,7 +159,7 @@ int main(int argc, char** argv) {
 		write(inner + "/memory.max", "500\n");
 		CHECK(left() == 0u);
 		write(membership, "0::/outer\n");
-		CHECK(left() == gibibyte + 125);
+		CHECK(left() == gibibyte + 157);
 		write(membership, "0::/\n");
 		CHECK(!left());
 		write(membership, "0::/../elsewhere\n");

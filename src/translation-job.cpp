@@ -159,17 +159,16 @@ std::optional<uint64_t> TranslationJob::availableGroupMemory(const std::string& 
 		const auto used = groupValue(directory + "current");
 		if (limit && used) {
 			uint64_t left = *limit > *used ? *limit - *used : 0;
-			// Pages of files count as used, but the kernel drops them when others need the memory. Of those that are in use,
-			// only a part can go without slowing everything down.
+			// Pages of files and some of the kernel's own memory count as used, but the kernel drops them when others need
+			// the memory. MemAvailable counts them for the system.
 			std::ifstream statistics(directory + "stat");
 			std::string name;
 			for (uint64_t value; statistics >> name >> value; ) {
-				if (name == "inactive_file") {
+				if (name == "inactive_file" || name == "active_file" || name == "slab_reclaimable") {
 					left += value;
-				} else if (name == "active_file") {
-					left += value / 2;
 				}
 			}
+			left = std::min(left, *limit);
 			available = available ? std::min(*available, left) : left;
 		}
 		if (group.empty()) {
