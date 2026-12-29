@@ -137,8 +137,22 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void makePendingCallActive() { _activeCall = std::move(_pendingCall); }
 	void resume();
 	static void runBlocking(std::function<void()> fn);
+#ifdef MICROTHREAD_DEATH
+	// thread_death_test.cpp: notifyDead() and _scheduleRelease() are the ones of src/thread.cpp
+	std::shared_ptr<Thread> _selfReference;
+	uint64_t _cancelMarkedAddress = 0;
+	void notifyDead();
+	void _scheduleRelease();
+	void _dispose() { _selfReference = nullptr; }
+	void _s2cWakeForDeath() {}
+	void _s2cRetire() {}
+	dtape_spawn_port_actions_t* _takeSpawnPortsLocked() { return nullptr; }
+	void dropRpcRingLane();
+	static void kernelAsync(std::function<void()> fn);
+#else
 	void notifyDead() { std::abort(); }
 	void _scheduleRelease() { std::abort(); }
+#endif
 };
 struct Server {
 	// tests that resume microthreads set this; the others never schedule one

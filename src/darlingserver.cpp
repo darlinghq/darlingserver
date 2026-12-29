@@ -60,6 +60,8 @@
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
+#include <darlingserver/system-config.hpp>
+#include <darlingserver/translation-job.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
@@ -1027,11 +1029,22 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	}
 
 	std::string opts = "lowerdir=" + DarlingServer::Config::libexecPath() + ",upperdir=" + upper + ",workdir=" + work;
-	if (mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off").c_str()) != 0 &&
-		(errno != EINVAL || mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0))
-	{
-		fprintf(stderr, "Cannot mount overlay: %s\n", strerror(errno));
-		return -1;
+	// In a user namespace overlayfs cannot write trusted.overlay.* marks, so it needs userxattr to rename
+	// or re-create folders. Not for Root, whose prefixes can hold trusted.* marks, which userxattr ignores.
+	bool rootless = runMode == DarlingServer::RunMode::Mode::Rootless;
+	std::vector<const char*> attempts = { ",index=off", "" };
+	if (rootless) {
+		attempts.insert(attempts.begin(), ",index=off,userxattr");
+	}
+	size_t attempt = 0;
+	while (mount("overlay", merged.c_str(), "overlay", 0, (opts + attempts[attempt]).c_str()) != 0) {
+		if (errno != EINVAL || ++attempt == attempts.size()) {
+			fprintf(stderr, "Cannot mount overlay: %s\n", strerror(errno));
+			return -1;
+		}
+	}
+	if (rootless && attempt > 0) {
+		fprintf(stderr, "Mounted the overlay without userxattr: folder renames and re-creation will fail in this prefix\n");
 	}
 
 	int mergedFd = moveOntoPrefix(merged, prefixFd);
@@ -1147,6 +1160,21 @@ static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid) {
 	});
 };
 
+// A directory of the prefix that was made where the image had none must not keep hiding what the image
+// has there now. overlayfs keeps the mark in trusted.*, which only root can remove, or, for the rootless
+// mount with userxattr (mountOverlayfs), in user.*.
+static void showImageDirectoriesInPrefix(int prefixFd) {
+	const std::string& libexec = DarlingServer::Config::libexecPath();
+	int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (lowerFd < 0) {
+		fprintf(stderr, "Cannot open %s: %s\n", libexec.c_str(), strerror(errno));
+		return;
+	}
+	const char* mark = runMode == DarlingServer::RunMode::Mode::Rootless ? "user.overlay.opaque" : "trusted.overlay.opaque";
+	DarlingServer::PrefixSetup::showImageDirectories(lowerFd, prefixFd, mark);
+	close(lowerFd);
+};
+
 // The directories of the system image are mirrored into the prefix when it is created, so that the user owns
 // them and can create files in them (a root-owned directory that only exists in the read-only lower layer
 // refuses the user, also as the guest's root). A newer Darling can bring directories the prefix has never
@@ -1197,7 +1225,7 @@ static bool imageIdentity(std::string& identity) {
 	long long newest = 0;
 	size_t count = 0;
 	measureImage(fd, 0, newest, count);
-	identity = "1 " + std::to_string(newest) + " " + std::to_string(count) + "\n";
+	identity = "2 " + std::to_string(newest) + " " + std::to_string(count) + "\n";
 	return count > 0;
 };
 
@@ -1499,6 +1527,9 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "The Darling image has changed: updating the directories of the prefix\n");
 		}
 		if (fix_permissions || imageChanged) {
+			if (fsMode != FsMode::Copy) {
+				showImageDirectoriesInPrefix(prefixFd);
+			}
 			if (!mirrorDirectoriesIntoPrefix(prefixFd, userUID, userGID)) {
 				fprintf(stderr, "Cannot create the prefix's directories\n");
 				if (fix_permissions) {
@@ -1550,8 +1581,9 @@ int main(int argc, char** argv) {
 	regain_privileges();
 
 	// Tell the parent we're ready
+	// The pipe stays open: if launchd exits, its status goes to the launcher through it (monitorInitProcess()).
 	write(pipefd, ".", 1);
-	close(pipefd);
+	fcntl(pipefd, F_SETFD, FD_CLOEXEC);
 
 	setsid();
 
@@ -1699,9 +1731,17 @@ int main(int argc, char** argv) {
 	detachStdio();
 	leaveEvidence(prefix);
 
+	auto translationSettings = DarlingServer::TranslationJob::settingsFor(prefix, DarlingServer::Config::libexecPath(), geteuid());
+	translationSettings.turnedOff = [] {
+		return DarlingServer::SystemConfig::sharedInstance().current().disable_shared_cache_translation != 0;
+	};
+	DarlingServer::TranslationJob::start(std::move(translationSettings));
+
 	// tell the child to go ahead; the socket has been created
 	sendReadyByte(childWaitFDs[1]);
 	close(childWaitFDs[1]);
+
+	server->monitorInitProcess(launchdGlobalPID, pipefd);
 
 	// start the main loop
 	server->start();

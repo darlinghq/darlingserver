@@ -38,6 +38,14 @@ DSERVER_RPC_WIRE_BEGIN
 // Like Linux's ERESTARTSYS (the same value), it never reaches the application: the RPC wrapper retries.
 #define DSERVER_RPC_RESTART 512
 
+// The answer to a mach_msg_overwrite whose receive took a message that a signal kept the server from delivering
+// (it maps the message's out-of-line memory in the caller). The server holds the message for the calling thread.
+// The call must be made again after the signal, directly to the server, with DSERVER_MACH_RCV_HELD, the same
+// receive buffer, and without MACH_SEND_MSG: what it had to send has been sent. The option is a bit a user can
+// never pass (MACH_SEND_KERNEL, with a meaning of its own for calls that send: see below).
+#define DSERVER_RPC_RESTART_RECEIVE 513
+#define DSERVER_MACH_RCV_HELD 0x00400000
+
 // mach_msg_overwrite with out-of-line memory the sender deallocates (MIG's
 // [dealloc] data). Removing that memory from the sender is a server-to-client
 // call into it (an munmap) for every buffer, so the sender frees it itself:
@@ -310,6 +318,12 @@ typedef struct dserver_kqchan_reply_proc_read {
 // server-to-client RPC calls
 //
 
+// The call number of these calls and their replies ("52ccall" -> "s2c call").
+#define DSERVER_S2C_CALL_NUMBER 0x52cca12
+// The number they had before they got a sequence number. It is only used to recognize a client and a server that come
+// from different builds, which would otherwise wait for each other.
+#define DSERVER_S2C_CALL_NUMBER_WITHOUT_SEQUENCE 0x52cca11
+
 enum dserver_s2c_msgnum {
 	dserver_s2c_msgnum_invalid = 0,
 	dserver_s2c_msgnum_mmap,
@@ -323,6 +337,9 @@ typedef enum dserver_s2c_msgnum dserver_s2c_msgnum_t;
 typedef struct dserver_s2c_callhdr {
 	int call_number;
 	dserver_s2c_msgnum_t s2c_number;
+	// names this call to this thread; the client copies it to the reply. A signal can interrupt the client while it
+	// performs a call, and the handler may then have to answer newer calls first (or never return).
+	uint32_t sequence;
 } dserver_s2c_callhdr_t;
 
 typedef struct dserver_s2c_replyhdr {
@@ -331,6 +348,7 @@ typedef struct dserver_s2c_replyhdr {
 	int tid;
 	int architecture;
 	dserver_s2c_msgnum_t s2c_number;
+	uint32_t sequence;
 } dserver_s2c_replyhdr_t;
 
 typedef struct dserver_s2c_call_mmap {
@@ -399,9 +417,9 @@ typedef union dserver_s2c_call {
 //
 
 /**
- * The system configuration holds the values of the `org.darlinghq.security`
- * preferences domain that darlingserver is the authority for. A guest daemon
- * reads the domain through CFPreferences and pushes it with
+ * The system configuration holds the values of the `org.darlinghq.security` and
+ * `org.darlinghq.translation` preferences domains that darlingserver is the
+ * authority for. A guest daemon reads the domains and pushes them with
  * `set_system_config`; darlingserver itself parses no plists.
  *
  * Until the first push, darlingserver uses built-in defaults (no enforcement).
@@ -424,13 +442,15 @@ typedef union dserver_s2c_call {
 #define DSERVER_SYSTEM_CONFIG_HAS_SEAL_IMAGES         (1u << 2)
 #define DSERVER_SYSTEM_CONFIG_HAS_TRUST_STORE_PATH    (1u << 3)
 #define DSERVER_SYSTEM_CONFIG_HAS_DISABLE_POINTER_AUTHENTICATION (1u << 4)
+#define DSERVER_SYSTEM_CONFIG_HAS_DISABLE_SHARED_CACHE_TRANSLATION (1u << 5)
 
 #define DSERVER_SYSTEM_CONFIG_HAS_ALL ( \
 		DSERVER_SYSTEM_CONFIG_HAS_CODE_SIGNING_POLICY | \
 		DSERVER_SYSTEM_CONFIG_HAS_CSR_ACTIVE_CONFIG | \
 		DSERVER_SYSTEM_CONFIG_HAS_SEAL_IMAGES | \
 		DSERVER_SYSTEM_CONFIG_HAS_TRUST_STORE_PATH | \
-		DSERVER_SYSTEM_CONFIG_HAS_DISABLE_POINTER_AUTHENTICATION \
+		DSERVER_SYSTEM_CONFIG_HAS_DISABLE_POINTER_AUTHENTICATION | \
+		DSERVER_SYSTEM_CONFIG_HAS_DISABLE_SHARED_CACHE_TRANSLATION \
 	)
 
 // values of `CodeSigningPolicy` ("off", "warn" and "enforce" in the domain)
@@ -486,9 +506,11 @@ typedef struct dserver_system_config {
 	uint32_t disable_pointer_authentication;
 
 	/**
-	 * Must be zero.
+	 * 0 or 1. Default: 0. When 1, darlingserver does not have the parts of dyld shared caches that arm64
+	 * programs use translated ahead of time, and mldr neither records those parts nor uses translations
+	 * that exist.
 	 */
-	uint32_t reserved;
+	uint32_t disable_shared_cache_translation;
 
 	/**
 	 * Number of pushes accepted so far; 0 means the built-in defaults are in effect.

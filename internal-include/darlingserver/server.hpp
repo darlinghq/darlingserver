@@ -44,6 +44,10 @@ namespace DarlingServer {
 		int _listenerSocket;
 		std::string _prefix;
 		std::string _socketPath;
+		// The clients' watch on the server's life: a FIFO nothing is ever written to, which the server holds open.
+		// A client asks for a SIGKILL from its end, and the kernel sends it when the server's end closes.
+		std::string _alivePath;
+		int _aliveFD;
 		int _epollFD;
 		MessageQueue _inbox;
 		MessageQueue _outbox;
@@ -105,6 +109,13 @@ namespace DarlingServer {
 
 
 		void monitorProcess(std::shared_ptr<Process> process);
+
+		/**
+		 * Ends the server when launchd's process (a child of the server) exits, as nothing in the container can
+		 * run without it, and writes its wait status to `launcherPipe` for a launcher that is still waiting for
+		 * the container to start.
+		 */
+		void monitorInitProcess(pid_t pid, int launcherPipe);
 
 		std::string prefix() const;
 

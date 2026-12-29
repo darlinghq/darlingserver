@@ -345,6 +345,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->category_role = TASK_UNSPECIFIED;
 	task->sq_region = NULL;
 	task->guard_violations_logged = 0;
+	task->lost_receive_logged = false;
 	libsimple_lock_init(&task->debug_state_lock);
 	task->debug_state_set = false;
 	memset(task->debug_state, 0, sizeof(task->debug_state));
@@ -376,6 +377,9 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		task->bsd_proc->p_pgrpid = old->p_pgrpid;
 		task->bsd_proc->p_uniqueid = old->p_uniqueid;
 		task->bsd_proc->p_puniqueid = old->p_puniqueid;
+		// so does P_LSIGEXC: whoever traces the process goes on getting its signals as exceptions, starting with the
+		// SIGTRAP that reports the exec
+		task->has_sigexc = parent_task->has_sigexc;
 	} else if (parent_task && parent_task->bsd_proc) {
 		task->bsd_proc->p_ppid = parent_task->bsd_proc->p_pid;
 		task->bsd_proc->p_puniqueid = parent_task->bsd_proc->p_uniqueid;
@@ -586,6 +590,7 @@ void dtape_task_destroy(dtape_task_t* task) {
 	bank_task_destroy(&task->xnu_task);
 	ledger_dereference(task->xnu_task.ledger);
 
+	dtape_map_forget_abandoned_receives(task->xnu_task.map);
 	dtape_vm_map_destroy(task->xnu_task.map);
 
 	is_release(task->xnu_task.itk_space);
@@ -678,6 +683,10 @@ void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
 	}
 };
 
+bool dtape_task_sigexc_enabled(dtape_task_t* task) {
+	return task->has_sigexc;
+};
+
 void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
 	libsimple_lock_lock(&task->sigexc_stop_lock);
 	++task->sigexc_stops;
@@ -705,6 +714,27 @@ bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number) {
 	}
 	libsimple_lock_unlock(&task->sigexc_stop_lock);
 	return stopped;
+};
+
+void dtape_task_classic_suspend(dtape_task_t* task) {
+	task_suspend_internal(&task->xnu_task);
+};
+
+void dtape_task_classic_unsuspend(dtape_task_t* task) {
+	task_resume_internal(&task->xnu_task);
+};
+
+void dtape_task_classic_report(dtape_task_t* task, int bsd_signal_number) {
+	libsimple_lock_lock(&task->sigexc_stop_lock);
+	task->sigexc_stop_signal = bsd_signal_number;
+	task->sigexc_stop_unreported = true;
+	libsimple_lock_unlock(&task->sigexc_stop_lock);
+};
+
+void dtape_task_classic_clear_report(dtape_task_t* task) {
+	libsimple_lock_lock(&task->sigexc_stop_lock);
+	task->sigexc_stop_unreported = false;
+	libsimple_lock_unlock(&task->sigexc_stop_lock);
 };
 
 bool dtape_task_try_resume(dtape_task_t* task) {
@@ -924,6 +954,22 @@ kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mac
 #endif
 };
 
+#ifndef TASK_BASIC_INFO_64_2
+// <mach/task_info.h> has the flavor for arm64 only, where it is TASK_BASIC_INFO: a translated arm64 program asks an x86
+// server for it
+#define TASK_BASIC_INFO_64_2 18
+struct task_basic_info_64_2 {
+	integer_t suspend_count;
+	mach_vm_size_t virtual_size;
+	mach_vm_size_t resident_size;
+	time_value_t user_time;
+	time_value_t system_time;
+	policy_t policy;
+} __attribute__((packed, aligned(4)));
+#define TASK_BASIC_INFO_64_2_COUNT (sizeof(struct task_basic_info_64_2) / sizeof(natural_t))
+_Static_assert(TASK_BASIC_INFO_64_2_COUNT == 10, "the size of task_basic_info_64_2");
+#endif
+
 kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
 	if (xtask == TASK_NULL) {
 		return KERN_INVALID_ARGUMENT;
@@ -934,9 +980,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 	switch (flavor) {
 		case TASK_BASIC_INFO_32:
 		case TASK_BASIC_INFO_64:
-#ifdef TASK_BASIC_INFO_64_2
 		case TASK_BASIC_INFO_64_2:
-#endif
 		case MACH_TASK_BASIC_INFO: {
 			uint64_t utimeus;
 			uint64_t stimeus;
@@ -995,7 +1039,6 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
 				info->policy = POLICY_TIMESHARE;
-#ifdef TASK_BASIC_INFO_64_2
 			} else if (flavor == TASK_BASIC_INFO_64_2) {
 				struct task_basic_info_64_2* info = (void*)task_info_out;
 
@@ -1013,7 +1056,6 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
 				info->policy = POLICY_TIMESHARE;
-#endif
 			} else {
 				struct mach_task_basic_info* info = (void*)task_info_out;
 

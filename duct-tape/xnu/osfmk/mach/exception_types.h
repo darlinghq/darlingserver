@@ -123,13 +123,31 @@
  *	the thread identity and state.
  */
 
+#ifdef __DARLING__
+#define EXCEPTION_IDENTITY_PROTECTED   4
+/*	Send a catch_mach_exception_raise_identity_protected message, which
+ *	has the thread's id and an identity token of the task.
+ */
+
+#define EXCEPTION_STATE_IDENTITY_PROTECTED   5
+/*	The same with the thread state.
+ */
+
+#define MACH_EXCEPTION_BACKTRACE_PREFERRED   0x20000000
+/*	prefer a message with a backtrace where there is one; there never is  */
+#endif // __DARLING__
+
 #define MACH_EXCEPTION_ERRORS           0x40000000
 /*	include additional exception specific errors, not used yet.  */
 
 #define MACH_EXCEPTION_CODES            0x80000000
 /*	Send 64-bit code and subcode in the exception header */
 
+#ifdef __DARLING__
+#define MACH_EXCEPTION_MASK             (MACH_EXCEPTION_CODES | MACH_EXCEPTION_ERRORS | MACH_EXCEPTION_BACKTRACE_PREFERRED)
+#else
 #define MACH_EXCEPTION_MASK             (MACH_EXCEPTION_CODES | MACH_EXCEPTION_ERRORS)
+#endif // __DARLING__
 /*
  * Masks for exception definitions, above
  * bit zero is unused, therefore 1 word = 31 exception types

@@ -11,6 +11,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 using namespace DarlingServer::PrefixSetup;
@@ -246,6 +247,43 @@ static void testMirrorUnwritableDirectory() {
 	chmod(at("u/upper/System/Frameworks").c_str(), 0755);
 }
 
+// A directory the prefix made where the image had none is marked opaque by overlayfs; once the image has a
+// directory there, the mark goes, at any depth. The test uses a mark an ordinary user can set.
+static void testShowImageDirectories() {
+	const char* mark = "user.overlay.opaque";
+	mkdirs("o");
+	mkdirs("o/lower");
+	mkdirs("o/lower/Panes");
+	mkdirs("o/lower/Panes/A.pane");
+	mkdirs("o/lower/redirected");
+	mkdirs("o/upper");
+	mkdirs("o/upper/Panes");
+	mkdirs("o/upper/Panes/A.pane");
+	mkdirs("o/upper/Own");
+	writeFile("o/upper/Panes/user-file", "x", 0644, 1000);
+	makeOutside("o/outside");
+	mkdirs("o/outside/dir");
+	makeLink("../outside/dir", "o/upper/redirected", 1000);
+	const char* marked[] = { "o/upper/Panes", "o/upper/Panes/A.pane", "o/upper/Own", "o/outside/dir" };
+	for (const char* rel: marked) {
+		if (setxattr(at(rel).c_str(), mark, "y", 1, 0) != 0) {
+			std::printf("SKIP opaque marks: no user extended attributes here\n");
+			return;
+		}
+	}
+
+	int lower = openDir("o/lower"), upper = openDir("o/upper");
+	showImageDirectories(lower, upper, mark);
+	close(lower);
+	close(upper);
+
+	auto isMarked = [mark](const char* rel) { return getxattr(at(rel).c_str(), mark, nullptr, 0) >= 0; };
+	CHECK(!isMarked("o/upper/Panes") && !isMarked("o/upper/Panes/A.pane"), "directories the image has are no longer opaque");
+	CHECK(isMarked("o/upper/Own"), "a directory the image does not have keeps its mark");
+	CHECK(isMarked("o/outside/dir"), "a link in the user's tree is not followed");
+	CHECK(exists("o/upper/Panes/user-file"), "the user's entries stay");
+}
+
 // The files of /etc that are changed in place become the user's own; what the user has is kept.
 static void testMirrorEditedFiles() {
 	mkdirs("e");
@@ -456,6 +494,74 @@ static void testInterruptedCopy() {
 	close(lower);
 }
 
+// An alias of the install gives way to what a later image ships at that path; no other link does.
+static void testReplacedAliases() {
+	const std::string frameworks = "System/iOSSupport/System/Library/Frameworks";
+	const std::string privateFrameworks = "System/iOSSupport/System/Library/PrivateFrameworks";
+	const std::string swift = "System/iOSSupport/usr/lib/swift";
+	mkdirs("alias");
+	for (const std::string root: { "alias/lower", "alias/upper" }) {
+		for (const std::string& dir: { frameworks, privateFrameworks, swift, std::string("Elsewhere") }) {
+			std::string path = root + "/" + dir;
+			for (size_t slash = path.find('/', strlen("alias/")); ; slash = path.find('/', slash + 1)) {
+				if (mkdir(at(path.substr(0, slash)).c_str(), 0755) != 0 && errno != EEXIST) {
+					std::perror(path.c_str());
+					std::exit(2);
+				}
+				if (slash == std::string::npos) {
+					break;
+				}
+			}
+		}
+	}
+	const std::string lower = "alias/lower/", upper = "alias/upper/";
+	const std::string up4 = "../../../../Library/", up5 = "../../../../../usr/lib/swift/";
+
+	// what the image ships now
+	for (const std::string& path: { frameworks + "/Twin.framework", frameworks + "/Half.framework", frameworks + "/Theirs.framework",
+			privateFrameworks + "/Twin.framework", std::string("Elsewhere/Twin.framework") }) {
+		mkdirs(lower + path);
+		writeFile(lower + path + "/Twin", "twin", 0755, 3000);
+		writeFile(lower + path + "/second", "second", 0644, 3000);
+	}
+	writeFile(lower + swift + "/libTwin.dylib", "twin library", 0755, 3000);
+	writeFile(lower + swift + "/libTheirs.dylib", "twin library", 0755, 3000);
+	makeLink((up4 + "Frameworks/Still.framework").c_str(), lower + frameworks + "/Still.framework", 3000);
+
+	// what an older install left, newer than the image to show that the time plays no part
+	makeLink((up4 + "Frameworks/Twin.framework").c_str(), upper + frameworks + "/Twin.framework", 4000);
+	makeLink((up4 + "PrivateFrameworks/Twin.framework").c_str(), upper + privateFrameworks + "/Twin.framework", 4000);
+	makeLink((up5 + "libTwin.dylib").c_str(), upper + swift + "/libTwin.dylib", 4000);
+	makeLink((up4 + "Frameworks/Still.framework").c_str(), upper + frameworks + "/Still.framework", 3000);
+	// an earlier start removed the link and ended while the directory was being filled
+	mkdirs(upper + frameworks + "/Half.framework");
+	writeFile(upper + frameworks + "/Half.framework/second", "second", 0644, 3000);
+	// the user's: another target, and our target at a path where the install makes no alias
+	makeLink((up4 + "Frameworks/Other.framework").c_str(), upper + frameworks + "/Theirs.framework", 1000);
+	makeLink("../../../../../usr/lib/other.dylib", upper + swift + "/libTheirs.dylib", 1000);
+	makeLink((up4 + "Frameworks/Twin.framework").c_str(), upper + "Elsewhere/Twin.framework", 1000);
+
+	int from = openDir("alias/lower"), to = openDir("alias/upper");
+	CHECK(fillTree(from, to) && linkTarget(upper + frameworks + "/Twin.framework") == up4 + "Frameworks/Twin.framework",
+		"filling only what is missing replaces no alias");
+	CHECK(copyTree(from, to, false), "the update of a copy with older aliases succeeds");
+	close(from);
+	close(to);
+
+	struct stat st;
+	CHECK(lstatOk(upper + frameworks + "/Twin.framework", st) && S_ISDIR(st.st_mode) &&
+		readFile(upper + frameworks + "/Twin.framework/Twin") == "twin", "a framework's alias gives way to the image's directory");
+	CHECK(lstatOk(upper + privateFrameworks + "/Twin.framework", st) && S_ISDIR(st.st_mode), "a private framework's alias does");
+	CHECK(lstatOk(upper + swift + "/libTwin.dylib", st) && S_ISREG(st.st_mode) && readFile(upper + swift + "/libTwin.dylib") == "twin library",
+		"a Swift library's alias gives way to the image's file");
+	CHECK(linkTarget(upper + frameworks + "/Still.framework") == up4 + "Frameworks/Still.framework", "an alias the image still has stays");
+	CHECK(readFile(upper + frameworks + "/Half.framework/Twin") == "twin" &&
+		readFile(upper + frameworks + "/Half.framework/second") == "second", "a half filled directory is completed");
+	CHECK(linkTarget(upper + frameworks + "/Theirs.framework") == up4 + "Frameworks/Other.framework", "a link with another target stays");
+	CHECK(linkTarget(upper + swift + "/libTheirs.dylib") == "../../../../../usr/lib/other.dylib", "so does one in place of a file");
+	CHECK(linkTarget(upper + "Elsewhere/Twin.framework") == up4 + "Frameworks/Twin.framework", "the same target at another path stays");
+}
+
 // Without root the owners cannot be given; the set-ID bits, which would name the copier, are dropped.
 static void testCopyWithoutOwners() {
 	mkdirs("n");
@@ -610,8 +716,10 @@ int main(int argc, char** argv) {
 	testMirror();
 	testMirrorUnwritableDirectory();
 	testMirrorEditedFiles();
+	testShowImageDirectories();
 	testCopy();
 	testCopyWithoutOwners();
+	testReplacedAliases();
 	testCopiedLinks();
 	testLinkDescriptorLimit();
 	testInterruptedCopy();

@@ -114,77 +114,196 @@
 #include <sys/kdebug.h>
 
 #ifdef __DARLING__
+#include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/memory.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
+#include <darlingserver/duct-tape/log.h>
 #include <darlingserver/rpc-supplement.h>
 #include <libsimple/lock.h>
 #include <stdlib.h>
 
 /*
- * Messages held for a restarted receive (see mach_msg_receive_results()) by threads that went away
- * before receiving them. A thread is destroyed where messages can't be destroyed (that may send
- * notifications), so they are destroyed by the next thread that enters mach_msg_overwrite_trap().
- * This is what happens on macOS to a message received by a thread that never returns from the
- * signal handler that interrupted it: nobody else gets it.
+ * A message held for a receive that has to be made again (see mach_msg_receive_results()), with the regions already
+ * mapped for its out-of-line memory. It belongs to the thread that received it; the repeated receive names the same
+ * buffer. A thread can hold several: the signal handler that runs before the repeat may make calls of its own.
  */
-struct dtape_abandoned_receive {
-	struct dtape_abandoned_receive *next;
+struct dtape_held_receive {
+	struct dtape_held_receive *next;
 	ipc_kmsg_t kmsg;
 	ipc_object_t object;
+	mach_port_seqno_t seqno;
+	mach_vm_address_t rcv_addr;
+	struct dtape_reserved_region *regions;
+	size_t region_count;
+	/* the regions' map, once the thread has given the message up; VM_MAP_NULL if that map is gone */
+	vm_map_t map;
 };
 
+/* a handler that never returns leaves its message behind, so a thread gives up the oldest beyond this many */
+#ifndef DTAPE_HELD_RECEIVES_MAX
+#define DTAPE_HELD_RECEIVES_MAX 64
+#endif
+
+/*
+ * Messages whose receive will not be made again: the handler never returned (siglongjmp()), or the thread went away.
+ * Nobody else gets such a message, as on macOS. A thread is destroyed where messages can't be destroyed (that may
+ * send notifications) and where the task's memory can't be unmapped, so the next thread that enters
+ * mach_msg_overwrite_trap() destroys the message, and the next one of the same task unmaps the regions.
+ */
 static libsimple_lock_t dtape_abandoned_receives_lock = LIBSIMPLE_LOCK_INITIALIZER;
-static struct dtape_abandoned_receive *dtape_abandoned_receives;
+static struct dtape_held_receive *dtape_abandoned_receives;
 
-void
-dtape_thread_abandon_pending_receive(dtape_thread_t *thread)
+static void dtape_abandon_held_receive(struct dtape_held_receive *held, thread_t thread)
 {
-	struct dtape_abandoned_receive *entry;
-
-	dtape_thread_release_reserved_regions(thread, VM_MAP_NULL);
-
-	if (thread->pending_receive_kmsg == IKM_NULL) {
-		return;
-	}
-
-	entry = malloc(sizeof(*entry));
-	if (entry == NULL) {
-		/* leak it rather than destroy it here */
-		return;
-	}
-	entry->kmsg = thread->pending_receive_kmsg;
-	entry->object = thread->pending_receive_object;
-	thread->pending_receive_kmsg = IKM_NULL;
-	thread->pending_receive_object = IO_NULL;
-
 	libsimple_lock_lock(&dtape_abandoned_receives_lock);
-	entry->next = dtape_abandoned_receives;
-	dtape_abandoned_receives = entry;
+	held->map = thread->task->active ? thread->map : VM_MAP_NULL;
+	held->next = dtape_abandoned_receives;
+	dtape_abandoned_receives = held;
 	libsimple_lock_unlock(&dtape_abandoned_receives_lock);
 }
 
-static void
-dtape_destroy_abandoned_receives(void)
+void
+dtape_thread_abandon_held_receives(dtape_thread_t *thread)
 {
-	struct dtape_abandoned_receive *entry;
+	dtape_thread_release_reserved_regions(thread, VM_MAP_NULL);
+
+	while (thread->held_receives != NULL) {
+		struct dtape_held_receive *held = thread->held_receives;
+		thread->held_receives = held->next;
+		dtape_abandon_held_receive(held, &thread->xnu_thread);
+	}
+}
+
+/* the task is going away, and its memory with it */
+void dtape_map_forget_abandoned_receives(vm_map_t map)
+{
+	libsimple_lock_lock(&dtape_abandoned_receives_lock);
+	for (struct dtape_held_receive *held = dtape_abandoned_receives; held != NULL; held = held->next) {
+		if (held->map == map) {
+			held->map = VM_MAP_NULL;
+		}
+	}
+	libsimple_lock_unlock(&dtape_abandoned_receives_lock);
+}
+
+static void dtape_destroy_abandoned_receives(void)
+{
+	vm_map_t map = current_map();
 
 	if (__atomic_load_n(&dtape_abandoned_receives, __ATOMIC_RELAXED) == NULL) {
 		return;
 	}
 
-	libsimple_lock_lock(&dtape_abandoned_receives_lock);
-	entry = dtape_abandoned_receives;
-	dtape_abandoned_receives = NULL;
-	libsimple_lock_unlock(&dtape_abandoned_receives_lock);
+	for (;;) {
+		struct dtape_held_receive **link;
+		struct dtape_held_receive *held;
+		ipc_kmsg_t kmsg;
+		ipc_object_t object;
+		boolean_t finish;
 
-	while (entry != NULL) {
-		struct dtape_abandoned_receive *next = entry->next;
-		ipc_kmsg_destroy(entry->kmsg);
-		io_release(entry->object);
-		free(entry);
-		entry = next;
+		libsimple_lock_lock(&dtape_abandoned_receives_lock);
+		link = &dtape_abandoned_receives;
+		while ((held = *link) != NULL) {
+			finish = held->map == map || held->map == VM_MAP_NULL || held->region_count == 0;
+			if (finish || held->kmsg != IKM_NULL) {
+				break;
+			}
+			/* only its regions are left, which are another task's */
+			link = &held->next;
+		}
+		if (held == NULL) {
+			libsimple_lock_unlock(&dtape_abandoned_receives_lock);
+			return;
+		}
+		kmsg = held->kmsg;
+		object = held->object;
+		held->kmsg = IKM_NULL;
+		held->object = IO_NULL;
+		if (finish) {
+			*link = held->next;
+		}
+		/*
+		 * An entry with regions in another task's map stays on the list: that task can be destroyed as soon as
+		 * the lock is released, and dtape_map_forget_abandoned_receives() has to find the entry then.
+		 */
+		libsimple_lock_unlock(&dtape_abandoned_receives_lock);
+
+		if (kmsg != IKM_NULL) {
+			ipc_kmsg_destroy(kmsg);
+			io_release(object);
+		}
+		if (!finish) {
+			continue;
+		}
+		if (held->map == map) {
+			for (size_t i = 0; i < held->region_count; ++i) {
+				vm_map_remove(map, held->regions[i].address,
+				    vm_map_round_page(held->regions[i].address + held->regions[i].size, VM_MAP_PAGE_MASK(map)), 0);
+			}
+		}
+		free(held->regions);
+		free(held);
 	}
+}
+
+/* holds the message for the thread's repeated receive, with the regions reserved for it so far */
+static boolean_t dtape_hold_receive(dtape_thread_t *thread, ipc_kmsg_t kmsg, ipc_object_t object, mach_port_seqno_t seqno,
+    mach_vm_address_t rcv_addr)
+{
+	struct dtape_held_receive *held = malloc(sizeof(*held));
+	size_t count = 0;
+
+	if (held == NULL) {
+		return FALSE;
+	}
+	*held = (struct dtape_held_receive){
+		.next = thread->held_receives,
+		.kmsg = kmsg,
+		.object = object,
+		.seqno = seqno,
+		.rcv_addr = rcv_addr,
+		.regions = thread->reserved_regions,
+		.region_count = thread->reserved_region_count,
+	};
+	thread->reserved_regions = NULL;
+	thread->reserved_region_count = 0;
+	thread->held_receives = held;
+
+	for (struct dtape_held_receive **link = &thread->held_receives; *link != NULL; link = &(*link)->next) {
+		if (++count > DTAPE_HELD_RECEIVES_MAX) {
+			struct dtape_held_receive *oldest = *link;
+			*link = NULL;
+			dtape_abandon_held_receive(oldest, &thread->xnu_thread);
+			break;
+		}
+	}
+	return TRUE;
+}
+
+/* gives the thread the message held for its receive into `rcv_addr`, or returns NULL */
+static struct dtape_held_receive* dtape_take_held_receive(dtape_thread_t *thread, mach_vm_address_t rcv_addr)
+{
+	struct dtape_held_receive *held = thread->held_receives;
+
+	while (held != NULL && held->rcv_addr != rcv_addr) {
+		held = held->next;
+	}
+	if (held == NULL) {
+		return NULL;
+	}
+	/* newer ones are of handlers that are gone, now that the call they interrupted goes on */
+	while (thread->held_receives != held) {
+		struct dtape_held_receive *newer = thread->held_receives;
+		thread->held_receives = newer->next;
+		dtape_abandon_held_receive(newer, &thread->xnu_thread);
+	}
+	thread->held_receives = held->next;
+
+	dtape_thread_release_reserved_regions(thread, thread->xnu_thread.map);
+	thread->reserved_regions = held->regions;
+	thread->reserved_region_count = held->region_count;
+	return held;
 }
 #endif /* __DARLING__ */
 
@@ -511,21 +630,18 @@ mach_msg_receive_results_for_receiver(
 	if (restart_allowed) {
 		if (dtape_kmsg_reserve_out_of_line(kmsg, map) != KERN_SUCCESS &&
 		    dtape_hooks->current_thread_take_s2c_interrupted() &&
-		    dthread->pending_receive_kmsg == IKM_NULL) {
+		    dtape_hold_receive(dthread, kmsg, object, seqno, rcv_addr)) {
 			/*
 			 * Mapping the message's out-of-line memory in this task was interrupted: a signal is being
 			 * delivered to this thread. XNU never fails a receive (or loses its message) because of that,
-			 * so hold the message, which is still intact, and have libsystem_kernel make the same call
-			 * again once the signal has been handled; that call gets this message (see
-			 * mach_msg_overwrite_trap()). The regions mapped so far are kept for it.
+			 * so hold the message, which is still intact, and have libsystem_kernel make the receive again
+			 * (without the send, if the call had one) once the signal has been handled. That call gets this
+			 * message (see mach_msg_overwrite_trap()).
 			 */
-			dthread->pending_receive_kmsg = kmsg;
-			dthread->pending_receive_object = object;
-			dthread->pending_receive_seqno = seqno;
 			if (sizep) {
 				*sizep = 0;
 			}
-			return -DSERVER_RPC_RESTART;
+			return -DSERVER_RPC_RESTART_RECEIVE;
 		}
 		/* any other failure is reported by the copyout, as without the reservation */
 		io_release(object);
@@ -717,6 +833,10 @@ mach_msg_overwrite_trap(
 	if (ool_dthread != NULL)
 		ool_dthread->ool_copied_in = false;
 
+#ifdef __DARLING__
+	boolean_t repeats_receive = (option & DSERVER_MACH_RCV_HELD) && !(option & MACH_SEND_MSG);
+#endif /* __DARLING__ */
+
 	/* Only accept options allowed by the user */
 	option &= MACH_MSG_OPTION_USER;
 
@@ -820,6 +940,53 @@ mach_msg_overwrite_trap(
 		ipc_object_t object;
 		ipc_mqueue_t mqueue;
 
+#ifdef __DARLING__
+		struct dtape_held_receive *held = NULL;
+		if (repeats_receive && ool_dthread != NULL) {
+			held = dtape_take_held_receive(ool_dthread, rcv_msg_addr != 0 ? rcv_msg_addr : msg_addr);
+		}
+		if (held != NULL) {
+			/*
+			 * The receive made again after a signal: it gets the message it had already taken, also if the
+			 * port's receive right is gone by now. mach_msg_receive_results() releases the held reference.
+			 */
+			self->ith_msg_addr = held->rcv_addr;
+			self->ith_object = held->object;
+			self->ith_rsize = rcv_size;
+			self->ith_msize = 0;
+			self->ith_option = option;
+			self->ith_receiver_name = MACH_PORT_NULL;
+			self->ith_continuation = thread_syscall_return;
+			self->ith_knote = ITH_KNOTE_NULL;
+			self->ith_kmsg = held->kmsg;
+			self->ith_seqno = held->seqno;
+			self->ith_state = MACH_MSG_SUCCESS;
+			free(held);
+			ool_dthread->receive_auxiliary = (typeof(ool_dthread->receive_auxiliary)){
+				.enabled = args->rcv_vector,
+				.address = args->rcv_auxiliary_size ? args->rcv_auxiliary : 0,
+				.capacity = args->rcv_auxiliary_size,
+			};
+			ool_dthread->receive_restart_allowed = true;
+			mr = mach_msg_receive_results(NULL);
+			goto end;
+		}
+		if (repeats_receive) {
+			/*
+			 * The message is lost: the thread held more than DTAPE_HELD_RECEIVES_MAX. Another one may never come,
+			 * so don't wait for it; report that the received message couldn't be delivered.
+			 */
+			dtape_task_t *task = dtape_task_for_xnu_task(current_task());
+			if (!__atomic_exchange_n(&task->lost_receive_logged, true, __ATOMIC_RELAXED)) {
+				dtape_log_error("%d: a received Mach message was dropped, because signals interrupted more than %d receives of a "
+				    "thread at once; mach_msg() fails with MACH_RCV_BODY_ERROR (logged once per process)",
+				    task->saved_pid, DTAPE_HELD_RECEIVES_MAX);
+			}
+			mr = MACH_RCV_BODY_ERROR;
+			goto end;
+		}
+#endif /* __DARLING__ */
+
 		mr = ipc_mqueue_copyin(space, rcv_name, &mqueue, &object);
 		if (mr != MACH_MSG_SUCCESS) {
 			goto end;
@@ -858,20 +1025,8 @@ mach_msg_overwrite_trap(
 			.address = args->rcv_auxiliary_size ? args->rcv_auxiliary : 0,
 			.capacity = args->rcv_auxiliary_size,
 		};
-		/* only a receive-only call can be made again without repeating anything (see mach_msg_receive_results()) */
-		rcv_dthread->receive_restart_allowed = !(option & MACH_SEND_MSG);
-		if (rcv_dthread->pending_receive_kmsg != IKM_NULL && rcv_dthread->pending_receive_object == object) {
-			/* the receive restarted after a signal: it gets the message it had already dequeued */
-			self->ith_kmsg = rcv_dthread->pending_receive_kmsg;
-			self->ith_seqno = rcv_dthread->pending_receive_seqno;
-			self->ith_state = MACH_MSG_SUCCESS;
-			rcv_dthread->pending_receive_kmsg = IKM_NULL;
-			rcv_dthread->pending_receive_object = IO_NULL;
-			/* the held reference; mach_msg_receive_results() releases the one taken by ipc_mqueue_copyin() */
-			io_release(object);
-			mr = mach_msg_receive_results(NULL);
-			goto end;
-		}
+		/* the receive can be made again if a signal interrupts it (see mach_msg_receive_results()) */
+		rcv_dthread->receive_restart_allowed = true;
 #endif /* __DARLING__ */
 
 		ipc_mqueue_receive(mqueue, option, rcv_size, msg_timeout, THREAD_ABORTSAFE);

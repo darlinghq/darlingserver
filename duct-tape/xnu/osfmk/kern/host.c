@@ -1304,7 +1304,12 @@ host_set_special_port_from_user(host_priv_t host_priv, int id, ipc_port_t port)
 		return KERN_NO_ACCESS;
 	}
 
+#ifdef __DARLING__
+	// only an immovable send right, as xnu-12377 (see task_set_special_port())
+	if (IP_VALID(port) && port->ip_immovable_send) {
+#else
 	if (IP_VALID(port) && (port->ip_immovable_receive || port->ip_immovable_send)) {
+#endif
 		return KERN_INVALID_RIGHT;
 	}
 

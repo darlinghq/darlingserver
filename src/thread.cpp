@@ -18,6 +18,7 @@
  */
 
 #include "darlingserver/registry.hpp"
+#include <algorithm>
 #include <darlingserver/rpc-ring-lane.hpp>
 #include <darlingserver/thread.hpp>
 #include <darlingserver/process.hpp>
@@ -328,14 +329,23 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 
 	lastThreadIDOffset.store(_tid - static_cast<pid_t>(_nstid), std::memory_order_relaxed);
 
-	// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
-	_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
+	{
+		// a worker that destroys the last thread of the process retires the process, and that releases the task. it
+		// marks the process dead under this lock first, so the task stays until we have our reference on it
+		std::shared_lock processLock(process->_rwlock);
+		if (process->_dead) {
+			throw std::system_error(ESRCH, std::generic_category(), "The process of the new thread has died");
+		}
+
+		// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
+		_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
+		_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
+		_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
+		_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
+		_s2cInterruptExitSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
+	}
 	// a new thread starts with the task-wide debug state, as on XNU (machine_thread_inherit_taskwide)
 	dtape_thread_inherit_debug_state(_dtapeThread);
-	_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
-	_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptExitSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
 
 	threadLog.info() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << (process ? process->id() : -1) << " and NSID " << (process ? process->nsid() : -1);
 };
@@ -376,6 +386,10 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 	std::unique_lock lock(_process->_rwlock);
 	auto it = _process->_threads.find(_nstid);
 	if (it == _process->_threads.end()) {
+		// kernelAsync() runners are not registered with the kernel process; a temporary one ends like this
+		if (_process == Process::kernelProcess()) {
+			return;
+		}
 		throw std::runtime_error("Thread was not registered with Process");
 	}
 	_process->_threads.erase(it);
@@ -1008,6 +1022,15 @@ void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallb
 	getcontext(&_resumeContext);
 };
 
+void DarlingServer::Thread::releaseCurrentContinuation() {
+	if (currentThread().get() != this) {
+		throw std::runtime_error("releaseCurrentContinuation() called on a thread other than the current one");
+	}
+	// Moved out first: the continuation may hold the last reference on something whose destructor looks at us.
+	auto continuation = std::exchange(_currentContinuation, nullptr);
+	continuation = nullptr;
+};
+
 void DarlingServer::Thread::startKernelThread(std::function<void()> startupCallback) {
 	setupKernelThread(startupCallback);
 	resume();
@@ -1164,8 +1187,16 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 		}
 	} while (permanent);
 
+	// this function runs as the thread's continuation, the std::bind object that holds another copy of
+	// `self`. It never returns from here (terminate() suspends for good), so that copy would keep every temporary
+	// runner alive forever, and with it its microthread stack: drop the continuation too. Hold no shared_ptr on
+	// this stack across terminate() either (not even the temporary of `currentThread()->terminate()`): the stack
+	// is abandoned, never unwound. The worker running us and notifyDead()'s self-reference keep the thread alive
+	// until it has left this stack.
 	self = nullptr;
-	DarlingServer::Thread::currentThread()->terminate();
+	DarlingServer::Thread* current = DarlingServer::Thread::currentThread().get();
+	current->releaseCurrentContinuation();
+	current->terminate();
 	__builtin_unreachable();
 };
 
@@ -1176,22 +1207,34 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
 	}();
 
 	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
-	kernelAsyncRunnerQueue.push(fn);
-	if (kernelAsyncRunnersAvailable == 0) {
-		// we need to get some work done, but there are no workers available.
-		// if we have less workers than the max permanent number of workers,
-		// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
-		auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
-		auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
-		thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
-		if (permanent) {
-			permanentKernelAsyncRunners.push_back(std::move(thread));
+	std::exception_ptr spawnFailure;
+	try {
+		kernelAsyncRunnerQueue.push(fn);
+		if (kernelAsyncRunnersAvailable == 0) {
+			// we need to get some work done, but there are no workers available.
+			// if we have less workers than the max permanent number of workers,
+			// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
+			auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
+			auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
+			thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
+			if (permanent) {
+				permanentKernelAsyncRunners.push_back(std::move(thread));
+			}
 		}
+	} catch (...) {
+		// out of memory here (std::bad_alloc, a failed mmap) left the queue lock held, and every runner and
+		// every later kernelAsync() waited for it forever. A job that made it into the queue is still handed to the
+		// runners there are.
+		spawnFailure = std::current_exception();
 	}
 	libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
 
 	// increment the semaphore to let workers know there's work available.
 	dtape_semaphore_up(kernelAsyncRunnerQueueSempahore);
+
+	if (spawnFailure) {
+		std::rethrow_exception(spawnFailure);
+	}
 };
 
 void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
@@ -1365,6 +1408,22 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 	// until thread_resume() is called.
 	dtape_thread_wait_while_user_suspended(_dtapeThread);
 
+	// a classically traced process stops for the signal it is about to take, and takes what its tracer chooses
+	if (auto process = this->process()) {
+		while (pendingSignal() != 0) {
+			auto stop = process->beginClassicStop(pendingSignal());
+			if (stop == Process::ClassicStop::None) {
+				break;
+			}
+			dtape_thread_wait_while_user_suspended(_dtapeThread);
+			if (stop == Process::ClassicStop::Stopped) {
+				setPendingSignal(process->classicResumeSignal());
+				break;
+			}
+			// that was another thread's stop; this signal gets its own
+		}
+	}
+
 	{
 		std::unique_lock lock(_rwlock);
 		_processingSignal = false;
@@ -1411,6 +1470,8 @@ void DarlingServer::Thread::setPendingCallOverride(bool pendingCallOverride) {
  */
 
 static DarlingServer::Log s2cLog("s2c");
+
+static_assert(dserver_callnum_s2c == DSERVER_S2C_CALL_NUMBER);
 
 //
 // S2C calls and the death of the thread they are made on
@@ -1508,6 +1569,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 	// no message is sent while `_rwlock` is held: a send can run a message's failure callback, which takes it
 	std::optional<Message> reply = std::nullopt;
 	bool usingInterrupt = false;
+	uint32_t sequence = 0;
 
 	// an interrupted wait means a signal is being delivered to the current thread (or it is being suspended or killed).
 	// whatever call it is making is abandoned; let that call be restarted once the signal has been handled
@@ -1567,11 +1629,10 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 	{
 		std::unique_lock lock(_rwlock);
 
-		if (_s2cStaleReplyPending) {
-			// an earlier call was abandoned and the client hasn't answered it yet.
-			// it may be in the middle of servicing it (e.g. it was interrupted by a signal while doing so), in which case
-			// it would answer a new call first; and if we're running on its behalf, it can't answer the old call until we return.
-			// so neither sending a new call nor waiting for the old reply is safe; fail this call instead.
+		if (std::any_of(_s2cStaleCalls.begin(), _s2cStaleCalls.end(), [](const auto& call) { return call.usedInterrupt; })) {
+			// an earlier call made through the S2C interrupt was abandoned and the client hasn't answered it yet.
+			// its interrupt handler waits for us and performs nothing but that call; fail this call instead.
+			// (abandoned calls of other kinds don't matter: replies are told apart by their sequence number)
 			lock.unlock();
 			s2cLog.debug() << *this << ": Previous S2C call still unanswered; not sending another one" << s2cLog.endLog;
 			dtape_semaphore_up(_s2cPerformSempahore);
@@ -1625,13 +1686,15 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 		}
 
 		call.setAddress(_address);
+		sequence = ++_s2cSequence;
+		reinterpret_cast<dserver_s2c_callhdr_t*>(call.data().data())->sequence = sequence;
 		_s2cCallInFlight = true;
 	}
 
 	s2cLog.debug() << *this << ": Going to send S2C message" << s2cLog.endLog;
 
 	// a dropped call is never answered, so the wait below would last for ever
-	call.setSendFailureCallback([weakSelf = weak_from_this()](int err) {
+	call.setSendFailureCallback([weakSelf = weak_from_this(), sequence](int err) {
 		auto self = weakSelf.lock();
 		if (!self || !self->_s2cPin(true)) {
 			return;
@@ -1640,18 +1703,20 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 		bool releaseInterrupt = false;
 		{
 			std::unique_lock lock(self->_rwlock);
-			if (self->_s2cCallInFlight && !self->_s2cSendFailed) {
-				self->_s2cSendFailed = true;
-				self->_s2cSendFailedErrno = err;
-				wake = true;
-			} else if (!self->_s2cCallInFlight && self->_s2cStaleReplyPending) {
-				// one S2C call at a time, so the abandoned call this state belongs to is the dropped one; it never
-				// reached the client, so nothing was mapped and nothing is undone
-				releaseInterrupt = self->_s2cStaleReplyUsedInterrupt;
-				self->_s2cStaleReplyPending = false;
-				self->_s2cStaleReplyUsedInterrupt = false;
-				self->_s2cStaleMappingLength = 0;
-				self->_s2cStaleMappingReusable = false;
+			if (self->_s2cCallInFlight && self->_s2cSequence == sequence) {
+				if (!self->_s2cSendFailed) {
+					self->_s2cSendFailed = true;
+					self->_s2cSendFailedErrno = err;
+					wake = true;
+				}
+			} else {
+				// if the call was abandoned meanwhile: it never reached the client, so nothing was mapped and nothing is undone
+				auto& calls = self->_s2cStaleCalls;
+				auto it = std::find_if(calls.begin(), calls.end(), [&](const auto& call) { return call.sequence == sequence; });
+				if (it != calls.end()) {
+					releaseInterrupt = it->usedInterrupt;
+					calls.erase(it);
+				}
 			}
 		}
 		if (wake && self->_s2cReplySempahore) {
@@ -1720,11 +1785,12 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 			return std::nullopt;
 		} else if (interrupted) {
 			// the client has been asked to perform the call (and will still do so), but we're not going to wait for it.
-			// remember that its reply is stale when it arrives, so that it isn't mistaken for the reply to a later call.
-			_s2cStaleReplyPending = true;
-			_s2cStaleReplyUsedInterrupt = usingInterrupt;
-			_s2cStaleMappingLength = staleMappingLength;
-			_s2cStaleMappingReusable = staleMappingReusable;
+			// remember that its reply is stale when it arrives. signal handlers that never return leave calls that are
+			// never answered, so don't keep more than could still be.
+			if (_s2cStaleCalls.size() >= s2cStaleCallsMax) {
+				_s2cStaleCalls.erase(_s2cStaleCalls.begin());
+			}
+			_s2cStaleCalls.push_back({ sequence, usingInterrupt, staleMappingLength, staleMappingReusable });
 			_s2cCallInFlight = false;
 
 			// if we had replies deferred, release them: the client handles the S2C call first (it was sent first),
@@ -2138,9 +2204,9 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	}
 };
 
-bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& userTimeNs, uint64_t& systemTimeNs) const {
+bool DarlingServer::Thread::getStats(uint64_t& userTimeNs, uint64_t& systemTimeNs) const {
 	auto process = this->process();
-	if (!process || isDead() || nameSize == 0) {
+	if (!process || isDead()) {
 		return false;
 	}
 
@@ -2149,7 +2215,6 @@ bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& user
 	if (process == Process::kernelProcess()) {
 		userTimeNs = 0;
 		systemTimeNs = 0;
-		name[0] = '\0';
 		return true;
 	}
 
@@ -2191,16 +2256,6 @@ bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& user
 	}
 	userTimeNs = utime * (1000000000ULL / ticksPerSecond);
 	systemTimeNs = stime * (1000000000ULL / ticksPerSecond);
-
-	std::string comm;
-	{
-		std::ifstream file(base + "/comm");
-		if (!std::getline(file, comm)) {
-			return false;
-		}
-	}
-	std::strncpy(name, comm.c_str(), nameSize - 1);
-	name[nameSize - 1] = '\0';
 
 	return true;
 };
@@ -2319,6 +2374,7 @@ dtape_spawn_port_actions_t* DarlingServer::Thread::_takeSpawnPortsLocked() {
 void DarlingServer::Thread::notifyDead() {
 	bool canRelease = false;
 	dtape_spawn_port_actions_t* spawnPorts;
+	dtape_thread_t* dtapeThread;
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -2329,6 +2385,11 @@ void DarlingServer::Thread::notifyDead() {
 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
 		_dead = true;
 		spawnPorts = _takeSpawnPortsLocked();
+
+		// once the lock is released, a worker that finishes the active call releases the duct-taped thread, so it needs
+		// a reference of our own
+		dtapeThread = _dtapeThread;
+		dtape_thread_retain(dtapeThread);
 
 		// the thread's TSD may be unmapped from now on
 		_cancelMarkedAddress = 0;
@@ -2346,13 +2407,15 @@ void DarlingServer::Thread::notifyDead() {
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();
 
+	dtape_thread_dying(dtapeThread);
+
 	// S2C calls other threads wait for on this one are never answered now
-	kernelAsync([self = shared_from_this(), spawnPorts]() {
+	// dtape_thread_release needs a microthread context
+	kernelAsync([self = shared_from_this(), spawnPorts, dtapeThread]() {
 		self->_s2cWakeForDeath();
 		dtape_spawn_port_actions_destroy(spawnPorts);
+		dtape_thread_release(dtapeThread);
 	});
-
-	dtape_thread_dying(_dtapeThread);
 
 	if (canRelease) {
 		_scheduleRelease();
@@ -2431,8 +2494,7 @@ void DarlingServer::Thread::describeState(std::ostream& out) const {
 	out << " deferredReply=" << _deferredReply.has_value();
 	out << " s2cReply=" << _s2cReply.has_value();
 	out << " s2cCallInFlight=" << _s2cCallInFlight;
-	out << " s2cStaleReplyPending=" << _s2cStaleReplyPending;
-	out << " s2cStaleReplyUsedInterrupt=" << _s2cStaleReplyUsedInterrupt;
+	out << " s2cStaleCalls=" << _s2cStaleCalls.size();
 	out << " s2cInterruptAbandoned=" << _s2cInterruptAbandoned;
 	out << " s2cPins=" << _s2cPins;
 	out << " interruptedForSignal=" << _interruptedForSignal;

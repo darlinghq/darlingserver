@@ -78,6 +78,10 @@
 
 #include <kern/ipc_tt.h>
 #include <kern/task.h>
+#ifdef __DARLING__
+#include <kern/task_ident.h>
+#include <darlingserver/duct-tape/thread.h>
+#endif // __DARLING__
 #include <kern/thread.h>
 #include <kern/processor.h>
 #include <kern/sched.h>
@@ -257,6 +261,19 @@ exception_deliver(
 	}
 #endif
 
+#ifdef __DARLING__
+	if (behavior == EXCEPTION_IDENTITY_PROTECTED || behavior == EXCEPTION_STATE_IDENTITY_PROTECTED) {
+		/* no control ports: the thread goes by its id, the task by an identity token */
+		task_id_token_t token;
+
+		kr = task_create_identity_token(task, &token);
+		if (kr != KERN_SUCCESS) {
+			goto out_release_right;
+		}
+		task_port = convert_task_id_token_to_port(token);
+		/* token ref consumed */
+	} else
+#endif // __DARLING__
 	if (behavior != EXCEPTION_STATE) {
 		task_reference(task);
 		task_port = convert_task_to_port(task);
@@ -272,7 +289,7 @@ exception_deliver(
 		thread_state_data_t state;
 
 		c_thr_exc_raise_state++;
-		state_cnt = _MachineStateCount[flavor];
+		state_cnt = dtape_thread_state_count(thread, flavor);
 		kr = thread_getstatus_to_user(thread, flavor,
 		    (thread_state_t)state,
 		    &state_cnt);
@@ -331,7 +348,7 @@ exception_deliver(
 		thread_state_data_t state;
 
 		c_thr_exc_raise_state_id++;
-		state_cnt = _MachineStateCount[flavor];
+		state_cnt = dtape_thread_state_count(thread, flavor);
 		kr = thread_getstatus_to_user(thread, flavor,
 		    (thread_state_t)state,
 		    &state_cnt);
@@ -371,6 +388,42 @@ exception_deliver(
 
 		goto out_release_right;
 	}
+
+#ifdef __DARLING__
+	case EXCEPTION_IDENTITY_PROTECTED:
+		kr = mach_exception_raise_identity_protected(exc_port,
+		    thread_tid(thread),
+		    task_port,
+		    exception,
+		    code,
+		    codeCnt);
+
+		goto out_release_right;
+
+	case EXCEPTION_STATE_IDENTITY_PROTECTED: {
+		mach_msg_type_number_t state_cnt = dtape_thread_state_count(thread, flavor);
+		thread_state_data_t state;
+
+		kr = thread_getstatus_to_user(thread, flavor, (thread_state_t)state, &state_cnt);
+		if (kr == KERN_SUCCESS) {
+			/* there is no such message with 32-bit codes */
+			kr = mach_exception_raise_state_identity_protected(exc_port,
+			    thread_tid(thread),
+			    task_port,
+			    exception,
+			    code,
+			    codeCnt,
+			    &flavor,
+			    state, state_cnt,
+			    state, &state_cnt);
+			if (kr == KERN_SUCCESS && exception != EXC_CORPSE_NOTIFY) {
+				kr = thread_setstatus_from_user(thread, flavor, (thread_state_t)state, state_cnt);
+			}
+		}
+
+		goto out_release_right;
+	}
+#endif // __DARLING__
 
 	default:
 		panic("bad exception behavior!");

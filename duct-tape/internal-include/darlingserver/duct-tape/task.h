@@ -47,6 +47,8 @@ struct dtape_task {
 	bool sigexc_stop_unreported;
 	// the kinds of guard violations already logged as warnings for this task (see thread_guard_violation())
 	uint64_t guard_violations_logged;
+	// whether it was logged that the task lost a message held for a repeated receive (see mach_msg_overwrite_trap())
+	bool lost_receive_logged;
 	struct task xnu_task;
 };
 
