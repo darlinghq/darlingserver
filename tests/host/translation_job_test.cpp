@@ -86,8 +86,8 @@ int main(int argc, char** argv) {
 		TranslationJob::Settings other = settings;
 		other.memoryInformation = root + "/meminfo";
 		CHECK(TranslationJob(other).check() == Result::LittleMemory); // it cannot be told
-		// 1 GiB, 64 MiB and 160 bytes for each of the record
-		write(other.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114268 kB\nBuffers: 5 kB\n");
+		// 1 GiB, 64 MiB and 105 bytes for each of the record
+		write(other.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114214 kB\nBuffers: 5 kB\n");
 		CHECK(TranslationJob(other).check() == Result::LittleMemory);
 		other = settings;
 		other.turnedOff = [] { return true; };
@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
 	}
 	CHECK(TranslationJob::availableMemory("/proc/meminfo") > 0);
 	settings.memoryInformation = root + "/meminfo";
-	write(settings.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114269 kB\nBuffers: 5 kB\n");
+	write(settings.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114215 kB\nBuffers: 5 kB\n");
 	job = TranslationJob(settings);
 	CHECK(firstLine(log).empty());
 	CHECK(job.check() == Result::Finished);
