@@ -177,8 +177,9 @@ int main(int argc, char** argv) {
 
 		// Others need the memory while it runs: it stops, and tries again when there is enough and some time has passed.
 		const std::string marker = root + "/started", current = groups + "/outer/memory.current";
-		script(settings.translator, "echo " + std::to_string(8 * gibibyte - gibibyte / 2 + 1000) + " > " + current + ".new; mv " + current + ".new " +
-			current + "\n: > " + marker + "\nexec sleep 600");
+		// The marker first: the job may stop the script as soon as it sees the memory in use.
+		script(settings.translator, ": > " + marker + "\necho " + std::to_string(8 * gibibyte - gibibyte / 2 + 1000) + " > " + current + ".new; mv " +
+			current + ".new " + current + "\nexec sleep 600");
 		other.patience = 300ms;
 		job = TranslationJob(other);
 		CHECK(job.check() == Result::LittleMemory);
