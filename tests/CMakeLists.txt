@@ -176,6 +176,13 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/uninterruptible_wait_defs.inc ${gen}/uninterruptible_wait_fns.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND ${host}/uninterruptible-wait-inc.sh ${root} ${gen}/uninterruptible_wait_defs.inc ${gen}/uninterruptible_wait_fns.inc
+	DEPENDS ${host}/uninterruptible-wait-inc.sh ${host}/extract-static.sh ${root}/duct-tape/src/thread.c ${root}/duct-tape/src/locks.c
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/monitor_registration.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/monitor-registration-inc.sh ${root} ${gen}/monitor_registration.inc
@@ -353,6 +360,13 @@ target_include_directories(dserver_voucher_ledger_test PRIVATE ${gen})
 dserver_host_test(thread_cpu_time SOURCES ${host}/thread_cpu_time_test.cpp)
 target_include_directories(dserver_thread_cpu_time_test PRIVATE ${root}/internal-include)
 set_tests_properties(darlingserver_thread_cpu_time PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
+dserver_host_test(uninterruptible_wait SOURCES ${host}/uninterruptible_wait_test.c ${gen}/uninterruptible_wait_defs.inc ${gen}/uninterruptible_wait_fns.inc)
+target_compile_options(dserver_uninterruptible_wait_test PRIVATE -std=gnu11)
+target_compile_definitions(dserver_uninterruptible_wait_test PRIVATE
+	UNINTERRUPTIBLE_WAIT_DEFS_INC="${gen}/uninterruptible_wait_defs.inc"
+	UNINTERRUPTIBLE_WAIT_FNS_INC="${gen}/uninterruptible_wait_fns.inc"
+)
 
 # two tests include it: without a target of its own, a parallel make runs its rule for both at the same time
 add_custom_target(dserver_monitor_registration_inc DEPENDS ${gen}/monitor_registration.inc)
