@@ -3020,9 +3020,8 @@ void bank_swap_thread_bank_ledger(thread_t thread, ledger_t new_ledger) {
 	}
 
 	dtape_thread_t* dtape_thread = dtape_thread_for_xnu_thread(thread);
-	uint64_t user_ns, system_ns;
-	bool sampled = dtape_hooks->thread_get_stats(dtape_thread->context, &user_ns, &system_ns);
-	uint64_t elapsed = sampled ? user_ns + system_ns : 0;
+	uint64_t elapsed = 0;
+	bool sampled = dtape_hooks->thread_get_cpu_time(dtape_thread->context, &elapsed);
 
 	thread_lock(thread);
 	ledger_t old_ledger = thread->t_bankledger;

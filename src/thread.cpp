@@ -2260,6 +2260,24 @@ bool DarlingServer::Thread::getStats(uint64_t& userTimeNs, uint64_t& systemTimeN
 	return true;
 };
 
+bool DarlingServer::Thread::getCpuTime(uint64_t& timeNs) const {
+	auto process = this->process();
+	if (process && !isDead() && process != Process::kernelProcess()) {
+		timeNs = _cpuTime.read(process->id(), id());
+		if (timeNs != 0) {
+			return true;
+		}
+	}
+
+	uint64_t userTimeNs;
+	uint64_t systemTimeNs;
+	if (!getStats(userTimeNs, systemTimeNs)) {
+		return false;
+	}
+	timeNs = userTimeNs + systemTimeNs;
+	return true;
+};
+
 DarlingServer::Thread::RunState DarlingServer::Thread::getRunState() const {
 	auto process = this->process();
 	if (!process || isDead()) {

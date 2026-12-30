@@ -350,6 +350,10 @@ set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
 dserver_host_test(voucher_ledger SOURCES ${host}/voucher_ledger_test.cpp ${gen}/voucher_ledger.inc)
 target_include_directories(dserver_voucher_ledger_test PRIVATE ${gen})
 
+dserver_host_test(thread_cpu_time SOURCES ${host}/thread_cpu_time_test.cpp)
+target_include_directories(dserver_thread_cpu_time_test PRIVATE ${root}/internal-include)
+set_tests_properties(darlingserver_thread_cpu_time PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 # two tests include it: without a target of its own, a parallel make runs its rule for both at the same time
 add_custom_target(dserver_monitor_registration_inc DEPENDS ${gen}/monitor_registration.inc)
 dserver_host_test(monitor_registration SOURCES ${host}/monitor_registration_test.cpp ${gen}/monitor_registration.inc ${root}/src/utility.cpp)

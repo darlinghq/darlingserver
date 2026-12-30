@@ -39,6 +39,7 @@
 #include <darlingserver/stack-pool.hpp>
 #include <darlingserver/registry.hpp>
 #include <darlingserver/hw-breakpoints.hpp>
+#include <darlingserver/thread-cpu-time.hpp>
 
 #include <ucontext.h>
 
@@ -87,6 +88,7 @@ namespace DarlingServer {
 		std::shared_ptr<Call> _pendingCall;
 		Address _address;
 		mutable std::shared_mutex _rwlock;
+		mutable ThreadCpuTime _cpuTime;
 		// Held by the spawning thread until its child or exec checkout takes the prepared actions.
 		struct PendingSpawnPorts {
 			uint64_t ticket;
@@ -376,6 +378,14 @@ namespace DarlingServer {
 		 * @returns `true` if the thread's information could be read; `false` if the thread is gone.
 		 */
 		bool getStats(uint64_t& userTimeNs, uint64_t& systemTimeNs) const;
+
+		/**
+		 * Reads the thread's whole CPU time (in nanoseconds) from Linux. Much faster than getStats() from the second call on,
+		 * and not rounded to clock ticks where the kernel keeps the exact time.
+		 *
+		 * @returns `true` if the time could be read; `false` if the thread is gone.
+		 */
+		bool getCpuTime(uint64_t& timeNs) const;
 
 		void waitWhileUserSuspended(dserver_rpc_architecture_t callerArchitecture, uintptr_t threadStateAddress, uintptr_t floatStateAddress);
 		void sendSignal(int signal) const;
