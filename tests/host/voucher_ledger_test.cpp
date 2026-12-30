@@ -35,12 +35,11 @@ static uint64_t cpuTime = 0;
 static bool billedDead = false;
 static struct { int cpu_time; } bank_ledgers;
 
-static bool threadStats(void*, uint64_t* user, uint64_t* system) {
-	*user = cpuTime;
-	*system = 0;
+static bool threadCpuTime(void*, uint64_t* time) {
+	*time = cpuTime;
 	return true;
 }
-static struct { decltype(&threadStats) thread_get_stats; } hooks { threadStats }, *dtape_hooks = &hooks;
+static struct { decltype(&threadCpuTime) thread_get_cpu_time; } hooks { threadCpuTime }, *dtape_hooks = &hooks;
 
 static thread_t current_thread() { return &self.xnu_thread; }
 static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t) { return &self; }
