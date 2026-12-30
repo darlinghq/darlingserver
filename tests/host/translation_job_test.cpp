@@ -86,8 +86,8 @@ int main(int argc, char** argv) {
 		TranslationJob::Settings other = settings;
 		other.memoryInformation = root + "/meminfo";
 		CHECK(TranslationJob(other).check() == Result::LittleMemory); // it cannot be told
-		// 1 GiB, 64 MiB and 160 bytes for each of the record
-		write(other.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114268 kB\nBuffers: 5 kB\n");
+		// 1 GiB, 64 MiB and 112 bytes for each of the record
+		write(other.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114221 kB\nBuffers: 5 kB\n");
 		CHECK(TranslationJob(other).check() == Result::LittleMemory);
 		other = settings;
 		other.turnedOff = [] { return true; };
@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
 	}
 	CHECK(TranslationJob::availableMemory("/proc/meminfo") > 0);
 	settings.memoryInformation = root + "/meminfo";
-	write(settings.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114269 kB\nBuffers: 5 kB\n");
+	write(settings.memoryInformation, "MemTotal: 8000000 kB\nMemAvailable:    1114222 kB\nBuffers: 5 kB\n");
 	job = TranslationJob(settings);
 	CHECK(firstLine(log).empty());
 	CHECK(job.check() == Result::Finished);
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
 	CHECK(job.check() == Result::Finished);
 
 	// A large record needs more, up to the limit.
-	write(settings.memoryInformation, "MemAvailable: 2000000 kB\n");
+	write(settings.memoryInformation, "MemAvailable: 1789696 kB\n");
 	write(records + "/large.used", "");
 	const auto grow = [&](off_t size) {
 		const std::string path = records + "/large.used";
@@ -119,8 +119,9 @@ int main(int argc, char** argv) {
 	};
 	CHECK(grow(6176776));
 	CHECK(TranslationJob(settings).check() == Result::LittleMemory);
-	write(settings.memoryInformation, "MemAvailable: 2621440 kB\n");
+	write(settings.memoryInformation, "MemAvailable: 1789697 kB\n");
 	CHECK(TranslationJob(settings).check() == Result::Finished);
+	write(settings.memoryInformation, "MemAvailable: 2621440 kB\n");
 	CHECK(grow(600000000));
 	CHECK(TranslationJob(settings).check() == Result::Finished);
 	write(settings.memoryInformation, "MemAvailable: 2621439 kB\n");
@@ -177,8 +178,9 @@ int main(int argc, char** argv) {
 
 		// Others need the memory while it runs: it stops, and tries again when there is enough and some time has passed.
 		const std::string marker = root + "/started", current = groups + "/outer/memory.current";
-		script(settings.translator, "echo " + std::to_string(8 * gibibyte - gibibyte / 2 + 1000) + " > " + current + ".new; mv " + current + ".new " +
-			current + "\n: > " + marker + "\nexec sleep 600");
+		// The marker first: the job may stop the script as soon as it sees the memory in use.
+		script(settings.translator, ": > " + marker + "\necho " + std::to_string(8 * gibibyte - gibibyte / 2 + 1000) + " > " + current + ".new; mv " +
+			current + ".new " + current + "\nexec sleep 600");
 		other.patience = 300ms;
 		job = TranslationJob(other);
 		CHECK(job.check() == Result::LittleMemory);
