@@ -1382,6 +1382,16 @@ calls = [
 		('priority', 'int32_t'),
 		('max_priority', 'int32_t'),
 	]),
+
+	# proc_pidinfo() with PROC_PIDLISTTHREADS: writes the handles of the process's threads, at most `capacity` of
+	# them, as 64-bit values.
+	('proc_list_threads', [
+		('pid', 'int32_t'),
+		('handles', 'uint64_t*', 'uint64_t'),
+		('capacity', 'uint64_t'),
+	], [
+		('count', 'uint64_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
