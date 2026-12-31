@@ -138,9 +138,11 @@ typedef struct dtape_thread_user_info {
  *
  * @returns `false` if @p key is not the ID (@p by_id) or the handle of the thread, or if the thread has exited.
  */
-// the handle libpthread gave for the thread; 0 before it has
-uintptr_t dtape_thread_pthread_handle(dtape_thread_t* thread);
 bool dtape_thread_user_info(dtape_thread_t* thread, uint64_t key, bool by_id, dtape_thread_user_info_t* out);
+/**
+ * Returns the handle libpthread registered for the thread, or 0 if it has not registered one yet.
+ */
+uintptr_t dtape_thread_pthread_handle(dtape_thread_t* thread);
 /**
  * Returns the thread corresponding to the given thread port.
  *
