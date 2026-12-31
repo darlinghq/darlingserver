@@ -140,6 +140,10 @@ typedef struct dtape_thread_user_info {
  */
 bool dtape_thread_user_info(dtape_thread_t* thread, uint64_t key, bool by_id, dtape_thread_user_info_t* out);
 /**
+ * Returns the handle libpthread registered for the thread, or 0 if it has not registered one yet.
+ */
+uintptr_t dtape_thread_pthread_handle(dtape_thread_t* thread);
+/**
  * Returns the thread corresponding to the given thread port.
  *
  * @warning It is VERY important that the caller ensures the thread cannot die while we're looking it up.

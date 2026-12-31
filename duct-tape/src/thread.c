@@ -341,6 +341,13 @@ void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, 
 	thread_unlock(&thread->xnu_thread);
 };
 
+uintptr_t dtape_thread_pthread_handle(dtape_thread_t* thread) {
+	thread_lock(&thread->xnu_thread);
+	uintptr_t handle = thread->pthread_handle;
+	thread_unlock(&thread->xnu_thread);
+	return handle;
+};
+
 // Copies a thread name, cut to fit and always terminated. Not strlcpy: the duct tape links against the host's C
 // library, and glibc before 2.38 (Debian 12, which the host archives are built on) has none.
 static void dtape_copy_thread_name(char* destination, const char* source, size_t size) {
