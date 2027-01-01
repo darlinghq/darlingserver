@@ -7,6 +7,8 @@
 #include <kern/host.h>
 #include <kern/machine.h>
 
+#include <libsimple/lock.h>
+
 #include <darlingserver/duct-tape/processor.h>
 #include <darlingserver/duct-tape/task.h>
 
@@ -161,22 +163,29 @@ static bool cpu_load_ticks_from_stat(int fd, int cpu, uint32_t* last, uint32_t t
 	return true;
 };
 
+// makes reading /proc/stat and storing an offline CPU's last ticks one step, so that an older reading never
+// replaces a newer one
+static libsimple_lock_t last_ticks_lock;
+
 bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4], bool* online) {
 	static uint32_t last_ticks[MAX_SCHED_CPUS][4];
-	int fd = open("/proc/stat", LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+	bool ok = false;
 
-	if (fd < 0) {
-		return false;
+	libsimple_lock_lock(&last_ticks_lock);
+
+	int fd = open("/proc/stat", LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+	if (fd >= 0) {
+		ok = cpu_load_ticks_from_stat(fd, cpu, cpu < 0 ? NULL : last_ticks[cpu], ticks, online);
+		close(fd);
 	}
 
-	bool ok = cpu_load_ticks_from_stat(fd, cpu, cpu < 0 ? NULL : last_ticks[cpu], ticks, online);
-
-	close(fd);
+	libsimple_lock_unlock(&last_ticks_lock);
 	return ok;
 };
 
 void dtape_processor_init(void) {
 	simple_lock_init(&processor_list_lock, 0);
+	libsimple_lock_init(&last_ticks_lock);
 
 	processor_count = get_nprocs_conf();
 	if (processor_count > MAX_SCHED_CPUS)
