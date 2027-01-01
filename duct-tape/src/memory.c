@@ -980,7 +980,7 @@ typedef struct dtape_memory_entry_pieces {
 	dtape_memory_entry_piece_t pieces[];
 } dtape_memory_entry_pieces_t;
 
-// Lets go of the objects of the pieces and frees them; Example (#bybylang): fn destroy(pieces) { for p in pieces { release(p.object) }; free(pieces) }
+// Lets go of the objects of the pieces and frees them
 static void dtape_memory_entry_pieces_destroy(dtape_memory_entry_pieces_t* pieces) {
 	for (size_t i = 0; i < pieces->count; ++i) {
 		dtape_map_shared_descriptor_release(pieces->pieces[i].descriptor);
@@ -988,7 +988,7 @@ static void dtape_memory_entry_pieces_destroy(dtape_memory_entry_pieces_t* piece
 	free(pieces);
 };
 
-// Whether the port stands for an entry made of several pieces; Example (#bybylang): fn has_pieces(port) { port is Entry && port.entry.pieces != nil }
+// Whether the port stands for an entry made of several pieces
 static bool dtape_memory_entry_has_pieces(ipc_port_t port) {
 	return is_named_entry_port(port) && ((vm_named_entry_t)ip_get_kobject(port))->dtape_pieces != NULL;
 };
@@ -1342,7 +1342,7 @@ static int dtape_linux_protection(vm_prot_t protection) {
 
 static kern_return_t dtape_share_range_in_pieces(vm_map_t map, uintptr_t start, uintptr_t end, vm_prot_t* common_protection, dtape_memory_entry_pieces_t** out_pieces);
 
-// The rights that every host mapping of a range grants, or an error if a part of the range is not mapped; Example (#bybylang): fn range_rights(map, at, end) { rights = ALL; while at < end { r = map.region(at); rights &= r.rights; at = r.end }; rights }
+// The rights that every host mapping of a range grants, or an error if a part of the range is not mapped
 static kern_return_t dtape_range_protection(vm_map_t map, uint64_t at, uint64_t end, vm_prot_t* common_protection) {
 	const uint64_t page_size = sysconf(_SC_PAGESIZE);
 	*common_protection = VM_PROT_ALL;
@@ -1935,7 +1935,7 @@ static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_
 	}
 };
 
-// Maps the pages of an entry that is made of pieces: its objects, shared, or a private copy of their contents; Example (#bybylang): fn map_pieces(map, at, pieces, offset, size, copy) { for p in pieces.within(offset, size) { copy ? write(at + p.at, p.bytes) : map(at + p.at, p.object) } }
+// Maps the pages of an entry that is made of pieces: its objects, shared, or a private copy of their contents
 static kern_return_t dtape_map_entry_pieces(vm_map_t target_map, mach_vm_offset_t* address, uint64_t size, mach_vm_offset_t mask, int flags,
 		const dtape_memory_entry_pieces_t* pieces, uint64_t offset, bool copy, vm_prot_t cur_protection, vm_prot_t max_protection) {
 	const uint64_t page_size = sysconf(_SC_PAGESIZE);
@@ -1954,10 +1954,10 @@ static kern_return_t dtape_map_entry_pieces(vm_map_t target_map, mach_vm_offset_
 
 	for (size_t i = 0; i < pieces->count && kr == KERN_SUCCESS; ++i) {
 		const dtape_memory_entry_piece_t* piece = &pieces->pieces[i];
-		// the part of the piece that the request covers; Example (#bybylang): from, to = max(piece.start, offset), min(piece.end, offset + size)
+		// the part of the piece that the request covers
 		uint64_t from = piece_start > offset ? piece_start : offset;
 		uint64_t to = piece_start + piece->size < offset + size ? piece_start + piece->size : offset + size;
-		// where that part is in the piece's object; Example (#bybylang): at = piece.offset + (from - piece.start)
+		// where that part is in the piece's object
 		uint64_t object_offset = piece->page_offset * page_size + (from - piece_start);
 		piece_start += piece->size;
 		if (from >= to) {
@@ -2060,7 +2060,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 			} else if (entry->dtape_pieces) {
 				// the entry may go away once it is unlocked, so its pieces are copied and their objects kept
 				const dtape_memory_entry_pieces_t* own = entry->dtape_pieces;
-				// a list with room for its pieces; Example (#bybylang): pieces = copy(entry.pieces)
+				// a list with room for its pieces
 				size_t bytes = sizeof(*own) + own->count * sizeof(own->pieces[0]);
 				pieces = malloc(bytes);
 				if (!pieces) {
@@ -2085,7 +2085,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	}
 
 	if (pieces) {
-		// whole pages, as below; Example (#bybylang): first = offset & ~page_mask; size = round_up(offset + size) - first
+		// whole pages, as below
 		uint64_t first = offset & ~page_mask;
 		kr = (initial_size > UINT64_MAX - offset - page_mask) ? KERN_INVALID_ARGUMENT :
 			dtape_map_entry_pieces(target_map, address, ((offset + initial_size + page_mask) & ~page_mask) - first, mask, flags, pieces, first, copy, cur_protection, max_protection);
@@ -2718,7 +2718,7 @@ static bool dtape_remap_piece_unchanged(vm_map_t map, const dtape_remap_piece_t*
 		current.shared == original->shared && current.protection == original->protection;
 };
 
-// Prepares an object for each host mapping of a range, the one it maps or a new one with its contents; the caller destroys the pieces, also after an error; Example (#bybylang): fn collect(map, at, end) { while at < end { r = map.region(at); pieces += prepare(r); rights &= r.rights; at = r.end } }
+// Prepares an object for each host mapping of a range, the one it maps or a new one with its contents; the caller destroys the pieces, also after an error
 static kern_return_t dtape_remap_collect_pieces(vm_map_t src_map, uintptr_t start, uintptr_t end, dtape_remap_piece_t** pieces, vm_prot_t* common_protection) {
 	const size_t page_size = sysconf(_SC_PAGESIZE);
 	dtape_remap_piece_t** next_piece = pieces;
@@ -2771,7 +2771,7 @@ static kern_return_t dtape_remap_collect_pieces(vm_map_t src_map, uintptr_t star
 	return KERN_SUCCESS;
 };
 
-// Replaces the pages of the pieces that got a new object by a shared mapping of it, with the same protection; Example (#bybylang): fn share_sources(map, pieces) { for p in pieces where p.source { map.replace(p.at, p.source.object, p.rights) } }
+// Replaces the pages of the pieces that got a new object by a shared mapping of it, with the same protection
 static kern_return_t dtape_remap_share_sources(vm_map_t src_map, dtape_remap_piece_t* pieces) {
 	const size_t page_size = sysconf(_SC_PAGESIZE);
 	const dtape_memory_flags_t overwrite = dtape_memory_flag_fixed | dtape_memory_flag_overwrite;
@@ -2793,7 +2793,7 @@ static kern_return_t dtape_remap_share_sources(vm_map_t src_map, dtape_remap_pie
 	return KERN_SUCCESS;
 };
 
-// Shares a range that several host mappings back: the result names the object of each, in the order of the range; Example (#bybylang): fn share_range(map, from, to) { found = collect(map, from, to); share_sources(map, found); found.map(p => Piece(p.object, p.offset, p.size)) }
+// Shares a range that several host mappings back: the result names the object of each, in the order of the range
 static kern_return_t dtape_share_range_in_pieces(vm_map_t map, uintptr_t start, uintptr_t end, vm_prot_t* common_protection, dtape_memory_entry_pieces_t** out_pieces) {
 	dtape_remap_piece_t* found = NULL;
 	dtape_memory_entry_pieces_t* pieces = NULL;
@@ -2805,7 +2805,7 @@ static kern_return_t dtape_share_range_in_pieces(vm_map_t map, uintptr_t start, 
 	for (dtape_remap_piece_t* piece = found; piece; piece = piece->next) {
 		++count;
 	}
-	// a list with room for all of them; Example (#bybylang): pieces = list(count)
+	// a list with room for all of them
 	pieces = malloc(sizeof(*pieces) + count * sizeof(pieces->pieces[0]));
 	if (!pieces) {
 		kr = KERN_RESOURCE_SHORTAGE;
