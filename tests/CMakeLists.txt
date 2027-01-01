@@ -128,6 +128,14 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/cpu_ticks.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/cpu_ticks.inc
+		${host}/extract-static.sh ${root}/duct-tape/src/processor.c parse_stat_number parse_cpu_stat_line
+	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/src/processor.c
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/socket_path_length.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/socket_path_length.inc
@@ -332,6 +340,9 @@ dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cp
 target_compile_definitions(dserver_overlay_usable_test PRIVATE OVERLAY_USABLE_INC="${gen}/overlay_usable.inc")
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")
+dserver_host_test(cpu_ticks SOURCES ${host}/cpu_ticks_test.c ${gen}/cpu_ticks.inc)
+target_compile_definitions(dserver_cpu_ticks_test PRIVATE CPU_TICKS_INC="${gen}/cpu_ticks.inc")
+
 dserver_host_test(socket_path_length TEMP_DIR SOURCES ${host}/socket_path_length_test.cpp ${gen}/socket_path_length.inc)
 target_compile_definitions(dserver_socket_path_length_test PRIVATE SOCKET_PATH_LENGTH_INC="${gen}/socket_path_length.inc")
 
