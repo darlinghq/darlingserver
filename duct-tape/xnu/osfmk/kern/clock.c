@@ -290,7 +290,14 @@ static struct clock_calend {
 #endif /* ENABLE_LEGACY_CLOCK_CODE */
 } clock_calend;
 
+#ifdef __DARLING__
+// clock_config() and clock_initialize_calendar() are not run here, and the absolute time counts nanoseconds
+static uint64_t ticks_per_sec = NSEC_PER_SEC;
+// the host's time since the Epoch (duct-tape/src/timer.c)
+extern void dtape_host_realtime(uint64_t* seconds, uint64_t* nanoseconds);
+#else
 static uint64_t ticks_per_sec; /* ticks in a second (expressed in abs time) */
+#endif
 
 #if DEVELOPMENT || DEBUG
 extern int g_should_log_clock_adjustments;
@@ -563,6 +570,17 @@ scale_delta(uint64_t delta, uint64_t tick_scale_x, uint64_t s_scale_ns, int64_t 
 static struct bintime
 get_scaled_time(uint64_t now)
 {
+#ifdef __DARLING__
+	// The calendar is the host's clock: clock_calend.bintime stays zero, and what is added to it here is the whole time.
+	struct bintime bt = { 0 };
+	uint64_t seconds, nanoseconds;
+
+	(void)now;
+	dtape_host_realtime(&seconds, &nanoseconds);
+	bt.sec = seconds;
+	bintime_addns(&bt, nanoseconds);
+	return bt;
+#else
 	uint64_t delta;
 
 	/*
@@ -572,6 +590,7 @@ get_scaled_time(uint64_t now)
 	delta = now - clock_calend.offset_count;
 
 	return scale_delta(delta, clock_calend.tick_scale_x, clock_calend.s_scale_ns, clock_calend.s_adj_nsx);
+#endif
 }
 
 static void

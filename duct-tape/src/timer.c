@@ -34,6 +34,13 @@ struct timespec
 
 int clock_gettime(int clk_id, struct timespec *tp);
 
+void dtape_host_realtime(uint64_t* seconds, uint64_t* nanoseconds) {
+	struct timespec ts;
+	clock_gettime(0 /* CLOCK_REALTIME */, &ts);
+	*seconds = (uint64_t)ts.tv_sec;
+	*nanoseconds = (uint64_t)ts.tv_nsec;
+};
+
 #if __x86_64__ || __i386__
 pal_rtc_nanotime_t pal_rtc_nanotime_info;
 #endif
