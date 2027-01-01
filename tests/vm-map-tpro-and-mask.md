@@ -24,7 +24,8 @@ both sides; a mask that is not 2^k - 1 still yields an address with
 size (all ones, bit 63, a size that cannot fit in the map) and a size that
 overflows the page count return an error without reserving anything;
 `VM_FLAGS_FIXED` rejects an address that violates the mask with `KERN_NO_SPACE`;
-a failed fixed map releases the whole reservation; a named entry maps or copies
+a fixed address in page 0 is
+`KERN_INVALID_ADDRESS` and maps nothing; a failed fixed map releases the whole reservation; a named entry maps or copies
 with a mask.
 
 Before this change the build fails at the `VM_FLAGS_TPRO` check, and the

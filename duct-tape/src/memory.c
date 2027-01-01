@@ -1951,6 +1951,9 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
 		if (((*address & ~page_mask) & mask) != 0) {
 			kr = KERN_NO_SPACE;
+		} else if ((*address & ~page_mask) == 0) {
+			// as XNU below a task's __PAGEZERO; the hooks also return 0 for failure, so page 0 would stay mapped
+			kr = KERN_INVALID_ADDRESS;
 		} else {
 			dtape_memory_flags_t memflags = dtape_memory_flag_fixed | backing_flags;
 			if (flags & VM_FLAGS_OVERWRITE) {
@@ -2667,11 +2670,6 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 	dtape_map_shared_entry_t* src_existing_entries[8];
 	size_t src_existing_entry_count = 0;
 
-	// the task's pages are the host's (the map's page size), which on arm64 can be smaller than XNU's (PAGE_SIZE):
-	// rounding to XNU's would share, and replace, the task's neighbouring pages as well
-	if (size == 0 || memory_address > UINTPTR_MAX - VM_MAP_PAGE_MASK(src_map) ||
-			size > UINTPTR_MAX - VM_MAP_PAGE_MASK(src_map) - memory_address)
-		return KERN_INVALID_ARGUMENT;
 	uintptr_t end_memaddr = vm_map_round_page(memory_address + size, VM_MAP_PAGE_MASK(src_map));
 	uintptr_t start_memaddr = vm_map_trunc_page(memory_address, VM_MAP_PAGE_MASK(src_map));
 	size_t map_size = end_memaddr - start_memaddr;
@@ -2867,6 +2865,18 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	// a port that is not a task port converts to a null map
 	if (target_map == VM_MAP_NULL || src_map == VM_MAP_NULL) {
 		return KERN_INVALID_ARGUMENT;
+	}
+
+	// the task's pages are the host's (the map's page size), which on arm64 can be smaller than XNU's (PAGE_SIZE):
+	// rounding to XNU's would share, and replace, the task's neighbouring pages as well
+	if (size == 0 || memory_address > UINTPTR_MAX - VM_MAP_PAGE_MASK(src_map) ||
+			size > UINTPTR_MAX - VM_MAP_PAGE_MASK(src_map) - memory_address) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	// page 0 is refused as in mach_vm_map_external(), after the argument checks, as in XNU
+	if (!(flags & VM_FLAGS_ANYWHERE) && *address < (uint64_t)sysconf(_SC_PAGESIZE)) {
+		return KERN_INVALID_ADDRESS;
 	}
 
 	if (!copy) {
