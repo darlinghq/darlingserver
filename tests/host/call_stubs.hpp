@@ -41,6 +41,8 @@ typedef struct { dserver_rpc_callhdr_t header; struct { int lifetime_listener_pi
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dummy_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_host_self_trap_t;
 typedef struct { dserver_rpc_callhdr_t header; } dserver_rpc_call_dbg_t;
+typedef struct { dserver_rpc_callhdr_t header; uint32_t s2c_number; uint32_t sequence; } dserver_s2c_replyhdr_t;
+typedef struct { uint32_t number; int code; } dserver_rpc_replyhdr_t;
 typedef struct { dserver_rpc_callhdr_t header; uint64_t reply; uint64_t reply_size; } dserver_rpc_call_push_reply_t;
 
 // The made-up pids of the tests may belong to real processes: a signal is only recorded unless a test asks.
@@ -134,6 +136,8 @@ namespace DarlingServer {
 		pid_t id() const { return _id; }
 		pid_t nsid() const { return _nsid; }
 		bool readMemory(uint64_t, void*, uint64_t) { return true; }
+		bool dead = false;
+		bool isDead() const { return dead; }
 	};
 
 	struct Call;
@@ -145,8 +149,9 @@ namespace DarlingServer {
 		std::deque<Message> _pendingSavedReplies;
 		void* _s2cReplySempahore = nullptr;
 		bool _s2cCallInFlight = false;
-		bool _s2cStaleReplyPending = false;
-		bool _s2cStaleReplyUsedInterrupt = false;
+		uint32_t _s2cSequence = 0;
+		struct S2CStaleCall { uint32_t sequence; bool usedInterrupt; size_t mappingLength; bool mappingReusable; };
+		std::vector<S2CStaleCall> _s2cStaleCalls;
 		size_t _s2cInterruptAbandoned = 0;
 		bool _s2cInterruptEntered = false;
 		void* _s2cInterruptEnterSemaphore = nullptr;
@@ -160,13 +165,13 @@ namespace DarlingServer {
 		pid_t nsid() const { return _nsid; }
 		void setAddress(Address a) { address = a; }
 		void registerWithProcess() {}
+		bool dead = false;
+		void notifyDead() { dead = true; }
 		bool rejectPendingCall = false; // as when a competing call is already pending
 		void setPendingCall(std::shared_ptr<Call> c) {
 			if (rejectPendingCall) throw std::runtime_error("a call is already pending");
 			_pendingCall = c;
 		}
-		size_t _s2cStaleMappingLength = 0;
-		bool _s2cStaleMappingReusable = false;
 		void _s2cNoteStaleMapping(const Message&, size_t, bool) {}
 		static void kernelAsync(std::function<void()>) {}
 	};
@@ -192,6 +197,8 @@ namespace DarlingServer {
 		static Server& sharedInstance() { static Server s; return s; }
 		pid_t launchd = -1;
 		pid_t launchdPID() const { return launchd; }
+		std::deque<Message> sent;
+		void sendMessage(Message&& message) { sent.push_back(std::move(message)); }
 		void monitorProcess(std::shared_ptr<Process>) {
 			if (failMonitoring) {
 				monitoringFailureObserved = true;

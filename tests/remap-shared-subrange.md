@@ -21,3 +21,11 @@ tests/remap-shared-subrange.sh <rev>    # memory.c at <rev>
   reservation, preserve the source, and leave the destination result untouched.
 - A one-page shared remap with an alignment mask larger than a page must
   satisfy the mask and retain write sharing.
+- A range with inaccessible pages (all of it, or the part not yet committed) can be
+  remapped. The pages keep their protection and contents and are shared.
+- A protection change while the pieces are being collected makes them be collected
+  again with the new protection.
+- A protection change while a range with a single protection is copied is kept in
+  both views.
+- A fixed remap into page 0, shared or copying, is `KERN_INVALID_ADDRESS` and maps
+  nothing. A size of zero or one that wraps is `KERN_INVALID_ARGUMENT` there too.

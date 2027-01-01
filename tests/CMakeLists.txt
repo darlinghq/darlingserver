@@ -29,6 +29,9 @@ endforeach()
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
+dserver_host_test(abandoned_receives SOURCES ${host}/abandoned_receives_test.c ${gen}/abandoned_receives.inc)
+target_include_directories(dserver_abandoned_receives_test PRIVATE ${gen})
+
 dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)
 if (DSERVER_ASAN OR DSERVER_UBSAN)
 	target_compile_options(dserver_stack_pool_test PRIVATE -fsanitize=${dserver_sanitizers})
@@ -68,6 +71,11 @@ dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${
 # the run mode decision (root, user namespace, no privileges) and the libexec override rule
 dserver_host_test(run_mode SOURCES ${host}/run_mode_test.cpp ${root}/src/run-mode.cpp)
 
+# the job that has shared cache translations made; includes the source file
+dserver_host_test(translation_job TEMP_DIR SOURCES ${host}/translation_job_test.cpp)
+target_include_directories(dserver_translation_job_test PRIVATE ${root}/internal-include)
+set_tests_properties(darlingserver_translation_job PROPERTIES TIMEOUT 120)
+
 # tests that compile real functions cut out of a source file
 
 add_custom_command(
@@ -83,6 +91,16 @@ add_custom_command(
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/arg_parse.inc
 		${host}/extract-static.sh ${root}/src/darlingserver.cpp parseNumericArgument parseIdArgument dropIdsMatch dropTookEffect
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/abandoned_receives.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/abandoned_receives.inc
+		${host}/extract-static.sh ${root}/duct-tape/xnu/osfmk/ipc/mach_msg.c
+		dtape_abandon_held_receive dtape_map_forget_abandoned_receives dtape_destroy_abandoned_receives
+		dtape_hold_receive dtape_take_held_receive
+	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/xnu/osfmk/ipc/mach_msg.c
 	VERBATIM
 )
 add_custom_command(
@@ -129,7 +147,7 @@ add_custom_command(
 	OUTPUT ${gen}/overlay_usable.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/overlay_usable.inc
-		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp overlayIsUsable mountOverlayfs showImageDirectoriesInPrefix
 	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
 	VERBATIM
 )
@@ -147,6 +165,21 @@ add_custom_command(
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/kernel_sync.inc
 		${host}/extract-static.sh ${root}/src/thread.cpp DarlingServer::Thread::kernelSync
 	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/voucher_ledger.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/voucher_ledger.inc
+		${host}/extract-static.sh ${root}/duct-tape/src/thread.c bank_swap_thread_bank_ledger thread_replace_voucher thread_set_mach_voucher thread_set_voucher_name
+	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/src/thread.c
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/uninterruptible_wait_defs.inc ${gen}/uninterruptible_wait_fns.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND ${host}/uninterruptible-wait-inc.sh ${root} ${gen}/uninterruptible_wait_defs.inc ${gen}/uninterruptible_wait_fns.inc
+	DEPENDS ${host}/uninterruptible-wait-inc.sh ${host}/extract-static.sh ${root}/duct-tape/src/thread.c ${root}/duct-tape/src/locks.c
 	VERBATIM
 )
 add_custom_command(
@@ -181,6 +214,14 @@ add_custom_command(
 	OUTPUT ${gen}/microthread.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/microthread-inc.sh ${root} ${gen}/microthread.inc
+	DEPENDS ${host}/microthread-inc.sh ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/thread_death.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "sh \"$0\" \"$1\" \"$2\" && sh \"$3\" \"$1/src/thread.cpp\" DarlingServer::Thread::resume DarlingServer::Thread::notifyDead DarlingServer::Thread::_scheduleRelease >> \"$2\""
+		${host}/microthread-inc.sh ${root} ${gen}/thread_death.inc ${host}/extract-static.sh
 	DEPENDS ${host}/microthread-inc.sh ${host}/extract-static.sh ${root}/src/thread.cpp
 	VERBATIM
 )
@@ -287,7 +328,7 @@ add_dependencies(dserver_prefix_preinit_walk_test dserver_prefix_preinit_inc)
 dserver_host_test(launchd_handshake SOURCES ${host}/launchd_handshake_test.cpp ${gen}/launchd_handshake.inc)
 target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSHAKE_INC="${gen}/launchd_handshake.inc")
 
-dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc)
+dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc ${root}/src/prefix-setup.cpp)
 target_compile_definitions(dserver_overlay_usable_test PRIVATE OVERLAY_USABLE_INC="${gen}/overlay_usable.inc")
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")
@@ -313,7 +354,24 @@ dserver_host_test(kernel_sync SOURCES ${host}/kernel_sync_test.cpp ${gen}/kernel
 target_compile_definitions(dserver_kernel_sync_test PRIVATE KERNEL_SYNC_INC="${gen}/kernel_sync.inc")
 set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
 
+dserver_host_test(voucher_ledger SOURCES ${host}/voucher_ledger_test.cpp ${gen}/voucher_ledger.inc)
+target_include_directories(dserver_voucher_ledger_test PRIVATE ${gen})
+
+dserver_host_test(thread_cpu_time SOURCES ${host}/thread_cpu_time_test.cpp)
+target_include_directories(dserver_thread_cpu_time_test PRIVATE ${root}/internal-include)
+set_tests_properties(darlingserver_thread_cpu_time PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
+dserver_host_test(uninterruptible_wait SOURCES ${host}/uninterruptible_wait_test.c ${gen}/uninterruptible_wait_defs.inc ${gen}/uninterruptible_wait_fns.inc)
+target_compile_options(dserver_uninterruptible_wait_test PRIVATE -std=gnu11)
+target_compile_definitions(dserver_uninterruptible_wait_test PRIVATE
+	UNINTERRUPTIBLE_WAIT_DEFS_INC="${gen}/uninterruptible_wait_defs.inc"
+	UNINTERRUPTIBLE_WAIT_FNS_INC="${gen}/uninterruptible_wait_fns.inc"
+)
+
+# two tests include it: without a target of its own, a parallel make runs its rule for both at the same time
+add_custom_target(dserver_monitor_registration_inc DEPENDS ${gen}/monitor_registration.inc)
 dserver_host_test(monitor_registration SOURCES ${host}/monitor_registration_test.cpp ${gen}/monitor_registration.inc ${root}/src/utility.cpp)
+add_dependencies(dserver_monitor_registration_test dserver_monitor_registration_inc)
 target_compile_definitions(dserver_monitor_registration_test PRIVATE MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc")
 if (DSERVER_ASAN OR DSERVER_UBSAN)
 	target_compile_options(dserver_monitor_registration_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-sanitize-recover=undefined)
@@ -329,11 +387,16 @@ dserver_host_test(blocking_offload SOURCES ${host}/blocking_offload_test.cpp ${g
 target_compile_options(dserver_blocking_offload_test PRIVATE -O2)
 target_compile_definitions(dserver_blocking_offload_test PRIVATE MICROTHREAD_INC="${gen}/blocking_offload.inc")
 
+dserver_host_test(thread_death SOURCES ${host}/thread_death_test.cpp ${gen}/thread_death.inc)
+target_compile_options(dserver_thread_death_test PRIVATE -O2)
+target_compile_definitions(dserver_thread_death_test PRIVATE MICROTHREAD_INC="${gen}/thread_death.inc")
+
 dserver_host_test(process_maps SOURCES ${host}/process_maps_test.cpp ${gen}/process_maps.inc)
 target_include_directories(dserver_process_maps_test PRIVATE ${root}/src)
 # a kqchan's outbox is retried on a timer after ENOBUFS or ENOMEM
 dserver_host_test(kqchan_send_stall SOURCES ${host}/kqchan_send_stall_test.cpp ${gen}/monitor_registration.inc ${gen}/kqchan_send.inc
 	${root}/src/message.cpp ${root}/src/utility.cpp ${host}/log_stub.cpp)
+add_dependencies(dserver_kqchan_send_stall_test dserver_monitor_registration_inc)
 target_include_directories(dserver_kqchan_send_stall_test BEFORE PRIVATE ${host}/kqchan-stubs)
 target_compile_definitions(dserver_kqchan_send_stall_test PRIVATE
 	MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc"
@@ -369,7 +432,7 @@ dserver_host_test(rpc_reply_fd SOURCES ${host}/rpc_reply_fd_test.c ${gen}/rpc/sr
 # rpc.c is included by the test rather than compiled on its own
 set_source_files_properties(${gen}/rpc/src/rpc.c PROPERTIES HEADER_FILE_ONLY TRUE)
 target_include_directories(dserver_rpc_reply_fd_test BEFORE PRIVATE ${gen}/rpc/include ${gen}/rpc/internal-include ${host})
-target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w)
+target_compile_options(dserver_rpc_reply_fd_test PRIVATE -std=gnu11 -w -Werror=int-conversion)
 target_compile_definitions(dserver_rpc_reply_fd_test PRIVATE RPC_GENERATED_SOURCE="${gen}/rpc/src/rpc.c")
 
 # call numbers of the generator script, and the generated checkin wrapper

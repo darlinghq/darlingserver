@@ -20,6 +20,7 @@
 #include <darlingserver/process.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -325,6 +326,11 @@ bool DarlingServer::Process::stoppedAtStart() const {
 	return _stoppedAtStart;
 };
 
+bool DarlingServer::Process::signalsReported() const {
+	std::shared_lock lock(_rwlock);
+	return _dtapeTask && (dtape_task_sigexc_enabled(_dtapeTask) || (_classicTraced && !_tracerProcess.expired()));
+};
+
 void DarlingServer::Process::setStoppedAtStart(bool stoppedAtStart) {
 	std::unique_lock lock(_rwlock);
 	if (stoppedAtStart && !_stoppedAtStart) {
@@ -451,6 +457,30 @@ bool DarlingServer::Process::readMemory(uintptr_t remoteAddress, void* localBuff
 	return _readOrWriteMemory(false, remoteAddress, localBuffer, length, errorCode);
 };
 
+bool DarlingServer::Process::readProtectedMemory(uintptr_t remoteAddress, void* localBuffer, size_t length) const {
+	// process_vm_readv() respects the page protection; /proc/<pid>/mem, like a debugger's access, does not
+	if (isDead()) {
+		return false;
+	}
+	int fd = open(("/proc/" + std::to_string(id()) + "/mem").c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	size_t done = 0;
+	while (done < length) {
+		ssize_t count = pread(fd, static_cast<char*>(localBuffer) + done, length - done, static_cast<off_t>(remoteAddress + done));
+		if (count < 0 && errno == EINTR) {
+			continue;
+		}
+		if (count <= 0) {
+			break;
+		}
+		done += count;
+	}
+	close(fd);
+	return done == length;
+};
+
 bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode) const {
 	// the const_cast is safe; when writing to a process' memory, localBuffer is not modified
 	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
@@ -575,12 +605,9 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			mainThread->_s2cCallInFlight = false;
 			mainThread->_s2cSendFailed = false;
 			mainThread->_s2cSendFailedErrno = 0;
-			mainThread->_s2cStaleReplyPending = false;
-			mainThread->_s2cStaleReplyUsedInterrupt = false;
+			mainThread->_s2cStaleCalls.clear();
 			mainThread->_s2cInterruptAbandoned = 0;
 			mainThread->_s2cInterruptEntered = false;
-			mainThread->_s2cStaleMappingLength = 0;
-			mainThread->_s2cStaleMappingReusable = false;
 			mainThread->_s2cStaleMappings.clear();
 			mainThread->_s2cReusableStaleMappings.clear();
 		}
@@ -633,6 +660,9 @@ void DarlingServer::Process::_completeExecCheckoutLocked() {
 		_imageLaunchRequirement = std::move(_execSpawnOptions->launchRequirement);
 		if (_execSpawnOptions->datalessPolicy) {
 			_materializeDatalessFiles = *_execSpawnOptions->datalessPolicy;
+		}
+		if (_execSpawnOptions->disclaimResponsibility) {
+			_responsibleProcess = weak_from_this(); // what it starts inherits this
 		}
 		if (auto* actions = _execSpawnOptions->portActions) {
 			int error = dtape_spawn_port_actions_apply(_dtapeTask, actions);
@@ -722,10 +752,15 @@ bool DarlingServer::Process::waitForChildAfterFork() {
 	return dtape_semaphore_down_simple(_dtapeForkWaitSemaphore);
 };
 
-void DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {
+bool DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {
 	std::unique_lock lock(_rwlock);
+	if (_dead) {
+		// its exit has been announced already (or is being, to those registered before)
+		return false;
+	}
 	uintptr_t id = static_cast<std::shared_ptr<Kqchan>>(kqchan)->_idForProcess();
 	_listeningKqchannels[id] = kqchan;
+	return true;
 };
 
 void DarlingServer::Process::unregisterListeningKqchan(uintptr_t kqchanID) {
@@ -772,6 +807,11 @@ struct ProcStat {
 	// in clock ticks
 	unsigned long long userTime;
 	unsigned long long systemTime;
+	// the state (field 3) and, from Linux 3.5, the exit code (field 52: the wait status of a process that has
+	// exited, readable until it is reaped)
+	char state;
+	bool hasExitCode;
+	int exitCode;
 };
 
 static bool readProcStat(const std::string& path, ProcStat& stat) {
@@ -791,12 +831,17 @@ static bool readProcStat(const std::string& path, ProcStat& stat) {
 	std::istringstream fields(line.substr(endOfComm + 1));
 	std::string field;
 	stat = {};
-	for (int index = 3; index <= 15; ++index) {
+	for (int index = 3; index <= 52; ++index) {
 		if (!(fields >> field)) {
-			return false;
+			return index > 15;
 		}
 		unsigned long long value = std::strtoull(field.c_str(), nullptr, 10);
-		if (index == 10) {
+		if (index == 3) {
+			stat.state = field[0];
+		} else if (index == 52) {
+			stat.hasExitCode = true;
+			stat.exitCode = static_cast<int>(std::strtol(field.c_str(), nullptr, 10));
+		} else if (index == 10) {
 			stat.minorFaults = value;
 		} else if (index == 12) {
 			stat.majorFaults = value;
@@ -807,6 +852,65 @@ static bool readProcStat(const std::string& path, ProcStat& stat) {
 		}
 	}
 	return true;
+};
+
+// a Linux signal number as Darwin numbers it (0 for one Darwin doesn't have)
+static int darwinSignal(int linuxSignal) {
+	static const unsigned char darwin[32] = {
+		0, 1, 2, 3, 4, 5, 6, 10 /* BUS */, 8, 9, 30 /* USR1 */, 11, 31 /* USR2 */, 13, 14, 15,
+		0 /* STKFLT */, 20 /* CHLD */, 19 /* CONT */, 17 /* STOP */, 18 /* TSTP */, 21, 22, 16 /* URG */,
+		24, 25, 26, 27, 28, 23 /* IO */, 0 /* PWR */, 12 /* SYS */,
+	};
+	return (linuxSignal > 0 && linuxSignal < 32) ? darwin[linuxSignal] : 0;
+};
+
+// the wait status of the process once it has exited, as XNU keeps it in p_xstat for NOTE_EXITSTATUS (the same
+// layout as Linux's: the exit code << 8, or the signal | 0x80 for a core dump), or -1 if it isn't known. Linux 6.15+
+// gives it through the pidfd once the process is reaped (PIDFD_INFO_EXIT); before that /proc has it while the process
+// is a zombie. Read through the process's own /proc directory, so a reused PID can't answer.
+int DarlingServer::Process::_exitWaitStatus() const {
+	// struct pidfd_info as of PIDFD_INFO_SIZE_VER0; the kernel fills what fits
+	struct PidfdInfo {
+		uint64_t mask;
+		uint64_t cgroupid;
+		uint32_t ids[11];
+		int32_t exitCode;
+	};
+	static_assert(sizeof(PidfdInfo) == 64, "PIDFD_INFO_SIZE_VER0");
+	constexpr uint64_t pidfdInfoExit = 1ull << 3; // PIDFD_INFO_EXIT
+	const unsigned long pidfdGetInfo = _IOWR(0xff, 11, PidfdInfo); // PIDFD_GET_INFO
+
+	int linuxStatus = -1;
+	// twice: a zombie found in neither place has just been reaped, and the pidfd now has its status
+	for (int attempt = 0; attempt < 2 && linuxStatus < 0; ++attempt) {
+		PidfdInfo info {};
+		info.mask = pidfdInfoExit;
+		// (_pidfd is the process's lifetime pipe for some processes; the ioctl then fails)
+		if (_pidfd && ioctl(_pidfd->fd(), pidfdGetInfo, &info) == 0 && (info.mask & pidfdInfoExit)) {
+			linuxStatus = info.exitCode;
+			break;
+		}
+		ProcStat stat;
+		if (_procDirectory.fd() < 0 || !readProcStat("/proc/self/fd/" + std::to_string(_procDirectory.fd()) + "/stat", stat)) {
+			continue;
+		}
+		if ((stat.state == 'Z' || stat.state == 'X') && stat.hasExitCode) {
+			linuxStatus = stat.exitCode;
+		} else {
+			// still running: an exec into a program that isn't Darling's, or the last thread left before the exit
+			return -1;
+		}
+	}
+	if (linuxStatus < 0) {
+		return -1;
+	}
+
+	int signal = linuxStatus & 0x7f;
+	if (signal == 0) {
+		return linuxStatus & 0xff00;
+	}
+	int darwin = darwinSignal(signal);
+	return darwin ? (darwin | (linuxStatus & 0x80)) : -1;
 };
 
 // calls `callback` with the ID of each thread of the host process; false if the threads can't be listed
@@ -1387,13 +1491,138 @@ std::shared_ptr<DarlingServer::Process> DarlingServer::Process::tracerProcess() 
 	return _tracerProcess.lock();
 };
 
+// The traced processes with the wait status of those that are gone, by NSID. Not kept in the Process: its parent may
+// reap it, and report the status, after the Process has been retired.
+struct TraceeStatus {
+	std::weak_ptr<DarlingServer::Process> tracer;
+	std::optional<int> status;
+};
+static std::mutex traceeStatusLock;
+static std::unordered_map<DarlingServer::Process::NSID, TraceeStatus> traceeStatuses;
+
+void DarlingServer::Process::noteTraceeStatus(NSID nsid, const std::shared_ptr<Process>& reaper, int status) {
+	std::unique_lock lock(traceeStatusLock);
+	auto entry = traceeStatuses.find(nsid);
+	if (entry == traceeStatuses.end()) {
+		return;
+	}
+	auto tracer = entry->second.tracer.lock();
+	if (!tracer || tracer == reaper) {
+		traceeStatuses.erase(entry);
+	} else if (!entry->second.status) {
+		entry->second.status = status;
+	}
+};
+
+std::optional<int> DarlingServer::Process::takeTraceeStatus(NSID nsid, const std::shared_ptr<Process>& tracer) {
+	std::unique_lock lock(traceeStatusLock);
+	auto entry = traceeStatuses.find(nsid);
+	if (entry == traceeStatuses.end() || !entry->second.status || !tracer || entry->second.tracer.lock() != tracer) {
+		return std::nullopt;
+	}
+	auto status = entry->second.status;
+	traceeStatuses.erase(entry);
+	return status;
+};
+
 bool DarlingServer::Process::setTracerProcess(std::shared_ptr<Process> tracerProcess) {
 	std::unique_lock lock(_rwlock);
 	if (!_tracerProcess.expired()) {
 		return false;
 	}
 	_tracerProcess = tracerProcess;
+
+	std::unique_lock statusLock(traceeStatusLock);
+	for (auto entry = traceeStatuses.begin(); entry != traceeStatuses.end();) {
+		entry = entry->second.tracer.expired() ? traceeStatuses.erase(entry) : std::next(entry);
+	}
+	traceeStatuses.insert_or_assign(_nspid, TraceeStatus { tracerProcess, std::nullopt });
 	return true;
+};
+
+void DarlingServer::Process::setClassicTraced() {
+	std::unique_lock lock(_rwlock);
+	_classicTraced = true;
+};
+
+bool DarlingServer::Process::classicTraced() const {
+	std::shared_lock lock(_rwlock);
+	return _classicTraced && !_tracerProcess.expired();
+};
+
+DarlingServer::Process::ClassicStop DarlingServer::Process::beginClassicStop(int bsdSignal) {
+	auto parent = parentProcess();
+	dtape_task_t* task;
+
+	{
+		std::shared_lock lock(_rwlock);
+		// a process under a debugger that takes its signals as exceptions is not stopped here
+		if (!_classicTraced || _tracerProcess.expired() || !_dtapeTask || dtape_task_sigexc_enabled(_dtapeTask)) {
+			return ClassicStop::None;
+		}
+		if (_classicStopped) {
+			return ClassicStop::Busy;
+		}
+		task = _dtapeTask;
+	}
+
+	// suspended before the stop is published: a tracer that resumes as soon as it can must find the suspension
+	dtape_task_classic_suspend(task);
+
+	std::unique_lock lock(_rwlock);
+	auto tracer = _tracerProcess.lock();
+	if (!_classicTraced || !tracer || _classicStopped) {
+		// detached meanwhile, or another thread was first
+		auto result = (_classicTraced && tracer) ? ClassicStop::Busy : ClassicStop::None;
+		lock.unlock();
+		dtape_task_classic_unsuspend(task);
+		return result;
+	}
+	_classicStopped = true;
+	_classicResumeSignal = 0;
+	dtape_task_classic_report(task, bsdSignal);
+	// a tracer that is the parent may block in the Linux wait4(2), which only learns of Linux stops. sent under the
+	// lock, so that it comes before the SIGCONT of the resume
+	if (tracer == parent) {
+		::kill(id(), SIGSTOP);
+	}
+	lock.unlock();
+	::kill(tracer->id(), SIGCHLD);
+	return ClassicStop::Stopped;
+};
+
+int DarlingServer::Process::classicResumeSignal() const {
+	std::shared_lock lock(_rwlock);
+	return _classicResumeSignal;
+};
+
+int DarlingServer::Process::resumeClassicStop(int bsdSignal, bool detach) {
+	bool stoppedInLinux = parentProcess() == tracerProcess();
+	std::unique_lock lock(_rwlock);
+
+	if (!_classicStopped || !_dtapeTask) {
+		return EBUSY;
+	}
+
+	// before the stop ends: the SIGCONT must not undo the SIGSTOP of the next stop
+	if (stoppedInLinux) {
+		// marked as the debugger's resume, which the target's handler does not report as a signal
+		siginfo_t info = {};
+		info.si_signo = SIGCONT;
+		info.si_code = -100 /* SIGEXC_SI_RESUME */;
+		syscall(SYS_rt_sigqueueinfo, id(), SIGCONT, &info);
+	}
+	_classicStopped = false;
+	_classicResumeSignal = bsdSignal;
+	if (detach) {
+		_classicTraced = false;
+		_tracerProcess.reset();
+	}
+	auto task = _dtapeTask;
+	dtape_task_classic_clear_report(task);
+	lock.unlock();
+	dtape_task_classic_unsuspend(task);
+	return 0;
 };
 
 bool DarlingServer::Process::clearTracerProcess(std::shared_ptr<Process> tracerProcess) {
@@ -1403,6 +1632,9 @@ bool DarlingServer::Process::clearTracerProcess(std::shared_ptr<Process> tracerP
 		return false;
 	}
 	_tracerProcess.reset();
+
+	std::unique_lock statusLock(traceeStatusLock);
+	traceeStatuses.erase(_nspid);
 	return true;
 };
 
@@ -1596,14 +1828,14 @@ void DarlingServer::Process::freePages(uintptr_t address, size_t pageCount) {
 	return thread->freePages(address, pageCount);
 };
 
-uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite) {
+uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool copyOnWrite) {
 	auto thread = _pickS2CThread();
 
 	if (!thread) {
 		throw std::system_error(ESRCH, std::generic_category());
 	}
 
-	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite);
+	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite, copyOnWrite);
 };
 
 void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable) {
@@ -1661,6 +1893,18 @@ void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync
 	}
 
 	return thread->syncMemory(address, size, sync_flags);
+};
+
+bool DarlingServer::Process::hasLockedMemory() const {
+	std::ifstream status("/proc/" + std::to_string(_pid) + "/status");
+	std::string line;
+
+	while (std::getline(status, line)) {
+		if (line.compare(0, 6, "VmLck:") == 0) {
+			return std::strtoull(line.c_str() + 6, nullptr, 10) != 0;
+		}
+	}
+	return true;
 };
 
 int DarlingServer::Process::openMappedFile(uint64_t device, uint64_t inode, bool writable, uint64_t& size) const {
@@ -1779,11 +2023,25 @@ void DarlingServer::Process::notifyDead() {
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();
 
+	// the processes this one traced the classic way die with it
+	for (auto& process: processRegistry().copyEntries()) {
+		bool mine = false;
+		{
+			std::shared_lock lock(process->_rwlock);
+			mine = process->_classicTraced && !process->_tracerProcess.owner_before(weak_from_this()) && !weak_from_this().owner_before(process->_tracerProcess);
+		}
+		if (mine) {
+			::kill(process->id(), SIGKILL);
+		}
+	}
+
 	// a dead process holds no IOSurfaces
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
 
-	// TODO: get exit status
-	_notifyListeningKqchannels(NOTE_EXIT, 0);
+	// with the wait status for NOTE_EXITSTATUS, as XNU's proc_exit() (NOTE_EXIT | p_xstat); without it when
+	// it isn't known, rather than a made-up exit(0)
+	int waitStatus = _exitWaitStatus();
+	_notifyListeningKqchannels(waitStatus < 0 ? NOTE_EXIT : (NOTE_EXIT | NOTE_EXITSTATUS), waitStatus < 0 ? 0 : waitStatus);
 
 	// notify all our threads that we're dead
 	for (auto [id, maybeThread]: threads) {

@@ -130,4 +130,28 @@ routine		mach_exception_raise_state_identity(
 #endif
 			);
 
+/* Message 2408: the thread by its id, the task by an identity token */
+routine		mach_exception_raise_identity_protected(
+			exception_port	: mach_port_t;
+			thread_id	: uint64_t;
+			task_id_token	: mach_port_t;
+			exception	: exception_type_t;
+			code		: mach_exception_data_t
+			);
+
+/* Message 2409: an exception with a backtrace; never sent */
+skip;
+
+/* Message 2410: like 2408, with the thread state */
+routine		mach_exception_raise_state_identity_protected(
+			exception_port	: mach_port_t;
+			thread_id	: uint64_t;
+			task_id_token	: mach_port_t;
+			exception	: exception_type_t;
+			code		: mach_exception_data_t;
+		  inout flavor		: int;
+			old_state	: thread_state_t;
+		    out new_state	: thread_state_t
+			);
+
 /* vim: set ft=c : */

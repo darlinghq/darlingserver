@@ -2,9 +2,9 @@
 
 darlingserver, mldr and libsystem_kernel each compile the output of `scripts/generate-rpc-wrappers.py`. A call's
 number is a hash of its name and parameters; checkin stays number 1 and carries its hash in an `abi` field. The
-server kills a guest that sends a number it does not have, or another checkin, and logs why in `dserver.log`. When
-that guest is launchd the server exits, so that the launcher reports it instead of timing out. A later launchd call
-that differs ends the session the same way.
+server kills a guest that sends another checkin, and logs why in `dserver.log`. When that guest is launchd the
+server exits, so that the launcher reports it instead of timing out. After checkin, a call with a number the server
+does not have is answered with `ENOSYS`.
 
 Host-only tests, no darlingserver build needed. From the repository root:
 

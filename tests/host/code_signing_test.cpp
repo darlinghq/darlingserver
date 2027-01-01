@@ -336,12 +336,12 @@ static void testDyldCacheSignature() {
 		return;
 	}
 
-	const auto verify = [](const std::string& path, uint64_t offset, uint64_t size) {
+	const auto verify = [](const std::string& path, uint64_t offset, uint64_t size, Checks checks = Checks::Enforce) {
 		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
 		if (fd < 0) {
 			return -errno;
 		}
-		int result = verifyDyldCache(fd, offset, size);
+		int result = verifyDyldCache(fd, offset, size, checks);
 		close(fd);
 		return result;
 	};
@@ -376,10 +376,16 @@ static void testDyldCacheSignature() {
 	data[offset - 1] ^= 0x80;
 	CHECK(verify(writeWork("cache-corrupt", data), offset, size) == -EBADMSG,
 		"changed byte inside the signed cache range is rejected");
+	CHECK(verify(workDir + "/cache-corrupt", offset, size, Checks::Report) == -EBADMSG,
+		"changed byte inside the signed cache range is found under warn");
+	CHECK(verify(workDir + "/cache-corrupt", offset, size, Checks::Signature) == 0,
+		"without a policy the pages of a dyld cache are not hashed");
 	data[offset - 1] ^= 0x80;
 	data[offset] ^= 0x80;
 	CHECK(verify(writeWork("cache-bad-signature", data), offset, size) == -EBADMSG,
 		"malformed cache signature is rejected");
+	CHECK(verify(workDir + "/cache-bad-signature", offset, size, Checks::Signature) == -EBADMSG,
+		"malformed cache signature is rejected without a policy too");
 }
 
 // a signature that cannot be fully parsed: without enforcement, csops must not report anything
@@ -813,10 +819,10 @@ static void testSharedCacheSignature() {
 		return;
 	}
 
-	auto verifyCache = [&](const char* name) {
+	auto verifyCache = [&](const char* name, Checks checks = Checks::Enforce) {
 		auto path = writeWork(name, cache);
 		int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-		auto result = verifySharedCache(fd, 0);
+		auto result = verifySharedCache(fd, 0, checks);
 		close(fd);
 		return result;
 	};
@@ -830,6 +836,14 @@ static void testSharedCacheSignature() {
 	cache[signedSize - 1] ^= 1;
 	auto badPage = verifyCache("shared-cache-bad-page");
 	CHECK(badPage && badPage->state.status == dserver_cs_status_invalid, "reject a changed shared cache page");
+	uint64_t runs = pageVerificationRuns();
+	auto unchecked = verifyCache("shared-cache-unchecked", Checks::Signature);
+	CHECK(unchecked && unchecked->state.status == dserver_cs_status_valid && unchecked->state.code_limit == signedSize
+		&& unchecked->pageSizeLog2 == 12, "without a policy the signature alone gives the covered range");
+	CHECK(pageVerificationRuns() == runs, "without a policy the pages of a shared cache are not hashed");
+	auto reported = verifyCache("shared-cache-reported", Checks::Report);
+	CHECK(reported && reported->state.status == dserver_cs_status_invalid && pageVerificationRuns() == runs + 1,
+		"a changed shared cache page is found under warn");
 	cache[signedSize - 1] ^= 1;
 
 	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize - 1);
@@ -857,7 +871,7 @@ static void testSharedCacheSignature() {
 			close(fd);
 			return std::nullopt;
 		}
-		auto result = verifySharedCache(fd, 0);
+		auto result = verifySharedCache(fd, 0, Checks::Signature);
 		close(fd);
 		return result;
 	};
@@ -919,6 +933,26 @@ static void testSimulatorLoaderSignature() {
 	close(fd);
 }
 
+// CS_ENTITLEMENTS_VALIDATED: only for a signature made with a certificate that Apple issued.
+static void testEntitlementsValidated() {
+	for (const char* name : {"adhoc", "cms-signed", "cms-dual", "unsigned"}) {
+		for (Checks checks : {Checks::Signature, Checks::Report, Checks::Enforce}) {
+			Image image = verifyPath(fixtureDir + "/" + name, 0, {}, checks);
+			CHECK(!(image.state.flags & CS_ENTITLEMENTS_VALIDATED), std::string(name) + ": entitlements not validated");
+		}
+	}
+
+	// an application from the Mac App Store or signed with Developer ID, with entitlements, and the
+	// offset of its slice; not part of the repository
+	const char* path = std::getenv("DARLING_APPLE_SIGNED_APP");
+	if (!path)
+		return;
+	const char* offset = std::getenv("DARLING_APPLE_SIGNED_APP_OFFSET");
+	Image image = verifyPath(path, offset ? std::strtoull(offset, nullptr, 0) : 0, {}, Checks::Report);
+	CHECK(image.state.status == dserver_cs_status_valid && (image.state.flags & CS_ENTITLEMENTS_VALIDATED) &&
+		!(image.state.flags & CS_PLATFORM_BINARY), "Apple-issued signature: CS_ENTITLEMENTS_VALIDATED (" + image.error + ")");
+}
+
 static void testAppleSoftwarePlatformBinary() {
 	// a CMS signature that is not Apple Software Signing does not make a platform binary, whatever the checks
 	for (Checks checks : {Checks::Signature, Checks::Report, Checks::Enforce}) {
@@ -972,8 +1006,7 @@ static void testLaunchRequirement() {
 	auto assertedTeam = adHoc;
 	std::strcpy(assertedTeam.state.team_id, "TEAM");
 	std::array<uint8_t, 11> team{1, 1, DSERVER_LAUNCH_FACT_TEAM, 0, 6, 0, 4, 'T', 'E', 'A', 'M'};
-	CHECK(checkLaunchRequirement(assertedTeam, {team.data(), team.size()}) == -EPERM,
-		"launch: a CodeDirectory cannot assert a team identity without its authenticated signer");
+	CHECK(checkLaunchRequirement(assertedTeam, {team.data(), team.size()}) == 0, "launch: claimed team");
 
 	auto binary = readFile(fixtureDir + "/adhoc");
 	int fd = memfd_create("launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
@@ -991,6 +1024,22 @@ static void testLaunchRequirement() {
 	}, image) == 0, "launch: the platform trust store authenticates this exact image hash");
 	close(fd);
 
+	// a page that is changed after a check of the unsealed file, through a mapping, which leaves its times alone
+	fd = memfd_create("changed-launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+	CHECK(fd >= 0 && write(fd, binary.data(), binary.size()) == static_cast<ssize_t>(binary.size()), "launch: write an image to change");
+	void* mapping = mmap(nullptr, binary.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(mapping != MAP_FAILED, "launch: map the image to change");
+	if (fd < 0 || mapping == MAP_FAILED)
+		return;
+	auto lastSigned = static_cast<volatile uint8_t*>(mapping) + adHoc.signatureOffset - 1;
+	*lastSigned = *lastSigned;
+	CHECK(verifyImage(fd, 0, Checks::Enforce, {}).state.status == dserver_cs_status_valid, "launch: the unsealed image is valid");
+	*lastSigned ^= 1;
+	munmap(mapping, binary.size());
+	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0, "launch: seal the changed image");
+	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == -EPERM, "launch: the earlier result is not used");
+	close(fd);
+
 	binary.at(static_cast<size_t>(adHoc.signatureOffset - 1)) ^= 1;
 	fd = memfd_create("tampered-launch-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
 	CHECK(fd >= 0, "launch: create modified snapshot");
@@ -1000,6 +1049,103 @@ static void testLaunchRequirement() {
 	CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0, "launch: seal modified snapshot");
 	CHECK(verifyLaunchImage(fd, 0, {identifier.data(), identifier.size()}, {}, image) == -EPERM, "launch: reject a modified page with a matching identifier");
 	close(fd);
+}
+
+// Every code page is checked, however large the image is: here more than 256 MiB, in a sparse file.
+static void testLargeImage() {
+	constexpr uint32_t pageSizeLog2 = 16;
+	constexpr uint32_t pageSize = 1u << pageSizeLog2;
+	constexpr uint32_t signedSize = 320u * 1024 * 1024 + 4096; // the last page is a short one
+	constexpr uint32_t slots = signedSize / pageSize + 1;
+	constexpr char identifier[] = "test.large";
+	constexpr uint32_t hashSize = 32;
+	constexpr uint32_t cdOffset = 20;
+	constexpr uint32_t identOffset = offsetof(CS_CodeDirectory, scatterOffset);
+	constexpr uint32_t hashOffset = identOffset + sizeof(identifier);
+	constexpr uint32_t signatureSize = cdOffset + hashOffset + slots * hashSize;
+
+	const uint32_t header[] = {
+		0xfeedfacf, 0x01000007, 3, 2, 1, 16, 0, 0, // mach_header_64: x86_64, MH_EXECUTE, one load command
+		0x1d, 16, signedSize, signatureSize,       // LC_CODE_SIGNATURE
+	};
+	std::vector<uint8_t> firstPage(pageSize);
+	memcpy(firstPage.data(), header, sizeof(header));
+
+	std::vector<uint8_t> signature(signatureSize);
+	uint8_t* sig = signature.data();
+	uint8_t* cd = sig + cdOffset;
+	writeBE32(sig, CSMAGIC_EMBEDDED_SIGNATURE);
+	writeBE32(sig + 4, signatureSize);
+	writeBE32(sig + 8, 1);
+	writeBE32(sig + 12, CSSLOT_CODEDIRECTORY);
+	writeBE32(sig + 16, cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, magic), CSMAGIC_CODEDIRECTORY);
+	writeBE32(cd + offsetof(CS_CodeDirectory, length), signatureSize - cdOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, version), 0x20001);
+	writeBE32(cd + offsetof(CS_CodeDirectory, flags), CS_ADHOC);
+	writeBE32(cd + offsetof(CS_CodeDirectory, hashOffset), hashOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, identOffset), identOffset);
+	writeBE32(cd + offsetof(CS_CodeDirectory, nCodeSlots), slots);
+	writeBE32(cd + offsetof(CS_CodeDirectory, codeLimit), signedSize);
+	cd[offsetof(CS_CodeDirectory, hashType)] = CS_HASHTYPE_SHA256;
+	cd[offsetof(CS_CodeDirectory, hashSize)] = hashSize;
+	cd[offsetof(CS_CodeDirectory, pageSize)] = pageSizeLog2;
+	memcpy(cd + identOffset, identifier, sizeof(identifier));
+
+	const std::vector<uint8_t> zeros(pageSize);
+	auto hash = [&](uint32_t slot, const std::vector<uint8_t>& page, size_t length) {
+		return EVP_Digest(page.data(), length, cd + hashOffset + slot * hashSize, nullptr, EVP_sha256(), nullptr) == 1;
+	};
+	bool hashed = hash(0, firstPage, pageSize) && hash(1, zeros, pageSize) && hash(slots - 1, zeros, signedSize % pageSize);
+	CHECK(hashed, "large image: make the page hashes");
+	for (uint32_t slot = 2; slot < slots - 1; ++slot) {
+		memcpy(cd + hashOffset + slot * hashSize, cd + hashOffset + hashSize, hashSize);
+	}
+
+	const std::vector<uint8_t> requirement{DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL,
+		DSERVER_LAUNCH_FACT_IDENTIFIER, 0, 12, 0, 10, 't', 'e', 's', 't', '.', 'l', 'a', 'r', 'g', 'e'};
+	auto check = [&](off_t alteredOffset, const std::string& name) {
+		const bool altered = alteredOffset != 0;
+		int fd = memfd_create("large-image", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+		const uint8_t byte = 1;
+		bool written = fd >= 0 && pwrite(fd, firstPage.data(), pageSize, 0) == pageSize &&
+			pwrite(fd, signature.data(), signature.size(), signedSize) == static_cast<ssize_t>(signature.size()) &&
+			(!altered || pwrite(fd, &byte, 1, alteredOffset) == 1) &&
+			fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) == 0;
+		CHECK(written, name + ": make the file");
+		if (written) {
+			Image launch;
+			int code = verifyLaunchImage(fd, 0, {requirement.data(), requirement.size()}, {}, launch);
+			CHECK(code == (altered ? -EPERM : 0), name + ": launch requirement (" + launch.error + ")");
+			Image enforced = verifyImage(fd, 0, Checks::Enforce, {});
+			CHECK(enforced.state.status == static_cast<uint32_t>(altered ? dserver_cs_status_invalid : dserver_cs_status_valid),
+				name + ": enforcement (" + enforced.error + ")");
+			Image reported = verifyImage(fd, 0, Checks::Report, {});
+			CHECK(reported.error.empty() != altered, name + ": report (" + reported.error + ")");
+		}
+		if (fd >= 0) {
+			close(fd);
+		}
+	};
+	check(0, "large image");
+	check(300 * 1024 * 1024, "large image, altered after 300 MiB");
+	check(signedSize - 1, "large image, altered in its last byte");
+}
+
+// A program with a Developer ID signature, and the offset of its slice; not part of the repository.
+// tests/host/launch_category_test.cpp checks the rules with certificates of its own.
+static void testDeveloperID() {
+	const char* path = std::getenv("DARLING_DEVELOPER_ID_PROGRAM");
+	if (!path)
+		return;
+	const char* offset = std::getenv("DARLING_DEVELOPER_ID_PROGRAM_OFFSET");
+	Image image = verifyPath(path, offset ? std::strtoull(offset, nullptr, 0) : 0, {}, Checks::LaunchRequirement);
+	CHECK(image.state.status == dserver_cs_status_valid && image.launchIdentity.category == LaunchCategory::developerID &&
+		image.launchIdentity.teamVerified, "Developer ID: category and team (" + image.error + ")");
+	const uint8_t developerID[] = {DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL, DSERVER_LAUNCH_FACT_CATEGORY, 0, 3, 0, 1, 6};
+	const uint8_t appStore[] = {DSERVER_LAUNCH_REQUIREMENT_VERSION, DSERVER_LAUNCH_REQUIREMENT_ALL, DSERVER_LAUNCH_FACT_CATEGORY, 0, 3, 0, 1, 4};
+	CHECK(checkLaunchRequirement(image, {developerID, sizeof(developerID)}) == 0, "Developer ID: satisfies the category Developer ID");
+	CHECK(checkLaunchRequirement(image, {appStore, sizeof(appStore)}) == -EPERM, "Developer ID: does not satisfy the category App Store");
 }
 
 // The result of hashing every code page is kept for a file that has not changed, so that the many
@@ -1070,7 +1216,10 @@ int main(int argc, char** argv) {
 	testDarlingFlagLifetime();
 	testSimulatorLoaderSignature();
 	testAppleSoftwarePlatformBinary();
+	testEntitlementsValidated();
 	testLaunchRequirement();
+	testLargeImage();
+	testDeveloperID();
 
 	printf("%d failure(s)\n", fails);
 	return fails ? 1 : 0;

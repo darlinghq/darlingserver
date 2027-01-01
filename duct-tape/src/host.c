@@ -6,6 +6,7 @@
 #include <libsimple/lock.h>
 
 #include <darlingserver/duct-tape/processor.h>
+#include <darlingserver/duct-tape/task.h>
 
 // Linux sysinfo (from the sysinfo man page)
 struct sysinfo {
@@ -171,7 +172,45 @@ static void cache_x86_cpu_subtype(void* context) {
 };
 #endif
 
+// QUIRK: the CPU type and subtype of the host are those of the architecture the asking program runs as, not of the
+// machine: a translated program sees a machine of its own architecture. Not documented. Evidence: black-box
+// observation on macOS 27.3 on Apple silicon (tier 2), where host_info() and the hw.cputype and hw.cpusubtype sysctls
+// answer ARM64/ARM64E to an arm64 program and X86/486 to an x86_64 one.
+// Test: tests/src/host_info_cpu_subtype.c in Darling
+static bool caller_is_translated_arm64(void) {
+#if __x86_64__ || __i386__
+	task_t task = current_task();
+	return task != TASK_NULL && dtape_task_for_xnu_task(task)->architecture == dserver_rpc_architecture_arm64;
+#else
+	return false;
+#endif
+};
+
+static bool caller_is_ppc(void) {
+	task_t task = current_task();
+	return task != TASK_NULL && dtape_task_for_xnu_task(task)->architecture == dserver_rpc_architecture_ppc;
+};
+
+// The PowerPC processor the caller runs on: a G4 (7400) if its commpage, which the loader fills, says that there is
+// AltiVec, otherwise a G3 (750)
+static cpu_subtype_t caller_ppc_subtype(void) {
+	const user_addr_t cpu_capabilities = 0xffff8020; // _COMM_PAGE_CPU_CAPABILITIES of <ppc/cpu_capabilities.h>
+	const uint32_t has_altivec = 0x01; // kHasAltivec
+	uint32_t capabilities;
+
+	if (copyin(cpu_capabilities, &capabilities, sizeof(capabilities))) {
+		return CPU_SUBTYPE_POWERPC_750;
+	}
+	return (__builtin_bswap32(capabilities) & has_altivec) ? CPU_SUBTYPE_POWERPC_7400 : CPU_SUBTYPE_POWERPC_750;
+};
+
 cpu_type_t dtape_host_cpu_type(void) {
+	if (caller_is_ppc()) {
+		return CPU_TYPE_POWERPC;
+	}
+	if (caller_is_translated_arm64()) {
+		return CPU_TYPE_ARM64;
+	}
 #if __x86_64__ || __i386__
 	// without the 64-bit ABI bit, for 32-bit and 64-bit callers alike, as XNU
 	return CPU_TYPE_X86;
@@ -183,6 +222,12 @@ cpu_type_t dtape_host_cpu_type(void) {
 };
 
 cpu_subtype_t dtape_host_cpu_subtype(void) {
+	if (caller_is_ppc()) {
+		return caller_ppc_subtype();
+	}
+	if (caller_is_translated_arm64()) {
+		return CPU_SUBTYPE_ARM64E;
+	}
 #if __x86_64__ || __i386__
 	static libsimple_once_t once_token = LIBSIMPLE_ONCE_INITIALIZER;
 	static cpu_subtype_t cached_subtype;
@@ -508,14 +553,14 @@ kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t inf
 kern_return_t vm_stats(void* info, unsigned int* count) {
 	vm_statistics64_t stat = (vm_statistics64_t)info;
 
-	if (*count < HOST_VM_INFO64_COUNT)
+	// like XNU: answer in the newest revision that fits into the caller's buffer
+	if (*count < HOST_VM_INFO64_REV0_COUNT)
 		return (KERN_FAILURE);
 
-	memset(stat, 0, sizeof(*stat));
+	*count = *count >= HOST_VM_INFO64_REV1_COUNT ? HOST_VM_INFO64_REV1_COUNT : HOST_VM_INFO64_REV0_COUNT;
+	memset(stat, 0, *count * sizeof(integer_t));
 
 	linux_vm_page_counts(&stat->free_count, &stat->active_count, &stat->wire_count);
-
-	*count = HOST_VM_INFO64_COUNT;
 
 	return KERN_SUCCESS;
 };

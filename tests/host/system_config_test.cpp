@@ -26,6 +26,7 @@ static dserver_system_config_t fullPush(uint32_t csr) {
 	config.csr_active_config = csr;
 	config.seal_images = 1;
 	config.disable_pointer_authentication = 1;
+	config.disable_shared_cache_translation = 1;
 	std::strcpy(config.trust_store_path, "/var/db/trust");
 	return config;
 }
@@ -62,6 +63,7 @@ int main() {
 		CHECK(current.csr_active_config == CSR_DISABLE_FLAGS, "defaults: csr-active-config is what `csrutil disable` sets");
 		CHECK(current.trust_store_path[0] == '\0', "defaults: no trust store path");
 		CHECK(current.disable_pointer_authentication == 0, "defaults: pointer authentication left on");
+		CHECK(current.disable_shared_cache_translation == 0, "defaults: shared caches translated");
 	}
 
 	// a complete push
@@ -75,6 +77,7 @@ int main() {
 		CHECK(current.code_signing_policy == dserver_code_signing_policy_enforce && current.csr_active_config == 0 && current.seal_images == 1, "full push: values in effect");
 		CHECK(std::strcmp(current.trust_store_path, "/var/db/trust") == 0, "full push: trust store path in effect");
 		CHECK(current.disable_pointer_authentication == 1, "full push: pointer authentication disable in effect");
+		CHECK(current.disable_shared_cache_translation == 1, "full push: shared cache translation disable in effect");
 	}
 
 	// an empty push makes the defaults explicit and still counts as the first push
@@ -136,8 +139,12 @@ int main() {
 		checkRejected(nullptr, p, -EINVAL, "rejected: disable_pointer_authentication without its present bit");
 
 		p = fullPush(0);
-		p.reserved = 1;
-		checkRejected(nullptr, p, -EINVAL, "rejected: nonzero reserved field");
+		p.disable_shared_cache_translation = 2;
+		checkRejected(nullptr, p, -EINVAL, "rejected: disable_shared_cache_translation not 0 or 1");
+
+		p = emptyPush();
+		p.disable_shared_cache_translation = 1;
+		checkRejected(nullptr, p, -EINVAL, "rejected: disable_shared_cache_translation without its present bit");
 
 		p = emptyPush();
 		p.trust_store_path[sizeof(p.trust_store_path) - 1] = 'x';

@@ -41,7 +41,8 @@ typedef void (*dtape_hook_thread_set_pending_call_override_f)(void* thread_conte
 typedef dtape_thread_t* (*dtape_hook_thread_lookup_f)(int id, bool id_is_nsid, bool retain);
 typedef dtape_thread_t* (*dtape_hook_thread_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
 typedef dtape_thread_state_t (*dtape_hook_thread_get_state_f)(void* thread_context);
-typedef bool (*dtape_hook_thread_get_stats_f)(void* thread_context, char* name, size_t name_size, uint64_t* user_time_ns, uint64_t* system_time_ns);
+typedef bool (*dtape_hook_thread_get_stats_f)(void* thread_context, uint64_t* user_time_ns, uint64_t* system_time_ns);
+typedef bool (*dtape_hook_thread_get_cpu_time_f)(void* thread_context, uint64_t* time_ns);
 typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
 typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
 typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
@@ -61,6 +62,8 @@ typedef bool (*dtape_hook_current_thread_take_s2c_interrupted_f)(void);
 typedef uintptr_t (*dtape_hook_current_thread_take_stale_mapping_f)(size_t length);
 
 typedef bool (*dtape_hook_task_read_memory_f)(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length);
+// reads memory whatever its protection is (vm_remap() shares pages that the task itself cannot read)
+typedef bool (*dtape_hook_task_read_protected_memory_f)(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length);
 typedef bool (*dtape_hook_task_write_memory_f)(void* task_context, uintptr_t remote_address, const void* local_buffer, size_t length);
 typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool retain);
 typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
@@ -75,6 +78,8 @@ typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t
 typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
 typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
 typedef bool (*dtape_hook_fd_identity_f)(int fd, uint64_t* device, uint64_t* inode);
+// whether any of the task's memory is locked (mlock)
+typedef bool (*dtape_hook_task_has_locked_memory_f)(void* task_context);
 // opens the file (or shared memory object) with the given identity (see dtape_memory_region_info_t) through a descriptor the task
 // has open for it, and returns the new descriptor, or -1 if the task holds none; `size` receives the size of the object.
 // The caller closes the descriptor.
@@ -136,6 +141,7 @@ typedef struct dtape_hooks {
 	dtape_hook_thread_lookup_eternal_f thread_lookup_eternal;
 	dtape_hook_thread_get_state_f thread_get_state;
 	dtape_hook_thread_get_stats_f thread_get_stats;
+	dtape_hook_thread_get_cpu_time_f thread_get_cpu_time;
 	dtape_hook_thread_send_signal_f thread_send_signal;
 	dtape_hook_thread_context_dispose_f thread_context_dispose;
 	dtape_hook_thread_eternal_id_f thread_eternal_id;
@@ -150,6 +156,7 @@ typedef struct dtape_hooks {
 
 	dtape_hook_task_read_memory_f task_read_memory;
 	dtape_hook_task_write_memory_f task_write_memory;
+	dtape_hook_task_read_protected_memory_f task_read_protected_memory;
 	dtape_hook_task_lookup_f task_lookup;
 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
 	dtape_hook_task_list_f task_list;
@@ -162,6 +169,7 @@ typedef struct dtape_hooks {
 	dtape_hook_task_map_file_f task_map_file;
 	dtape_hook_fd_identity_f fd_identity;
 	dtape_hook_task_open_mapped_file_f task_open_mapped_file;
+	dtape_hook_task_has_locked_memory_f task_has_locked_memory;
 	dtape_hook_task_get_next_region_f task_get_next_region;
 	dtape_hook_task_get_region_residency_f task_get_region_residency;
 	dtape_hook_task_change_protection_f task_change_protection;

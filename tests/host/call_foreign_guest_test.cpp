@@ -1,4 +1,4 @@
-// A guest built from another tree is killed at its first call that differs, before anything is registered for it,
+// A guest built from another tree is killed at its checkin, before anything is registered for it,
 // and the server ends when that guest is its launchd. Call::callFromMessage and rejectForeignGuest are the real
 // ones (extracted from src/call.cpp); the types and the call numbers are stand-ins.
 #include <cstdlib>
@@ -24,6 +24,11 @@ static Message msg(uint32_t number, pid_t kernelPid, size_t size = sizeof(dserve
 	std::memcpy(m.bytes.data(), &call, std::min(size, sizeof(call)));
 	m.kernelPid = kernelPid; m.addr = "sender";
 	return m;
+}
+
+// the checkin of an earlier build
+static Message foreignCheckin(pid_t kernelPid) {
+	return msg(dserver_callnum_checkin, kernelPid, sizeof(dserver_rpc_call_checkin_t), 0);
 }
 
 // a call that gets to the stand-in construction table, or past a missing check, may throw
@@ -84,14 +89,14 @@ static bool killedBySigkill(pid_t pid) {
 	return waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
 }
 
-// the exit status of a server, run in a child, that gets a foreign call from `sender`
+// the exit status of a server, run in a child, that gets a foreign checkin from `sender`
 static int serverStatus(pid_t launchd, pid_t sender) {
 	std::fflush(stdout);
 	pid_t server = fork();
 	if (server == 0) {
 		Server::sharedInstance().launchd = launchd;
 		deliverSignals = true;
-		deliver(msg(0x1234, sender));
+		deliver(foreignCheckin(sender));
 		_exit(0);
 	}
 	int status = 0;
@@ -114,28 +119,27 @@ int main(int argc, char** argv) {
 		"... and one with leftover bytes there");
 	CHECK(rejected(msg(dserver_callnum_checkin, 700, sizeof(dserver_rpc_call_checkin_t) - 8)), "a shorter checkin is rejected");
 	CHECK(rejected(msg(dserver_callnum_checkin, 700, sizeof(dserver_rpc_call_checkin_t) + 8)), "a longer checkin is rejected");
-	CHECK(rejected(msg(0x1234, 700)), "an unknown call number is rejected");
 
 	killed.clear(); procs.m.clear(); threads.m.clear();
 	deliver(msg(dserver_callnum_checkin, 700));
 	CHECK(procs.m.count(300) && killed.empty(), "a checkin of this build is accepted");
 
-	auto foreignUid = msg(0x1234, 700);
+	auto foreignUid = msg(dserver_callnum_checkin, 700, sizeof(dserver_rpc_call_checkin_t), 0);
 	foreignUid.kernelUid = getuid() + 1;
 	bool threw = false;
 	try { Call::callFromMessage(std::move(foreignUid)); } catch (const std::exception&) { threw = true; }
 	CHECK(threw && killed.empty(), "another user's process is not signalled");
 
 	killed.clear();
-	deliver(msg(0x1234, 1));
-	deliver(msg(0x1234, getpid()));
-	deliver(msg(0x1234, 0));
+	deliver(foreignCheckin(1));
+	deliver(foreignCheckin(getpid()));
+	deliver(foreignCheckin(0));
 	CHECK(killed.empty(), "pid 1, the server itself and pid 0 are never signalled");
 
 	pid_t named = namedVictim("evil\nname\x1b[2J" + std::string(80, 'a'));
 	errorLog.str("");
 	deliverSignals = true;
-	deliver(msg(0x1234, named));
+	deliver(foreignCheckin(named));
 	deliverSignals = false;
 	CHECK(errorLog.str().find("(evil?name?[2J" + std::string(51, 'a') + ")") != std::string::npos,
 		"the logged program name is cut to 64 characters and has no control characters");

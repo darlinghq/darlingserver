@@ -141,19 +141,6 @@ calls = [
 		('stopped', 'bool'),
 	]),
 
-	# For the caller's wait4/waitid: a child (`target`, or -1 for any child of the caller with a pid above `after`)
-	# with a stop at start-up (`flags` 1) or a resume from it (`flags` 2) not reported yet; `flags` 4 marks it as
-	# reported. `pid` is 0 if there is none; `pending` says whether such an event may still come from a child.
-	('start_stop_wait', [
-		('target', 'int32_t'),
-		('after', 'int32_t'),
-		('flags', 'uint32_t'),
-	], [
-		('pid', 'int32_t'),
-		('event', 'int32_t'),
-		('pending', 'bool'),
-	]),
-
 	('get_tracer', [], [
 		('tracer', 'int32_t'),
 	]),
@@ -191,11 +178,11 @@ calls = [
 		('linux_signal_number', 'int32_t'),
 		('sender_pid', 'int32_t'),
 		('code', 'int32_t'),
-		('signal_address', 'uint64_t'),
+		('signal_address', 'void*', 'uint64_t'),
 
 		# these are in/out pointers
-		('thread_state', 'uint64_t'),
-		('float_state', 'uint64_t'),
+		('thread_state', 'void*', 'uint64_t'),
+		('float_state', 'void*', 'uint64_t'),
 
 		# the hardware exception state of the signal frame (x86: trap number, error code and cr2), which
 		# thread_get_state() reports.
@@ -255,8 +242,8 @@ calls = [
 
 	('thread_suspended', [
 		# these are in/out pointers
-		('thread_state', 'uint64_t'),
-		('float_state', 'uint64_t'),
+		('thread_state', 'void*', 'uint64_t'),
+		('float_state', 'void*', 'uint64_t'),
 	], []),
 
 	('s2c_perform', [], []),
@@ -608,11 +595,11 @@ calls = [
 	#
 
 	('psynch_cvbroad', [
-		('cv', 'uint64_t'),
+		('cv', 'void*', 'uint64_t'),
 		('cvlsgen', 'uint64_t'),
 		('cvudgen', 'uint64_t'),
 		('flags', 'uint32_t'),
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mugen', 'uint64_t'),
 		('tid', 'uint64_t'),
 	], [
@@ -620,7 +607,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_cvclrprepost', [
-		('cv', 'uint64_t'),
+		('cv', 'void*', 'uint64_t'),
 		('cvgen', 'uint32_t'),
 		('cvugen', 'uint32_t'),
 		('cvsgen', 'uint32_t'),
@@ -632,11 +619,11 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_cvsignal', [
-		('cv', 'uint64_t'),
+		('cv', 'void*', 'uint64_t'),
 		('cvlsgen', 'uint64_t'),
 		('cvugen', 'uint32_t'),
 		('threadport', 'int32_t'),
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mugen', 'uint64_t'),
 		('tid', 'uint64_t'),
 		('flags', 'uint32_t'),
@@ -645,10 +632,10 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_cvwait', [
-		('cv', 'uint64_t'),
+		('cv', 'void*', 'uint64_t'),
 		('cvlsgen', 'uint64_t'),
 		('cvugen', 'uint32_t'),
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mugen', 'uint64_t'),
 		('flags', 'uint32_t'),
 		('sec', 'int64_t'),
@@ -658,7 +645,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
 	('psynch_mutexdrop', [
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mgen', 'uint32_t'),
 		('ugen', 'uint32_t'),
 		('tid', 'uint64_t'),
@@ -668,7 +655,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_mutexwait', [
-		('mutex', 'uint64_t'),
+		('mutex', 'void*', 'uint64_t'),
 		('mgen', 'uint32_t'),
 		('ugen', 'uint32_t'),
 		('tid', 'uint64_t'),
@@ -678,7 +665,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
 	('psynch_rw_rdlock', [
-		('rwlock', 'uint64_t'),
+		('rwlock', 'void*', 'uint64_t'),
 		('lgenval', 'uint32_t'),
 		('ugenval', 'uint32_t'),
 		('rw_wc', 'uint32_t'),
@@ -688,7 +675,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 
 	('psynch_rw_unlock', [
-		('rwlock', 'uint64_t'),
+		('rwlock', 'void*', 'uint64_t'),
 		('lgenval', 'uint32_t'),
 		('ugenval', 'uint32_t'),
 		('rw_wc', 'uint32_t'),
@@ -698,7 +685,7 @@ calls = [
 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
 
 	('psynch_rw_wrlock', [
-		('rwlock', 'uint64_t'),
+		('rwlock', 'void*', 'uint64_t'),
 		('lgenval', 'uint32_t'),
 		('ugenval', 'uint32_t'),
 		('rw_wc', 'uint32_t'),
@@ -878,7 +865,7 @@ calls = [
 	# Darling enforces no sandbox, so this only changes what the process reports
 	('cs_mark_sandboxed', [], []),
 
-	# Append new calls to preserve existing wire call numbers. Let XNU
+	# Let XNU
 	# validate the count and copy the result into the calling task.
 	('mach_generate_activity_id', [
 		('target', 'uint32_t'),
@@ -992,8 +979,7 @@ calls = [
 		('timeout', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
 	# another process's guest credentials (the uid/gid of its audit token), as XNU
-	# reports them per process in proc_pidinfo and KERN_PROC. appended so existing
-	# call numbers stay stable
+	# reports them per process in proc_pidinfo and KERN_PROC.
 	('process_uidgid', [
 		('pid', 'int32_t'),
 	], [
@@ -1003,7 +989,8 @@ calls = [
 
 	# for a tracer's wait4(): whether a process it traces is held while its debugger handles a signal exception that
 	# no earlier call reported. Reports each stop once; `signal` is the BSD signal number, 0 if there is nothing to
-	# report. Only the target's tracer may ask (-EPERM otherwise). appended so existing call numbers stay stable
+	# report, and -1 if it is classically traced (ptrace_classic) and all its stops have been reported. Only the
+	# target's tracer may ask (-EPERM otherwise).
 	('take_sigexc_stop', [
 		('target', 'int32_t'),
 	], [
@@ -1171,6 +1158,8 @@ calls = [
 		# A launch requirement for the new image (see launch-requirement.h), or size zero for none.
 		('requirement', 'void*', 'uint64_t'),
 		('requirement_size', 'uint64_t'),
+		# The new image is its own responsible process (see spawn-responsibility.h).
+		('disclaim', 'bool'),
 	], [
 		('generation', 'uint64_t'),
 	]),
@@ -1259,25 +1248,23 @@ calls = [
 		('flavor', 'int32_t'),
 	], []),
 
-	# Opens a PF_ROUTE socket. Appended so existing call numbers stay stable.
+	# Opens a PF_ROUTE socket.
 	('route_socket_open', [], [
 		('fd', '@fd'),
 	]),
 
 	# Connects a kernel-control socket to the source-address control
-	# (com.apple.netsrc). Appended so existing call numbers stay stable.
+	# (com.apple.netsrc).
 	('kernel_control_attach_netsrc', [
 		('socket', '@fd'),
 	], []),
 
-	# Answers the messages written to a PF_ROUTE socket so far. Appended so
-	# existing call numbers stay stable.
+	# Answers the messages written to a PF_ROUTE socket so far.
 	('route_socket_sync', [
 		('socket', '@fd'),
 	], []),
 
-	# NECP client and session descriptors. Appended so existing call numbers
-	# stay stable.
+	# NECP client and session descriptors.
 	('necp_open', [
 		('flags', 'uint32_t'),
 	], [
@@ -1309,6 +1296,94 @@ calls = [
 		('output', 'uint8_t*', 'uint64_t'),
 		('output_length', 'uint64_t'),
 	], []),
+
+	# For the caller's wait4/waitid: a child (`target`, or -1 for any child of the caller with a pid above `after`)
+	# with a stop at start-up (`flags` 1) or a resume from it (`flags` 2) not reported yet; `flags` 4 marks it as
+	# reported. `pid` is 0 if there is none; `pending` says whether such an event may still come from a child.
+	('start_stop_wait', [
+		('target', 'int32_t'),
+		('after', 'int32_t'),
+		('flags', 'uint32_t'),
+	], [
+		('pid', 'int32_t'),
+		('event', 'int32_t'),
+		('pending', 'bool'),
+	]),
+
+	# For kill(): whether the signals sent to the process `target`, or to any process if it is 0, are reported to a
+	# debugger as exceptions (PT_ATTACHEXC, PT_SIGEXC).
+	('signals_reported', [
+		('target', 'int32_t'),
+	], [
+		('reported', 'bool'),
+	]),
+
+	# PT_ATTACH and PT_TRACE_ME: `target` is traced the classic way, where a signal stops it until its tracer resumes
+	# it (ptrace(2)). Only the tracer or the target may ask.
+	('ptrace_classic', [
+		('target', 'int32_t'),
+	], []),
+
+	# PT_CONTINUE and PT_DETACH of a classically traced process. Ends the stop `target` is held in and delivers the
+	# signal `signal` (0: none) in place of the one that stopped it. `classic` says whether the target is traced that
+	# way at all, which any process may learn; if it is but is not stopped, EBUSY. `detach` ends the tracing. Only the
+	# tracer may resume (-EPERM otherwise).
+	('ptrace_resume', [
+		('target', 'int32_t'),
+		('signal', 'int32_t'),
+		('detach', 'bool'),
+	], [
+		('classic', 'bool'),
+	]),
+
+	# For wait4() and waitid(): the caller has reaped its child `pid`, which ended with the BSD wait status `wait_status`.
+	# Recorded if another process traces the child: nobody can learn the status from Linux any more.
+	('child_reaped', [
+		('pid', 'int32_t'),
+		('wait_status', 'int32_t'),
+	], []),
+
+	# For the wait4() of a tracer: the BSD wait status that the parent of `target` reported (child_reaped). `known` is
+	# false if there is none (yet) or the caller did not trace the target. Reports each status once.
+	('take_tracee_status', [
+		('target', 'int32_t'),
+	], [
+		('known', 'bool'),
+		('wait_status', 'int32_t'),
+	]),
+
+	# pthread_setname_np(): the name of the calling thread, at most 63 bytes without the NUL.
+	('set_thread_name', [
+		('name', 'const char*', 'uint64_t'),
+		('name_length', 'uint64_t'),
+	], []),
+
+	# proc_pidinfo() with PROC_PIDTHREADINFO (`thread` is the thread's handle) or PROC_PIDTHREADID64INFO (its ID). The
+	# name goes to `name`, which has room for 64 bytes.
+	('proc_thread_info', [
+		('pid', 'int32_t'),
+		('thread', 'uint64_t'),
+		('by_id', 'bool'),
+		('name', 'char*', 'uint64_t'),
+	], [
+		('user_time', 'uint64_t'),
+		('system_time', 'uint64_t'),
+		('policy', 'int32_t'),
+		('run_state', 'int32_t'),
+		('current_priority', 'int32_t'),
+		('priority', 'int32_t'),
+		('max_priority', 'int32_t'),
+	]),
+
+	# proc_pidinfo() with PROC_PIDLISTTHREADS: writes the handles of the process's threads, at most `capacity` of
+	# them, as 64-bit values.
+	('proc_list_threads', [
+		('pid', 'int32_t'),
+		('handles', 'uint64_t*', 'uint64_t'),
+		('capacity', 'uint64_t'),
+	], [
+		('count', 'uint64_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [
@@ -1398,11 +1473,12 @@ def call_hash(call):
 def wire_parameters(call_name, parameters):
 	return parameters + [('abi', 'uint32_t')] if call_name == 'checkin' else parameters
 
-CALLNUM_S2C = 0x52cca11
+CALLNUM_S2C = 0x52cca12
 CALLNUM_PUSH_REPLY = 0xbadca11
 
 call_numbers = {}
-used_numbers = { 0, 1, CALLNUM_S2C, CALLNUM_PUSH_REPLY }
+# 0x52cca11: DSERVER_S2C_CALL_NUMBER_WITHOUT_SEQUENCE, which must stay recognizable
+used_numbers = { 0, 1, CALLNUM_S2C, 0x52cca11, CALLNUM_PUSH_REPLY }
 checkin_abi = 0
 for call in calls:
 	if call[0] == 'checkin':
@@ -1489,7 +1565,7 @@ DSERVER_RPC_WIRE_BEGIN
 public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
 public_header.write("#define dserver_rpc_checkin_abi 0x%08xU\n\n" % checkin_abi)
 public_header.write("enum dserver_callnum {\n")
-# "52ccall" -> "s2c call"
+# DSERVER_S2C_CALL_NUMBER (rpc-supplement.h)
 public_header.write("\tdserver_callnum_s2c = 0x%x,\n" % CALLNUM_S2C)
 public_header.write("\tdserver_callnum_push_reply = 0x%x,\n" % CALLNUM_PUSH_REPLY)
 public_header.write("\tdserver_callnum_invalid = 0,\n")

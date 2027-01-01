@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the real mach_vm_remap_external_shared() and dtape_map_find_shared_entries_locked()
-# and the piecewise remap code from duct-tape/src/memory.c. Check that shared remaps
-# reuse existing objects, even when the source contains several mappings.
+# mach_vm_remap_external() and the piecewise remap code from duct-tape/src/memory.c. Check
+# that shared remaps reuse existing objects, even when the source contains several mappings,
+# and that a fixed remap into page 0 is refused.
 # Usage: tests/remap-shared-subrange.sh [git revision]
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -22,6 +23,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat >"$work/harness.c" <<'C'
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,7 +53,8 @@ cat >"$work/harness.c" <<'C'
 #define VM_INHERIT_DEFAULT 0
 #define IP_NULL NULL
 #define FALSE 0
-typedef int kern_return_t, vm_prot_t;
+#define TRUE 1
+typedef int kern_return_t, vm_prot_t, boolean_t;
 typedef unsigned int vm_inherit_t;
 typedef uint64_t mach_vm_offset_t, mach_vm_size_t, vm_map_address_t;
 /* duct-tape/include/darlingserver/duct-tape/types.h */
@@ -62,7 +65,7 @@ typedef enum { dtape_memory_flag_none = 0, dtape_memory_flag_fixed = 1 << 0, dta
 /* Stand-ins for the shared-entry bookkeeping (an RB tree in darlingserver; a sorted array is enough here). */
 typedef struct { int refcount; int memfd; uint64_t size; } dtape_map_shared_descriptor_t;
 typedef struct dtape_map_shared_entry { uint64_t address, size, page_offset; dtape_map_shared_descriptor_t* descriptor; } dtape_map_shared_entry_t;
-struct entry_set { size_t count; dtape_map_shared_entry_t* entries[16]; };
+struct entry_set { size_t count; dtape_map_shared_entry_t* entries[32]; };
 #define RB_FOREACH(entry, name, set) for (size_t i_ = 0; i_ < (set)->count && ((entry) = (set)->entries[i_], 1); i_++)
 struct dtape_task { void* context; };
 typedef struct dtape_map { struct dtape_task* dtape_task; struct entry_set shared_entries; int shared_entry_lock; } dtape_map_t, *vm_map_t;
@@ -183,11 +186,45 @@ static uintptr_t hook_map_file(void* ctx, int fd, uint64_t page_count, int prot,
 static int hook_free_pages(void* ctx, uintptr_t address, size_t count) {
     return munmap((void*)address, count * page_size());
 }
+/* Set: this page changes protection while the pieces are being collected, as when another thread commits it. */
+static void* change_on_read;
+static bool hook_read_protected(void* ctx, uintptr_t address, void* to, size_t length) {
+    (void)ctx;
+    int fd = open("/proc/self/mem", O_RDONLY);
+    CHECK(fd >= 0);
+    bool done = pread(fd, to, length, address) == (ssize_t)length;
+    if (change_on_read) {
+        CHECK(mprotect(change_on_read, page_size(), PROT_READ) == 0);
+        change_on_read = NULL;
+    }
+    close(fd);
+    return done;
+}
+/* The copying remap: only counted, to see that a refused request reaches none of it. */
+typedef struct vm_map_copy { uint64_t size; } *vm_map_copy_t;
+static unsigned allocate_calls;
+static uintptr_t hook_allocate_pages(void* ctx, size_t count, int prot, uintptr_t address, dtape_memory_flags_t flags) {
+    allocate_calls++;
+    return 0;
+}
+static int hook_change_protection(void* ctx, uintptr_t address, size_t count, int prot, bool keep) { return 0; }
+static kern_return_t vm_map_copyin(vm_map_t map, uint64_t address, uint64_t size, int destroy, vm_map_copy_t* copy) {
+    static struct vm_map_copy made;
+    made.size = size;
+    *copy = &made;
+    return KERN_SUCCESS;
+}
+static kern_return_t vm_map_copy_overwrite(vm_map_t map, uint64_t address, vm_map_copy_t copy, uint64_t size, int interruptible) { return KERN_SUCCESS; }
+static void vm_map_copy_discard(vm_map_copy_t copy) { (void)copy; }
+#define VM_MAP_NULL ((vm_map_t)NULL)
 static struct {
+    bool (*task_read_protected_memory)(void*, uintptr_t, void*, size_t);
     bool (*task_get_memory_region_info)(void*, uintptr_t, dtape_memory_region_info_t*);
     uintptr_t (*task_map_file)(void*, int, uint64_t, int, uintptr_t, uint64_t, dtape_memory_flags_t);
     int (*task_free_pages)(void*, uintptr_t, size_t);
-} hooks = { hook_region_info, hook_map_file, hook_free_pages }, *dtape_hooks = &hooks;
+    uintptr_t (*task_allocate_pages)(void*, size_t, int, uintptr_t, dtape_memory_flags_t);
+    int (*task_change_protection)(void*, uintptr_t, size_t, int, bool);
+} hooks = { hook_read_protected, hook_region_info, hook_map_file, hook_free_pages, hook_allocate_pages, hook_change_protection }, *dtape_hooks = &hooks;
 static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_t* desc,
         size_t count, int prot, uintptr_t addr, uint64_t offset, dtape_memory_flags_t flags) {
     return hook_map_file(map->dtape_task->context, desc->memfd, count, prot, addr, offset, flags);
@@ -220,6 +257,7 @@ static kern_return_t mach_vm_map_external(vm_map_t map, mach_vm_offset_t* addres
 }
 static vm_prot_t dtape_prot_from_region(int prot) { return prot; }
 static int dtape_linux_protection(vm_prot_t prot) { return prot; }
+#define kernel_map ((vm_map_t)NULL)
 static kern_return_t copyinmap(vm_map_t map, uintptr_t from, void* to, size_t length) {
     (void)map;
     memcpy(to, (void*)from, length);
@@ -238,7 +276,7 @@ if [[ $source == *'typedef struct dtape_remap_piece {'* ]]; then
     sed -n '/^typedef struct dtape_remap_piece {/,/^static kern_return_t mach_vm_remap_external_shared(/p' <<<"$source" |
         sed '$d' >>"$work/harness.c"
 fi
-for fn in dtape_map_find_shared_entries_locked mach_vm_remap_external_shared; do
+for fn in dtape_map_find_shared_entries_locked mach_vm_remap_external_shared mach_vm_remap_external; do
     body=$(extract "$fn")
     [[ -n $body ]] || { echo "$fn not found" >&2; exit 2; }
     printf '%s\n' "$body" >>"$work/harness.c"
@@ -249,6 +287,29 @@ static kern_return_t remap(vm_map_t map, mach_vm_offset_t* address, mach_vm_size
     vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
     *address = 0;
     return mach_vm_remap_external_shared(map, address, size, 0, VM_FLAGS_ANYWHERE, map, source, &cur, &max, 0);
+}
+
+/* A fixed remap into page 0: refused before anything is mapped, after the size is checked. */
+static void page_zero(vm_map_t map, uintptr_t source) {
+    const uint64_t ps = page_size();
+    const struct { uint64_t size; kern_return_t want; } cases[] = {
+        { ps, KERN_INVALID_ADDRESS }, { 0, KERN_INVALID_ARGUMENT }, { (uint64_t)-1, KERN_INVALID_ARGUMENT } };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        for (int copy = 0; copy <= 1; ++copy) {
+            mach_vm_offset_t target = 0;
+            vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
+            dtape_memory_region_info_t region;
+            allocate_calls = 0;
+            kern_return_t kr = mach_vm_remap_external(map, &target, cases[i].size, 0, VM_FLAGS_OVERWRITE,
+                map, source, copy, &cur, &max, VM_INHERIT_DEFAULT);
+            bool mapped = hook_region_info(NULL, 0, &region);
+            if (kr != cases[i].want || allocate_calls || mapped)
+                fprintf(stderr, "size %#llx copy %d: kr %d, %u allocate calls, page 0 %s\n",
+                    (unsigned long long)cases[i].size, copy, kr, allocate_calls, mapped ? "mapped" : "unmapped");
+            CHECK(kr == cases[i].want && !allocate_calls && !mapped);
+        }
+    }
+    puts("PASS: a fixed remap into page 0 is refused, and a bad size is reported first");
 }
 
 int main(void) {
@@ -289,6 +350,8 @@ int main(void) {
     CHECK(((char*)first)[2] == 'y');
 
     puts("PASS: a shared remap of the first page of a shared region maps one page of the same object");
+
+    page_zero(&map, (uintptr_t)src);
 
     /* Remap the second page of the old memfd next to a fresh anonymous page. */
     char* grown = mmap(NULL, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -350,6 +413,56 @@ int main(void) {
         &map, (uintptr_t)grown, &cur, &max, VM_INHERIT_DEFAULT) == KERN_INVALID_ADDRESS);
     CHECK(unchanged == alias && alias_bytes[0] == 'd' && alias_bytes[ps] == 'f');
     puts("PASS: a hole in the source leaves a fixed destination intact");
+
+    /* A reservation that is only partly committed: pages the task cannot read are remapped like the
+       others, keep their protection and contents, and stay shared once they are made accessible. */
+    for (int committed = 0; committed <= 1; ++committed) {
+        char* partial = mmap(NULL, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(partial != MAP_FAILED);
+        memset(partial, 'p', 2 * ps);
+        CHECK(mprotect(partial + committed * ps, (2 - committed) * ps, PROT_NONE) == 0);
+        mach_vm_offset_t view;
+        CHECK(remap(&map, &view, 2 * ps, (uintptr_t)partial) == KERN_SUCCESS);
+        CHECK(hook_region_info(NULL, view + ps, &region) && region.protection == 0);
+        CHECK(mprotect(partial, 2 * ps, PROT_READ | PROT_WRITE) == 0);
+        CHECK(mprotect((void*)view, 2 * ps, PROT_READ | PROT_WRITE) == 0);
+        CHECK(partial[ps] == 'p' && ((char*)view)[ps] == 'p');
+        ((char*)view)[ps] = 'q';
+        CHECK(partial[ps] == 'q');
+        CHECK(munmap((void*)view, 2 * ps) == 0);
+        CHECK(munmap(partial, 2 * ps) == 0);
+    }
+    puts("PASS: pages without read access are remapped with their contents");
+
+    /* The protection of a piece changes while it is being collected: the pieces are collected again. */
+    char* racing = mmap(NULL, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(racing != MAP_FAILED);
+    memset(racing, 'r', 2 * ps);
+    CHECK(mprotect(racing + ps, ps, PROT_NONE) == 0);
+    change_on_read = racing;
+    mach_vm_offset_t raced;
+    CHECK(remap(&map, &raced, 2 * ps, (uintptr_t)racing) == KERN_SUCCESS);
+    CHECK(hook_region_info(NULL, raced, &region) && region.protection == VM_PROT_READ);
+    CHECK(hook_region_info(NULL, (uintptr_t)racing, &region) && region.protection == VM_PROT_READ);
+    CHECK(((char*)raced)[0] == 'r');
+    CHECK(munmap((void*)raced, 2 * ps) == 0);
+    CHECK(munmap(racing, 2 * ps) == 0);
+    puts("PASS: a protection change while the pieces are collected makes them be collected again");
+
+    /* The same while a range with one protection is being copied. */
+    /* at an address no earlier case used: the stand-ins do not drop records of unmapped ranges */
+    char* uniform = mmap((void*)0x200000000000, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(uniform != MAP_FAILED);
+    memset(uniform, 'u', 2 * ps);
+    change_on_read = uniform + ps;
+    mach_vm_offset_t split;
+    CHECK(remap(&map, &split, 2 * ps, (uintptr_t)uniform) == KERN_SUCCESS);
+    CHECK(hook_region_info(NULL, (uintptr_t)uniform + ps, &region) && region.protection == VM_PROT_READ);
+    CHECK(hook_region_info(NULL, split + ps, &region) && region.protection == VM_PROT_READ);
+    CHECK(uniform[ps] == 'u' && ((char*)split)[ps] == 'u');
+    CHECK(munmap((void*)split, 2 * ps) == 0);
+    CHECK(munmap(uniform, 2 * ps) == 0);
+    puts("PASS: a protection change while a range is copied is kept");
 
     CHECK(munmap((void*)alias, 2 * ps) == 0);
     CHECK(munmap(grown, ps) == 0);

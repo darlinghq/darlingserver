@@ -27,6 +27,7 @@ struct dtape_opaque_ksyn_waitq_element {
 #if __aarch64__
 typedef arm_thread_state64_t dtape_arm64_thread_state_t;
 typedef arm_neon_state64_t dtape_arm64_float_state_t;
+typedef arm_debug_state64_t dtape_arm64_debug_state_t;
 #else
 typedef struct dtape_arm64_thread_state {
 	uint64_t x[29];
@@ -34,11 +35,22 @@ typedef struct dtape_arm64_thread_state {
 	uint32_t cpsr, flags;
 } dtape_arm64_thread_state_t;
 
+// ARM_DEBUG_STATE64 (<mach/arm/_structs.h>)
+typedef struct dtape_arm64_debug_state {
+	uint64_t bvr[16], bcr[16], wvr[16], wcr[16];
+	uint64_t mdscr_el1;
+} dtape_arm64_debug_state_t;
+
 typedef struct dtape_arm64_float_state {
 	_Alignas(16) uint64_t q[32][2];
 	uint32_t fpsr, fpcr;
 } dtape_arm64_float_state_t;
 #endif
+
+// The Mach ppc thread, float and vector state layouts, as words in host byte order.
+typedef struct { uint32_t r[40]; } dtape_ppc_thread_state_t;
+typedef struct { uint32_t r[66]; } dtape_ppc_float_state_t;
+typedef struct { uint32_t r[144]; } dtape_ppc_vector_state_t;
 
 // The Mach x86 thread and FPU state layouts are guest ABI, even on an arm64 server.
 #if __x86_64__ || __i386__
@@ -78,6 +90,11 @@ typedef struct dtape_thread_user_state {
 			dtape_arm64_thread_state_t arm_thread_state;
 			dtape_arm64_float_state_t arm_float_state;
 		};
+		struct {
+			dtape_ppc_thread_state_t ppc_thread_state;
+			dtape_ppc_float_state_t ppc_float_state;
+			dtape_ppc_vector_state_t ppc_vector_state;
+		};
 	};
 
 	// whether the arm64 thread state was set (an S2C interrupt's handler uploads none: it stays zero)
@@ -94,6 +111,7 @@ struct dtape_thread {
 	void* context;
 	dtape_mutex_link_t mutex_link;
 	const char* name;
+	char user_name[MAXTHREADNAMESIZE]; // set by pthread_setname_np()
 	uintptr_t pthread_handle;
 	uintptr_t dispatch_qaddr;
 	struct kevent_ctx_s kevent_ctx;
@@ -122,7 +140,7 @@ struct dtape_thread {
 	// copyout starts (see dtape_kmsg_reserve_out_of_line()) and taken by the copyout instead of mapping new ones
 	struct dtape_reserved_region* reserved_regions;
 	size_t reserved_region_count;
-	// set by mach_msg_overwrite_trap() for a receive-only call; consumed by mach_msg_receive_results(),
+	// set by mach_msg_overwrite_trap() for its receive; consumed by mach_msg_receive_results(),
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
 	// Active Mach message vector receive. A vector with only the message
@@ -134,11 +152,9 @@ struct dtape_thread {
 		uint32_t capacity;
 		uint32_t required;
 	} receive_auxiliary;
-	// a message this thread had already dequeued when mapping its out-of-line memory was interrupted by a signal.
-	// the restarted receive on the same port or port set (`pending_receive_object`, referenced) gets it
-	struct ipc_kmsg* pending_receive_kmsg;
-	struct ipc_object* pending_receive_object;
-	mach_port_seqno_t pending_receive_seqno;
+	// messages this thread had already taken when a signal interrupted mapping their out-of-line memory, newest first.
+	// the repeated receive gets its message back (see mach_msg_overwrite_trap())
+	struct dtape_held_receive* held_receives;
 	// set for a receive the task waits for itself when the port's shared queue is empty (mach_msg_sq_receive);
 	// dtape_sq_mqueue_receive() then sets `sq_local_wait_result` instead of leaving the mode
 	bool sq_local_wait;
@@ -188,12 +204,14 @@ struct dtape_thread {
 	bool debug_state_set;
 	uint64_t debug_state[8];
 
-#if __aarch64__
 	// ARM_DEBUG_STATE64 as XNU keeps it per thread (bvr/bcr, wvr/wcr, mdscr_el1), after XNU's masking of the
 	// registers; the registers it enables are armed as perf events (thread_set_hw_breakpoints hook). All zero for a
 	// thread that has none armed.
-	arm_debug_state64_t arm_debug_state;
+	// On an x86 host the arm64 program is translated: the registers and MDSCR_EL1.SS go to the translation in the state
+	// the thread's signal handler returns with (dtape_thread_save_state_to_user()).
+	dtape_arm64_debug_state_t arm_debug_state;
 
+#if __aarch64__
 	// MDSCR_EL1.SS: where the stepped instruction can go (arm64-step.c), armed as execute breakpoints while the thread
 	// runs user code (step_armed) and remembered until a trap at one of them reports the step
 	uint64_t step_targets[2];
@@ -207,6 +225,9 @@ struct dtape_thread {
 // Checks an x86 debug state (dr0..dr7) as XNU checks it before it accepts it, and fixes it up the same way (dr7's
 // reserved bits, dr4 and dr5). is64: for a 64-bit task. Returns false for a state XNU refuses.
 bool dtape_debug_state_validate(uint64_t dr[8], bool is64);
+
+// how much room thread_get_state() needs for the state of a flavor of this thread
+mach_msg_type_number_t dtape_thread_state_count(thread_t thread, int flavor);
 
 // Sets a thread's debug state, arming the breakpoints it enables. The state must have been validated.
 kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_t dr[8]);
@@ -243,7 +264,9 @@ static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {
 	return dtape_task_for_xnu_task(thread->xnu_thread.task);
 };
 
-// gives up the message held for a restarted receive (if any) of a thread that is going away
-void dtape_thread_abandon_pending_receive(dtape_thread_t* thread);
+// gives up the messages held for receives of a thread that is going away
+void dtape_thread_abandon_held_receives(dtape_thread_t* thread);
+// the map is about to be destroyed: forgets the regions in it that belonged to messages its threads gave up
+void dtape_map_forget_abandoned_receives(vm_map_t map);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_THREAD_H_

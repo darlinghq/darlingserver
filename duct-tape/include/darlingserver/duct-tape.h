@@ -124,6 +124,25 @@ void dtape_semaphore_destroy(dtape_semaphore_t* semaphore);
 void dtape_thread_entering(dtape_thread_t* thread);
 void dtape_thread_exiting(dtape_thread_t* thread);
 void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, uintptr_t dispatch_qaddr);
+/** Sets the name that the thread gave itself. @p name is at most 63 characters long. */
+void dtape_thread_set_user_name(dtape_thread_t* thread, const char* name);
+
+typedef struct dtape_thread_user_info {
+	uint64_t user_time, system_time; // in nanoseconds
+	int policy, run_state, current_priority, priority, max_priority;
+	char name[64];
+} dtape_thread_user_info_t;
+
+/**
+ * What proc_pidinfo() reports of the thread.
+ *
+ * @returns `false` if @p key is not the ID (@p by_id) or the handle of the thread, or if the thread has exited.
+ */
+bool dtape_thread_user_info(dtape_thread_t* thread, uint64_t key, bool by_id, dtape_thread_user_info_t* out);
+/**
+ * Returns the handle libpthread registered for the thread, or 0 if it has not registered one yet.
+ */
+uintptr_t dtape_thread_pthread_handle(dtape_thread_t* thread);
 /**
  * Returns the thread corresponding to the given thread port.
  *
@@ -169,6 +188,7 @@ void dtape_task_dying(dtape_task_t* task);
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
 void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
+bool dtape_task_sigexc_enabled(dtape_task_t* task);
 void dtape_task_set_executable_path(dtape_task_t* task, const char* path);
 void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]);
 void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
@@ -181,6 +201,12 @@ bool dtape_task_try_resume(dtape_task_t* task);
  * Returns true at most once per stop and sets *bsd_signal_number to the signal.
  */
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
+
+// the stop of a classically traced process: its suspension, and the stop that take_sigexc_stop reports
+void dtape_task_classic_suspend(dtape_task_t* task);
+void dtape_task_classic_unsuspend(dtape_task_t* task);
+void dtape_task_classic_report(dtape_task_t* task, int bsd_signal_number);
+void dtape_task_classic_clear_report(dtape_task_t* task);
 
 /**
  * Looks up a live process by its PID.

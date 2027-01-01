@@ -58,6 +58,12 @@ int main(int, char**) {
 	threads.m[101]->_process = nullptr; // a thread detached from its process, as at exec
 	CHECK(threw(msg(dserver_callnum_dummy, 500, 100, 101)), "a registered thread detached from its process is rejected");
 
+	// B died after its new thread was made and before the thread was registered with it
+	reset();
+	procs.m[200]->dead = true;
+	CHECK(Call::callFromMessage(msg(dserver_callnum_dummy, 600, 200, 203)) == nullptr, "a call of a new thread is dropped if its process died");
+	CHECK(threads.m.count(203) && threads.m[203]->dead, "the new thread is told that its process died");
+
 	reset();
 	CHECK(!threw(msg(dserver_callnum_dbg, 600, 200, 101)), "an unmanaged call does not look up a thread, so it is not affected");
 

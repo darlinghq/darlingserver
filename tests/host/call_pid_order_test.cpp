@@ -40,7 +40,16 @@ int main(int, char**) {
 	CHECK(threw(msg(dserver_callnum_dummy, 999, 100, 102, 64)), "pid mismatch with a new thread id is rejected");
 	CHECK(!threads.m.count(102), "the rejected message did not register a thread");
 	CHECK(threw(msg(dserver_callnum_dummy, 500, 100, 101, 4)), "a message shorter than the call header is rejected");
-	CHECK(!Call::callFromMessage(msg(0x1234, 500, 100, 101, 64)) && killed.size() == 1, "an unknown call number is rejected");
+	// a call number this server does not know, from a client built for a newer one
+	auto& sent = Server::sharedInstance().sent;
+	CHECK(!threw(msg(0x1234, 500, 100, 101, 64)), "an unknown call number is not dropped");
+	CHECK(sent.size() == 1 && sent[0].bytes.size() == sizeof(dserver_rpc_replyhdr_t) && sent[0].addr == "sender", "its client gets a reply");
+	auto reply = sent.empty() ? nullptr : reinterpret_cast<dserver_rpc_replyhdr_t*>(sent[0].bytes.data());
+	CHECK(reply && reply->number == 0x1234 && reply->code == -ENOSYS, "which says ENOSYS");
+	CHECK(threads.m[101]->address == "registered", "and it does not replace the thread's reply address");
+	auto foreign = msg(0x1234, 500, 100, 101, 64);
+	foreign.kernelUid = getuid() + 1;
+	CHECK(threw(std::move(foreign)) && sent.size() == 1, "another user's gets none");
 	CHECK(!threw(msg(dserver_callnum_dummy, 500, 100, 101, 64)) && threads.m[101]->address == "sender",
 		"a matching message is accepted and updates the reply address");
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);

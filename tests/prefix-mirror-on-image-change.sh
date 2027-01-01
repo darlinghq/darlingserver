@@ -9,7 +9,8 @@
 # Needs an installed Darling in the PATH (setuid install, overlayfs) and `sudo -n touch` for the image step.
 # Cases: a new prefix; a prefix from before the directory existed (directory and stamp removed); a second start
 # of an unchanged image does not mirror (a directory removed behind its back stays missing); a changed image
-# (a directory's modification time bumped) mirrors again; the prefix keeps working after a restart.
+# (a directory's modification time bumped) mirrors again; an opaque directory shows the image's files again;
+# the prefix keeps working after a restart.
 P=$1
 IMG=${2:-/usr/local/libexec/darling}
 D=System/Library/LaunchDaemons
@@ -44,7 +45,14 @@ sudo -n touch "$IMG/System/Library" || { echo "SKIP: cannot touch the image"; ex
 if start_and_touch changed; then ok "a changed image is mirrored at the next start"; else bad "changed image"; fi
 darling shutdown >/dev/null 2>&1
 
-# 5. restart
+# 5. a directory made through the mount before the image had it: overlayfs marks it opaque, which would
+# hide the image's content there for good. The mark is set by hand here; a changed image removes it.
+sudo -n setfattr -n trusted.overlay.opaque -v y "$P/$D" || { echo "SKIP: cannot mark the directory"; exit 77; }
+rm -f "$P/.darling-image-mirror"
+if darling shell /bin/sh -c "ls /$D/*.plist" </dev/null >/dev/null 2>&1; then ok "the image's files are seen again"; else bad "the image's files stay hidden"; fi
+darling shutdown >/dev/null 2>&1
+
+# 6. restart
 if start_and_touch again; then ok "restart keeps working"; else bad "restart"; fi
 darling shutdown >/dev/null 2>&1
 [ $fails -eq 0 ] && echo "PASS: prefix-mirror-on-image-change"

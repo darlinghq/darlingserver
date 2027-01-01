@@ -32,7 +32,7 @@
 #              SYS_openat2 runs the same checks through the openat walk.
 #   launchd_handshake  includes sendReadyByte() and readReadyByte() cut out of
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
-#   overlay_usable  includes overlayIsUsable() cut out of <source-root>/src/darlingserver.cpp
+#   overlay_usable  includes overlayIsUsable(), mountOverlayfs() and showImageDirectoriesInPrefix() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh): injected errors, and real overlays in a new user namespace.
 #   guest_core_limit  includes guestCoreLimit() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh) and crashes a child under the limit it gives.
@@ -50,11 +50,19 @@
 #              <source-root>/src/thread.cpp and looks up the threads of a child in its own PID namespace.
 #   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
 #              checks native early completion and controlled notification lifetime ordering.
+#   voucher_ledger  includes thread_replace_voucher() and what uses it cut out of <source-root>/duct-tape/src/thread.c
+#              (tests/host/extract-static.sh); checks that the old voucher's ledger is billed before the voucher goes.
+#   thread_cpu_time  includes <source-root>/internal-include/darlingserver/thread-cpu-time.hpp and reads the CPU time of
+#              a child that works for a few milliseconds at a time (exits 77 where the kernel keeps no such times).
+#   uninterruptible_wait  includes the functions that begin, interrupt and end a wait, cut out of <source-root>/duct-tape/src/thread.c
+#              and locks.c (tests/host/uninterruptible-wait-inc.sh); a signal or a death arrives during the wait.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
 #              (tests/host/kqchan-send-inc.sh) with the real <source-root>/src/message.cpp and the monitor registry
 #              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
+#   thread_death  includes Thread::notifyDead(), _scheduleRelease() and the scheduler cut out of <source-root>/src/thread.cpp;
+#              a worker ends the active call and the thread is released while notifyDead() runs.
 #   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
 #              <source-root>/src/thread.cpp with the real workers.hpp, and checks that calls go on while one call's
 #              blocking work runs; BENCH="<seconds> [calls]" also prints a latency benchmark.
@@ -62,6 +70,8 @@
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
 #              against tests/fixtures/codesign; also checks what tools/dc-trustcache.py writes.
+#   launch_category  links <source-root>/src/code-signing.cpp twice: unchanged, and with a root certificate made
+#              for the run in place of Apple's; checks which certificate chains count as Developer ID.
 #   codesign   links <source-root>/src/codesign (the code signature parser), compiled unchanged, the host's
 #              libcrypto and libxml2, and runs against tests/fixtures/codesign of this checkout.
 # SANITIZE overrides the sanitizer list (ASan needs far more address space than `ulimit -v` allows).
@@ -163,8 +173,8 @@ case $test in
 		$cxx $flags -DLAUNCHD_HANDSHAKE_INC="\"$work/launchd_handshake.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
 	overlay_usable)
-		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable > "$work/overlay_usable.inc"
-		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable mountOverlayfs showImageDirectoriesInPrefix > "$work/overlay_usable.inc"
+		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"
 		;;
 	guest_core_limit)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" guestCoreLimit > "$work/guest_core_limit.inc"
@@ -199,9 +209,30 @@ case $test in
 		$cxx $flags -Wall -Wextra -Werror -pthread -DKERNEL_SYNC_INC="\"$work/kernel_sync.inc\"" \
 			-o "$work/t" "$here/host/kernel_sync_test.cpp"
 		;;
+	thread_cpu_time)
+		$cxx $flags -Wall -Wextra -Werror -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	voucher_ledger)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/thread.c" bank_swap_thread_bank_ledger thread_replace_voucher \
+			thread_set_mach_voucher thread_set_voucher_name > "$work/voucher_ledger.inc"
+		$cxx $flags -Wall -Wextra -Werror -I"$work" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	uninterruptible_wait)
+		"$here/host/uninterruptible-wait-inc.sh" "$root" "$work/defs.inc" "$work/fns.inc"
+		$cc -std=gnu11 -g -O0 -Wall -fsanitize="${SANITIZE:-address,undefined}" -fno-sanitize-recover=undefined \
+			-DUNINTERRUPTIBLE_WAIT_DEFS_INC="\"$work/defs.inc\"" -DUNINTERRUPTIBLE_WAIT_FNS_INC="\"$work/fns.inc\"" \
+			-o "$work/t" "$here/host/uninterruptible_wait_test.c"
+		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
 		# Optimized ucontext migration is the contract; ASan requires a different fiber protocol.
+		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
+			-o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	thread_death)
+		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"
+		sh "$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::resume \
+			DarlingServer::Thread::notifyDead DarlingServer::Thread::_scheduleRelease >> "$work/microthread.inc"
 		$cxx -std=c++17 -O2 -g -pthread -DMICROTHREAD_INC="\"$work/microthread.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.cpp"
 		;;
@@ -252,6 +283,24 @@ case $test in
 			set -- "$@" "$work/tool-store" "$work/tool.pub"
 		fi
 		"$work/t" "$@"
+		exit
+		;;
+	launch_category)
+		xnu="-I$root/include -I$root/duct-tape/include -idirafter $root/duct-tape/xnu/osfmk -idirafter $root/duct-tape/xnu/bsd"
+		san="-fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined"
+		$cc -std=gnu11 -g -O0 $san $xnu $(pkg-config --cflags libxml-2.0) -c "$root/src/codesign/dc_codesign.c" -o "$work/dc_codesign.o"
+		$cc -std=gnu11 -g -O0 $san $xnu $(pkg-config --cflags libxml-2.0) -c "$root/src/codesign/dc_entitlements.c" -o "$work/dc_entitlements.o"
+		$cc -g -O0 $san $xnu -c "$root/duct-tape/src/csr.c" -o "$work/csr.o"
+		objects="$work/dc_codesign.o $work/dc_entitlements.o $work/csr.o -lcrypto $(pkg-config --libs libxml-2.0)"
+		$cxx $flags $xnu -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/code-signing.cpp" $objects
+		"$work/t" forged "$work/root.pem"
+		# the second build finds its root next to the copied source file
+		mkdir -p "$work/test-root/codesign"
+		{ echo 'static constexpr char appleSigningRoots[] = R"PEM('; sed '/END CERTIFICATE/q' "$work/root.pem"; echo ')PEM";'; } \
+			> "$work/test-root/codesign/apple-signing-roots.inc"
+		cp "$root/src/code-signing.cpp" "$work/test-root/"
+		$cxx $flags $xnu -o "$work/t" "$here/host/${test}_test.cpp" "$work/test-root/code-signing.cpp" $objects
+		"$work/t" trusted "$work/root.pem"
 		exit
 		;;
 	*)

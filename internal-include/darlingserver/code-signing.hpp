@@ -38,6 +38,7 @@ namespace DarlingServer {
 			unknown = 0,
 			platform = 1,
 			appStore = 4,
+			developerID = 6,
 		};
 
 		struct LaunchIdentity {
@@ -89,10 +90,7 @@ namespace DarlingServer {
 			Image();
 		};
 
-		// when checking integrity: images whose signed range is larger than this are not hashed, and are not valid
-		constexpr uint64_t maxVerifiedSize = 256ull * 1024 * 1024;
-
-		// limits on the parts that are read into memory whole
+		// limits on the parts that are read into memory whole; the code pages are read one at a time
 		constexpr uint64_t maxLoadCommandsSize = 16ull * 1024 * 1024;
 		constexpr uint64_t maxSignatureSize = 16ull * 1024 * 1024;
 
@@ -134,12 +132,13 @@ namespace DarlingServer {
 		 */
 		Image verifyImage(int fd, uint64_t imageOffset, Checks checks, const TrustCheck& trusted);
 
-		// Validate a dyld cache's embedded CodeDirectory and its covered pages.
+		// Validate a dyld cache's embedded CodeDirectory and, unless @p checks is Checks::Signature, its covered pages.
 		// Returns -ENOEXEC for a non-cache so fcntl can preserve its Mach-O behavior.
-		int verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize);
-		// The receipt for registering a shared-cache file's signature. Cache pages are verified
-		// before reporting a covered range. Non-cache files still go through verifyImage.
-		std::optional<Image> verifySharedCache(int fd, uint64_t imageOffset);
+		int verifyDyldCache(int fd, uint64_t signatureOffset, uint64_t signatureSize, Checks checks);
+		// The receipt for registering a shared-cache file's signature. As for other images, the pages
+		// are compared with their hashes unless @p checks is Checks::Signature: the caches of one system
+		// are gigabytes, and whoever maps them waits. Non-cache files still go through verifyImage.
+		std::optional<Image> verifySharedCache(int fd, uint64_t imageOffset, Checks checks);
 
 		/**
 		 * Like verifyImage, but the flags are exactly what macOS reports, whatever @p checks is.
@@ -182,12 +181,12 @@ namespace DarlingServer {
 		 */
 		int verifyCms(const struct dc_cs_image& image, std::array<uint8_t, 32>& signerKey, std::string& error,
 			bool requireAppleSoftwareSignature = false, bool* appleSoftwareSigned = nullptr,
-			LaunchIdentity* launchIdentity = nullptr);
+			LaunchIdentity* launchIdentity = nullptr, bool* appleIssued = nullptr);
 
 		/**
 		 * The `CS_*` flags that `csops(CS_OPS_STATUS)` reports for a process started from a valid image.
 		 */
-		uint32_t statusFlags(const struct dc_cs_image& image, bool getTaskAllow, bool trusted);
+		uint32_t statusFlags(const struct dc_cs_image& image, bool getTaskAllow, bool trusted, bool entitlementsValidated = false);
 
 		/**
 		 * Whether a process may map @p library under library validation.

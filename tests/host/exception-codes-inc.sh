@@ -6,8 +6,8 @@
 # and its signal_exception() and ux_exception() cut out of duct-tape/src/thread.c, the signal stop functions of
 # duct-tape/src/task.c, with dtape_thread_arm_hw_breakpoints(); on x86 also
 # its debug register code (the DR6_/DR7_ constants, dtape_debug_state_validate(), debug_state_slots(),
-# dtape_thread_set_debug_state() and debug_trap_set_dr6()); on arm64 the DTAPE_ARM_ constants and
-# dtape_thread_arm_debug_hit_codes(), dtape_arm_debug_state_to_slots() and the single step functions.
+# dtape_thread_set_debug_state() and debug_trap_set_dr6()); the DTAPE_ARM_ constants dtape_thread_arm_debug_hit_codes()
+# and dtape_thread_set_arm_debug_state64(); on arm64 dtape_arm_debug_state_to_slots() and the single step functions.
 set -eu
 root=$1
 out=$2
@@ -30,20 +30,17 @@ cut_out() {
 	grep -hE '^#define[[:space:]]+EXC_(BAD_ACCESS|BAD_INSTRUCTION|ARITHMETIC|SOFTWARE|BREAKPOINT|SOFT_SIGNAL)[[:space:]]' "$xnu/osfmk/mach/exception_types.h"
 	grep -hE '^#define[[:space:]]+EXC_UNIX_[A-Z_]+[[:space:]]' "$xnu/bsd/sys/ux_exception.h"
 	grep -hE '^#define[[:space:]]+SIG(ILL|TRAP|ABRT|FPE|KILL|BUS|SEGV|SYS|PIPE|STOP|USR1|USR2)[[:space:]]' "$xnu/bsd/sys/signal.h"
-	if [ "$processor" = aarch64 ] || [ "$processor" = arm64 ]; then
-		grep -hE '^#define[[:space:]]+(EXCEPTION_CODE_MAX|EXC_ARM_(DA_ALIGN|DA_DEBUG|UNDEFINED|BREAKPOINT))[[:space:]]' "$xnu/osfmk/mach/arm/exception.h"
-	else
-		grep -hE '^#define[[:space:]]+(EXCEPTION_CODE_MAX|EXC_I386_(ALIGNFLT|INVOP|BPT|SGL))[[:space:]]' "$xnu/osfmk/mach/i386/exception.h"
-	fi
+	grep -hE '^#define[[:space:]]+(EXCEPTION_CODE_MAX|EXC_ARM_(DA_ALIGN|DA_DEBUG|UNDEFINED|BREAKPOINT))[[:space:]]' "$xnu/osfmk/mach/arm/exception.h"
+	grep -hE '^#define[[:space:]]+EXC_I386_(ALIGNFLT|INVOP|BPT|SGL)[[:space:]]' "$xnu/osfmk/mach/i386/exception.h"
 	grep -hE '^#define[[:space:]]+LINUX_[A-Z0-9_]+[[:space:]]' "$src"
 	echo
 	cut_out "$src" '^static kern_return_t dtape_thread_arm_hw_breakpoints[(]' '^};?$'
 	echo
+	grep -hE '^#define[[:space:]]+DTAPE_ARM_' "$src"
+	echo
+	cut_out "$src" '^static bool dtape_thread_arm_debug_hit_codes[(]' '^};?$'
+	echo
 	if [ "$processor" = aarch64 ] || [ "$processor" = arm64 ]; then
-		grep -hE '^#define[[:space:]]+DTAPE_ARM_' "$src"
-		echo
-		cut_out "$src" '^static bool dtape_thread_arm_debug_hit_codes[(]' '^};?$'
-		echo
 		cut_out "$src" '^static kern_return_t dtape_arm_debug_state_to_slots[(]' '^};?$'
 		echo
 		for f in 'bool dtape_thread_arm_step_hit' 'kern_return_t dtape_thread_arm_debug_slots' 'void dtape_thread_arm_step'; do
@@ -51,6 +48,8 @@ cut_out() {
 			echo
 		done
 	else
+		cut_out "$src" '^static bool dtape_arm_debug_registers_enabled[(]' '^};?$'
+		echo
 		grep -hE '^#define[[:space:]]+VM_MAX_PAGE_ADDRESS[[:space:]]' "$xnu/osfmk/mach/i386/vm_param.h"
 		grep -hE '^#define[[:space:]]+DR[67]_[A-Z0-9_]+' "$src"
 		echo
@@ -63,6 +62,8 @@ cut_out() {
 		cut_out "$src" '^static void debug_trap_set_dr6[(]' '^};?$'
 		echo
 	fi
+	cut_out "$src" '^static kern_return_t dtape_thread_set_arm_debug_state64[(]' '^};?$'
+	echo
 	for f in 'void dtape_task_set_sigexc_enabled' 'void dtape_task_sigexc_stop_begin' 'void dtape_task_sigexc_stop_end' 'bool dtape_task_take_sigexc_stop'; do
 		cut_out "$root/duct-tape/src/task.c" "^$f[(]" '^};?$'
 		echo
