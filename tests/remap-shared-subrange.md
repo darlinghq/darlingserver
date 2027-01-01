@@ -27,3 +27,5 @@ tests/remap-shared-subrange.sh <rev>    # memory.c at <rev>
   again with the new protection.
 - A protection change while a range with a single protection is copied is kept in
   both views.
+- A fixed remap into page 0, shared or copying, is `KERN_INVALID_ADDRESS` and maps
+  nothing. A size of zero or one that wraps is `KERN_INVALID_ARGUMENT` there too.

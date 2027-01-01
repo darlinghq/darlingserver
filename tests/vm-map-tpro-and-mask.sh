@@ -64,9 +64,10 @@ typedef enum {
     dtape_memory_flag_fixed = 1 << 0,
     dtape_memory_flag_overwrite = 1 << 1,
     dtape_memory_flag_readonly_backing = 1 << 2,
+    dtape_memory_flag_private = 1 << 3,
 } dtape_memory_flags_t;
 
-typedef struct { int memfd; uint64_t size; } dtape_map_shared_descriptor_t;
+typedef struct { int memfd; uint64_t size; bool sealed; } dtape_map_shared_descriptor_t;
 typedef struct dtape_map_shared_entry { uint64_t address, size, page_offset; dtape_map_shared_descriptor_t* descriptor; } dtape_map_shared_entry_t;
 struct dtape_task { void* context; };
 typedef struct dtape_map { struct dtape_task* dtape_task; uint64_t max_offset; } dtape_map_t, *vm_map_t;
@@ -83,6 +84,7 @@ static int ip_kotype(ipc_port_t p) { (void)p; return IKOT_NAMED_ENTRY; }
 static void* ip_get_kobject(ipc_port_t p) { return p; }
 static void named_entry_lock(vm_named_entry_t e) { (void)e; }
 static void named_entry_unlock(vm_named_entry_t e) { (void)e; }
+static kern_return_t dtape_memory_entry_make_writable(vm_named_entry_t e) { (void)e; return KERN_SUCCESS; }
 static void dtape_map_shared_descriptor_retain(dtape_map_shared_descriptor_t* d) { (void)d; }
 static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* d) { (void)d; }
 static dtape_map_shared_entry_t* dtape_map_shared_entry_create(uint64_t a, uint64_t s, uint64_t o, dtape_map_shared_descriptor_t* d) {
@@ -371,6 +373,18 @@ int main(void) {
     CHECK(addr == 0x100010000ULL);
     CHECK(sim_alloc_calls == 1);
     CHECK(sim_net_pages == 1);
+
+    /* 7b. A fixed address in page 0 is refused without mapping: the hooks return 0 for failure too. */
+    const mach_vm_offset_t page_zero[] = { 0, ps / 4, ps - 1 };
+    for (size_t i = 0; i < sizeof(page_zero) / sizeof(page_zero[0]); i++) {
+        reset_sim(0x100000000ULL);
+        addr = page_zero[i];
+        kr = mach_vm_map_external(&map, &addr, ps, 0, VM_FLAGS_FIXED | (i ? VM_FLAGS_OVERWRITE : 0), NULL, 0, 0,
+            rw, rw, 1);
+        CHECK(kr == KERN_INVALID_ADDRESS);
+        CHECK(sim_alloc_calls == 0);
+        CHECK(addr == page_zero[i]);
+    }
 
     /* 8. Failure of fixed map over aligned reservation releases the whole reservation. */
     reset_sim(0x200000000ULL + ps);
