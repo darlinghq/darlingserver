@@ -953,6 +953,7 @@ kern_return_t mach_memory_entry_allocate(vm_named_entry_t* user_entry_p, ipc_por
 	user_entry->protection = VM_PROT_NONE;
 	user_entry->ref_count = 1;
 	user_entry->dtape_descriptor = NULL;
+	user_entry->dtape_pieces = NULL;
 
 	ipc_port_t user_handle = ipc_kobject_alloc_port((ipc_kobject_t)user_entry, IKOT_NAMED_ENTRY, IPC_KOBJECT_ALLOC_MAKE_SEND | IPC_KOBJECT_ALLOC_NSREQUEST);
 	if (user_handle == IP_NULL) {
@@ -966,7 +967,33 @@ kern_return_t mach_memory_entry_allocate(vm_named_entry_t* user_entry_p, ipc_por
 	return KERN_SUCCESS;
 };
 
-// the entry the port stands for, or NULL if it has no memory
+// One part of the memory of an entry for a range that several objects back: `size` bytes of an object from `page_offset`.
+typedef struct dtape_memory_entry_piece {
+	dtape_map_shared_descriptor_t* descriptor;
+	uint64_t page_offset;
+	uint64_t size;
+} dtape_memory_entry_piece_t;
+
+// The parts of such an entry, in the order of the range. They don't change once the entry has them.
+typedef struct dtape_memory_entry_pieces {
+	size_t count;
+	dtape_memory_entry_piece_t pieces[];
+} dtape_memory_entry_pieces_t;
+
+// Lets go of the objects of the pieces and frees them
+static void dtape_memory_entry_pieces_destroy(dtape_memory_entry_pieces_t* pieces) {
+	for (size_t i = 0; i < pieces->count; ++i) {
+		dtape_map_shared_descriptor_release(pieces->pieces[i].descriptor);
+	}
+	free(pieces);
+};
+
+// Whether the port stands for an entry made of several pieces
+static bool dtape_memory_entry_has_pieces(ipc_port_t port) {
+	return is_named_entry_port(port) && ((vm_named_entry_t)ip_get_kobject(port))->dtape_pieces != NULL;
+};
+
+// the entry the port stands for, or NULL if it has no memory (or has it in pieces)
 static vm_named_entry_t dtape_memory_entry_from_port(ipc_port_t port) {
 	if (!is_named_entry_port(port)) {
 		return NULL;
@@ -1313,8 +1340,30 @@ static int dtape_linux_protection(vm_prot_t protection) {
 	return prot;
 };
 
+static kern_return_t dtape_share_range_in_pieces(vm_map_t map, uintptr_t start, uintptr_t end, vm_prot_t* common_protection, dtape_memory_entry_pieces_t** out_pieces);
+
+// The rights that every host mapping of a range grants, or an error if a part of the range is not mapped
+static kern_return_t dtape_range_protection(vm_map_t map, uint64_t at, uint64_t end, vm_prot_t* common_protection) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+	*common_protection = VM_PROT_ALL;
+	while (at < end) {
+		dtape_memory_region_info_t region;
+		if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, at, &region) || region.start_address > at) {
+			return KERN_INVALID_ADDRESS;
+		}
+		uint64_t region_end = region.start_address + region.page_count * page_size;
+		if (region_end <= at) {
+			return KERN_INVALID_ADDRESS;
+		}
+		*common_protection &= dtape_prot_from_region(region.protection);
+		at = region_end;
+	}
+	return KERN_SUCCESS;
+};
+
 /*
- * Named entries made here are backed by a memfd (a dtape_map_shared_descriptor_t held by the entry).
+ * Named entries made here are backed by a memfd (a dtape_map_shared_descriptor_t held by the entry), or by several
+ * (dtape_memory_entry_pieces_t) for a MAP_MEM_VM_SHARE entry of a range with more than one host mapping.
  * Every mapping of the entry (mach_vm_map_external) maps that memfd shared, so all tasks that map it
  * see the same pages. Submaps, pagers and caching modes are not supported.
  */
@@ -1333,6 +1382,7 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 	uint64_t map_start;
 	uint64_t map_size;
 	void* staged = NULL;
+	dtape_memory_entry_pieces_t* pieces = NULL;
 
 	if ((permission & MAP_MEM_FLAGS_MASK) & ~MAP_MEM_FLAGS_ALL) {
 		// unknown flags are rejected for forward compatibility, like XNU does
@@ -1355,6 +1405,12 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 		}
 		*object_handle = IP_NULL;
 		return KERN_SUCCESS;
+	}
+
+	if (dtape_memory_entry_has_pieces(parent_handle) &&
+	    !(permission & (MAP_MEM_NAMED_CREATE | MAP_MEM_VM_COPY | MAP_MEM_VM_SHARE | MAP_MEM_NAMED_REUSE))) {
+		// such an entry has no single object that a part of it could share (XNU doesn't support it either)
+		return KERN_INVALID_ARGUMENT;
 	}
 
 	if (permission & MAP_MEM_NAMED_CREATE) {
@@ -1435,11 +1491,22 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 		    region_info.start_address > map_start) {
 			return KERN_INVALID_ADDRESS;
 		}
-		if (region_info.start_address + region_info.page_count * (page_mask + 1) < map_start + map_size) {
-			// a range spanning several host mappings is not supported
-			return KERN_NOT_SUPPORTED;
-		}
 		region_protection = dtape_prot_from_region(region_info.protection);
+
+		uint64_t region_end = region_info.start_address + region_info.page_count * (page_mask + 1);
+		if (region_end < map_start + map_size) {
+			if (permission & (MAP_MEM_VM_COPY | MAP_MEM_VM_SHARE)) {
+				// the entry covers the whole range, so every part of it has to grant the rights
+				kr = dtape_range_protection(target_map, map_start, map_start + map_size, &region_protection);
+				if (kr != KERN_SUCCESS) {
+					return kr;
+				}
+			} else {
+				// without these flags the entry stands for one object: XNU ends it with the first mapping of the range
+				// and returns the size that it covers
+				map_size = region_end - map_start;
+			}
+		}
 		if (region_protection == VM_PROT_NONE) {
 			return KERN_PROTECTION_FAILURE;
 		}
@@ -1458,6 +1525,23 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 			if ((protections & region_protection) != protections) {
 				return KERN_PROTECTION_FAILURE;
 			}
+		}
+
+		if ((permission & MAP_MEM_VM_SHARE) && !(permission & MAP_MEM_VM_COPY) && region_end < map_start + map_size) {
+			vm_prot_t common_protection;
+			kr = dtape_share_range_in_pieces(target_map, map_start, map_start + map_size, &common_protection, &pieces);
+			if (kr != KERN_SUCCESS) {
+				return kr;
+			}
+			// another thread may have changed the protection since it was checked above
+			if (mask_protections) {
+				protections &= common_protection;
+			}
+			if (common_protection == VM_PROT_NONE || (protections & common_protection) != protections) {
+				dtape_memory_entry_pieces_destroy(pieces);
+				return KERN_PROTECTION_FAILURE;
+			}
+			goto make_entry;
 		}
 
 		if (!(permission & MAP_MEM_VM_COPY)) {
@@ -1571,6 +1655,7 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 		}
 	}
 
+make_entry:
 	kr = mach_memory_entry_allocate(&user_entry, &user_handle);
 	if (kr != KERN_SUCCESS) {
 		goto out;
@@ -1578,6 +1663,8 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
 
 	user_entry->dtape_descriptor = descriptor;
 	descriptor = NULL; // the entry now owns the reference
+	user_entry->dtape_pieces = pieces;
+	pieces = NULL;
 	user_entry->size = map_size;
 	user_entry->offset = entry_offset;
 	user_entry->data_offset = offset_in_page;
@@ -1593,6 +1680,9 @@ out:
 	}
 	if (descriptor) {
 		dtape_map_shared_descriptor_release(descriptor);
+	}
+	if (pieces) {
+		dtape_memory_entry_pieces_destroy(pieces);
 	}
 	return kr;
 };
@@ -1845,12 +1935,73 @@ static uintptr_t dtape_task_map_pages(vm_map_t map, dtape_map_shared_descriptor_
 	}
 };
 
+// Maps the pages of an entry that is made of pieces: its objects, shared, or a private copy of their contents
+static kern_return_t dtape_map_entry_pieces(vm_map_t target_map, mach_vm_offset_t* address, uint64_t size, mach_vm_offset_t mask, int flags,
+		const dtape_memory_entry_pieces_t* pieces, uint64_t offset, bool copy, vm_prot_t cur_protection, vm_prot_t max_protection) {
+	const uint64_t page_size = sysconf(_SC_PAGESIZE);
+	const int prot = dtape_linux_protection(cur_protection);
+	const dtape_memory_flags_t map_flags = dtape_memory_flag_fixed | dtape_memory_flag_overwrite |
+		((max_protection & VM_PROT_WRITE) ? dtape_memory_flag_none : dtape_memory_flag_readonly_backing);
+	mach_vm_offset_t destination = *address;
+	uint64_t piece_start = 0;
+
+	// one range for all of them: the pages that a copy is written to, or a reservation that the objects replace
+	kern_return_t kr = mach_vm_map_external(target_map, &destination, size, mask, flags & (VM_FLAGS_ANYWHERE | VM_FLAGS_OVERWRITE), IP_NULL, 0, FALSE,
+		copy ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_DEFAULT);
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+
+	for (size_t i = 0; i < pieces->count && kr == KERN_SUCCESS; ++i) {
+		const dtape_memory_entry_piece_t* piece = &pieces->pieces[i];
+		// the part of the piece that the request covers
+		uint64_t from = piece_start > offset ? piece_start : offset;
+		uint64_t to = piece_start + piece->size < offset + size ? piece_start + piece->size : offset + size;
+		// where that part is in the piece's object
+		uint64_t object_offset = piece->page_offset * page_size + (from - piece_start);
+		piece_start += piece->size;
+		if (from >= to) {
+			continue;
+		}
+
+		uintptr_t target = destination + (from - offset);
+		if (!copy) {
+			if (dtape_task_map_pages(target_map, piece->descriptor, (to - from) / page_size, prot, target, object_offset / page_size, map_flags) != target) {
+				kr = KERN_FAILURE;
+			}
+			continue;
+		}
+
+		void* contents = mmap(NULL, to - from, PROT_READ, MAP_PRIVATE, piece->descriptor->memfd, object_offset);
+		if (contents == MAP_FAILED) {
+			kr = KERN_RESOURCE_SHORTAGE;
+			continue;
+		}
+		if (!dtape_hooks->task_write_memory(target_map->dtape_task->context, target, contents, to - from)) {
+			kr = KERN_FAILURE;
+		}
+		munmap(contents, to - from);
+	}
+
+	if (kr == KERN_SUCCESS && copy && prot != (PROT_READ | PROT_WRITE) &&
+	    dtape_hooks->task_change_protection(target_map->dtape_task->context, destination, size / page_size, prot, false) != 0) {
+		kr = KERN_FAILURE;
+	}
+	if (kr != KERN_SUCCESS) {
+		dtape_hooks->task_free_pages(target_map->dtape_task->context, destination, size / page_size);
+		return kr;
+	}
+	*address = destination;
+	return KERN_SUCCESS;
+};
+
 kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance) {
 	const uint64_t page_size = sysconf(_SC_PAGESIZE);
 	const uint64_t page_mask = page_size - 1;
 	bool mask_cur_protection = (cur_protection & VM_PROT_IS_MASK) != 0;
 	bool mask_max_protection = (max_protection & VM_PROT_IS_MASK) != 0;
 	dtape_map_shared_descriptor_t* descriptor = NULL;
+	dtape_memory_entry_pieces_t* pieces = NULL;
 	uint64_t object_offset = 0;
 	kern_return_t kr = KERN_SUCCESS;
 
@@ -1888,7 +2039,7 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 		entry = (vm_named_entry_t)ip_get_kobject(port);
 
 		named_entry_lock(entry);
-		if (!entry->dtape_descriptor) {
+		if (!entry->dtape_descriptor && !entry->dtape_pieces) {
 			kr = KERN_INVALID_OBJECT;
 		} else {
 			if (flags & VM_FLAGS_RETURN_DATA_ADDR) {
@@ -1906,6 +2057,20 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 				kr = KERN_INVALID_RIGHT;
 			} else if (offset + initial_size < offset || entry->size < offset + initial_size) {
 				kr = KERN_INVALID_ARGUMENT;
+			} else if (entry->dtape_pieces) {
+				// the entry may go away once it is unlocked, so its pieces are copied and their objects kept
+				const dtape_memory_entry_pieces_t* own = entry->dtape_pieces;
+				// a list with room for its pieces
+				size_t bytes = sizeof(*own) + own->count * sizeof(own->pieces[0]);
+				pieces = malloc(bytes);
+				if (!pieces) {
+					kr = KERN_RESOURCE_SHORTAGE;
+				} else {
+					memcpy(pieces, own, bytes);
+					for (size_t i = 0; i < pieces->count; ++i) {
+						dtape_map_shared_descriptor_retain(pieces->pieces[i].descriptor);
+					}
+				}
 			} else if (copy || (kr = dtape_memory_entry_make_writable(entry)) == KERN_SUCCESS) {
 				descriptor = entry->dtape_descriptor;
 				dtape_map_shared_descriptor_retain(descriptor);
@@ -1917,6 +2082,18 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 		if (kr != KERN_SUCCESS) {
 			return kr;
 		}
+	}
+
+	if (pieces) {
+		// whole pages, as below
+		uint64_t first = offset & ~page_mask;
+		kr = (initial_size > UINT64_MAX - offset - page_mask) ? KERN_INVALID_ARGUMENT :
+			dtape_map_entry_pieces(target_map, address, ((offset + initial_size + page_mask) & ~page_mask) - first, mask, flags, pieces, first, copy, cur_protection, max_protection);
+		dtape_memory_entry_pieces_destroy(pieces);
+		if (kr == KERN_SUCCESS && (flags & VM_FLAGS_RETURN_DATA_ADDR)) {
+			*address += offset & page_mask;
+		}
+		return kr;
 	}
 
 	uint64_t offset_in_page = object_offset & page_mask;
@@ -2544,20 +2721,12 @@ static bool dtape_remap_piece_unchanged(vm_map_t map, const dtape_remap_piece_t*
 		current.shared == original->shared && current.protection == original->protection;
 };
 
-// Keep one backing object and protection per source piece. A table grown by
-// remapping its old part must continue aliasing the older table after another grow.
-static kern_return_t mach_vm_remap_shared_pieces(vm_map_t target_map, mach_vm_offset_t* address,
-		mach_vm_offset_t mask, int flags, vm_map_t src_map, uintptr_t start,
-		uintptr_t end, uintptr_t data_offset, vm_prot_t* cur_protection,
-		vm_prot_t* max_protection) {
+// Prepares an object for each host mapping of a range, the one it maps or a new one with its contents; the caller destroys the pieces, also after an error
+static kern_return_t dtape_remap_collect_pieces(vm_map_t src_map, uintptr_t start, uintptr_t end, dtape_remap_piece_t** pieces, vm_prot_t* common_protection) {
 	const size_t page_size = sysconf(_SC_PAGESIZE);
-	const dtape_memory_flags_t overwrite = dtape_memory_flag_fixed | dtape_memory_flag_overwrite;
-	dtape_remap_piece_t* pieces = NULL;
-	dtape_remap_piece_t** next_piece = &pieces;
-	vm_prot_t common_protection = VM_PROT_ALL;
-	mach_vm_offset_t destination = *address;
-	size_t size = end - start;
-	kern_return_t kr = KERN_SUCCESS;
+	dtape_remap_piece_t** next_piece = pieces;
+	*pieces = NULL;
+	*common_protection = VM_PROT_ALL;
 
 	// Collect all pieces before changing either map. Gaps and unsupported backing
 	// objects fail here, before any part of the destination can be replaced.
@@ -2568,44 +2737,47 @@ static kern_return_t mach_vm_remap_shared_pieces(vm_map_t target_map, mach_vm_of
 		for (uintptr_t at = start; at < end;) {
 			dtape_remap_piece_t* piece = calloc(1, sizeof(*piece));
 			if (!piece) {
-				kr = KERN_RESOURCE_SHORTAGE;
-				goto out;
+				return KERN_RESOURCE_SHORTAGE;
 			}
 			*next_piece = piece;
 			next_piece = &piece->next;
 			piece->address = at;
 			if (!dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, at, &piece->region) ||
 					piece->region.start_address > at) {
-				kr = KERN_INVALID_ADDRESS;
-				goto out;
+				return KERN_INVALID_ADDRESS;
 			}
 			uint64_t last = piece->region.start_address + piece->region.page_count * page_size;
 			if (last <= at) {
-				kr = KERN_INVALID_ADDRESS;
-				goto out;
+				return KERN_INVALID_ADDRESS;
 			}
 			piece->size = (last < end ? last : end) - at;
-			kr = dtape_remap_prepare_piece(src_map, piece, page_size);
+			kern_return_t kr = dtape_remap_prepare_piece(src_map, piece, page_size);
 			if (kr != KERN_SUCCESS)
-				goto out;
-			common_protection &= dtape_prot_from_region(piece->region.protection);
+				return kr;
+			*common_protection &= dtape_prot_from_region(piece->region.protection);
 			at += piece->size;
 		}
 
-		for (dtape_remap_piece_t* piece = pieces; piece && !changed; piece = piece->next) {
+		for (dtape_remap_piece_t* piece = *pieces; piece && !changed; piece = piece->next) {
 			changed = !dtape_remap_piece_unchanged(src_map, piece);
 		}
 		if (!changed)
 			break;
 		if (attempt == 100) {
-			kr = KERN_INVALID_ADDRESS;
-			goto out;
+			return KERN_INVALID_ADDRESS;
 		}
-		dtape_remap_pieces_destroy(pieces);
-		pieces = NULL;
-		next_piece = &pieces;
-		common_protection = VM_PROT_ALL;
+		dtape_remap_pieces_destroy(*pieces);
+		*pieces = NULL;
+		next_piece = pieces;
+		*common_protection = VM_PROT_ALL;
 	}
+	return KERN_SUCCESS;
+};
+
+// Replaces the pages of the pieces that got a new object by a shared mapping of it, with the same protection
+static kern_return_t dtape_remap_share_sources(vm_map_t src_map, dtape_remap_piece_t* pieces) {
+	const size_t page_size = sysconf(_SC_PAGESIZE);
+	const dtape_memory_flags_t overwrite = dtape_memory_flag_fixed | dtape_memory_flag_overwrite;
 
 	for (dtape_remap_piece_t* piece = pieces; piece; piece = piece->next) {
 		if (!piece->source)
@@ -2616,12 +2788,73 @@ static kern_return_t mach_vm_remap_shared_pieces(vm_map_t target_map, mach_vm_of
 		uintptr_t mapped = dtape_task_map_pages(src_map, piece->source->descriptor,
 			piece->size / page_size, prot, piece->address, 0, overwrite);
 		if (mapped != piece->address) {
-			kr = KERN_FAILURE;
-			goto out;
+			return KERN_FAILURE;
 		}
 		dtape_map_insert_shared_entry(src_map, piece->source);
 		piece->source = NULL;
 	}
+	return KERN_SUCCESS;
+};
+
+// Shares a range that several host mappings back: the result names the object of each, in the order of the range
+static kern_return_t dtape_share_range_in_pieces(vm_map_t map, uintptr_t start, uintptr_t end, vm_prot_t* common_protection, dtape_memory_entry_pieces_t** out_pieces) {
+	dtape_remap_piece_t* found = NULL;
+	dtape_memory_entry_pieces_t* pieces = NULL;
+	size_t count = 0;
+
+	kern_return_t kr = dtape_remap_collect_pieces(map, start, end, &found, common_protection);
+	if (kr != KERN_SUCCESS)
+		goto out;
+	for (dtape_remap_piece_t* piece = found; piece; piece = piece->next) {
+		++count;
+	}
+	// a list with room for all of them
+	pieces = malloc(sizeof(*pieces) + count * sizeof(pieces->pieces[0]));
+	if (!pieces) {
+		kr = KERN_RESOURCE_SHORTAGE;
+		goto out;
+	}
+	kr = dtape_remap_share_sources(map, found);
+	if (kr != KERN_SUCCESS) {
+		free(pieces);
+		goto out;
+	}
+
+	pieces->count = 0;
+	for (dtape_remap_piece_t* piece = found; piece; piece = piece->next) {
+		dtape_memory_entry_piece_t* out = &pieces->pieces[pieces->count++];
+		out->descriptor = piece->target->descriptor;
+		out->page_offset = piece->target->page_offset;
+		out->size = piece->size;
+		dtape_map_shared_descriptor_retain(out->descriptor);
+	}
+	*out_pieces = pieces;
+
+out:
+	dtape_remap_pieces_destroy(found);
+	return kr;
+};
+
+// Keep one backing object and protection per source piece. A table grown by
+// remapping its old part must continue aliasing the older table after another grow.
+static kern_return_t mach_vm_remap_shared_pieces(vm_map_t target_map, mach_vm_offset_t* address,
+		mach_vm_offset_t mask, int flags, vm_map_t src_map, uintptr_t start,
+		uintptr_t end, uintptr_t data_offset, vm_prot_t* cur_protection,
+		vm_prot_t* max_protection) {
+	const size_t page_size = sysconf(_SC_PAGESIZE);
+	const dtape_memory_flags_t overwrite = dtape_memory_flag_fixed | dtape_memory_flag_overwrite;
+	dtape_remap_piece_t* pieces = NULL;
+	vm_prot_t common_protection = VM_PROT_ALL;
+	mach_vm_offset_t destination = *address;
+	size_t size = end - start;
+	kern_return_t kr = KERN_SUCCESS;
+
+	kr = dtape_remap_collect_pieces(src_map, start, end, &pieces, &common_protection);
+	if (kr != KERN_SUCCESS)
+		goto out;
+	kr = dtape_remap_share_sources(src_map, pieces);
+	if (kr != KERN_SUCCESS)
+		goto out;
 
 	kr = mach_vm_map_external(target_map, &destination, size, mask,
 		flags & (VM_FLAGS_ANYWHERE | VM_FLAGS_OVERWRITE), IP_NULL, 0, FALSE,
@@ -3475,6 +3708,10 @@ mach_destroy_memory_entry(
 		if (named_entry->dtape_descriptor) {
 			dtape_map_shared_descriptor_release(named_entry->dtape_descriptor);
 			named_entry->dtape_descriptor = NULL;
+		}
+		if (named_entry->dtape_pieces) {
+			dtape_memory_entry_pieces_destroy(named_entry->dtape_pieces);
+			named_entry->dtape_pieces = NULL;
 		}
 		if (named_entry->is_sub_map) {
 			vm_map_deallocate(named_entry->backing.map);
