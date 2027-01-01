@@ -19,6 +19,10 @@ drops ASan (it cannot run under `ulimit -v`).
 real AF_UNIX datagram socket (SO_PASSCRED, as in `Server::start`) and a SOCK_SEQPACKET pair (as in
 `kqchan.cpp`), counting `/proc/self/fd`.
 
+It also closes the peer of a SOCK_SEQPACKET socket before the receive round: every receive then succeeds with an
+empty message, and the round must still end. The program ends a round after 100 receive calls by itself, so that the
+test fails without filling the memory.
+
 `message_recv_reuse` compiles the unchanged `src/message.cpp` with a replaced `operator new` that
 counts allocations and can be made to fail. A receive round that finds nothing must not allocate, and
 one that receives a single message may only replace that message's buffer. Reused buffers must still

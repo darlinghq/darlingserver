@@ -8,12 +8,24 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 using namespace DarlingServer;
 static int fails;
 #define CHECK(c, what) do { int ok_ = (c); std::printf("%s %s\n", ok_ ? "PASS" : "FAIL", what); if (!ok_) fails++; } while (0)
+
+// the real recvmmsg(), but a receive round that does not end by itself is ended here, before it fills the memory
+static int receiveCalls;
+static const int receiveCallsMax = 100;
+extern "C" int recvmmsg(int fd, mmsghdr* messages, unsigned int count, int flags, timespec* timeout) {
+	if (++receiveCalls > receiveCallsMax) {
+		errno = EAGAIN;
+		return -1;
+	}
+	return syscall(SYS_recvmmsg, fd, messages, count, flags, timeout);
+}
 
 static int openFds() {
 	int n = 0;
@@ -128,6 +140,35 @@ int main(int, char** argv) {
 		CHECK(n == 1, "[seqpacket] the record after the dropped ones is queued");
 		close(sp[0]);
 		close(sp[1]);
+	}
+	{
+		// once the peer has closed its end, every receive on the socket succeeds with an empty message
+		int sp[2];
+		socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp);
+		fcntl(sp[0], F_SETFL, O_NONBLOCK);
+		MessageQueue q;
+		sendWithFds(sp[1], nullptr, 32, 1);
+		sendWithFds(sp[1], nullptr, 32, 0);
+		close(sp[1]);
+		receiveCalls = 0;
+		bool more = q.receiveMany(sp[0]);
+		size_t n = drain(q, &descs);
+		std::printf("  %d receive call(s), queued %zu message(s), %zu descriptor(s)\n", receiveCalls, n, descs);
+		CHECK(receiveCalls < receiveCallsMax && !more, "[seqpacket] a receive round ends when the peer has closed its end");
+		CHECK(n == 2 && descs == 1, "[seqpacket] only what the peer sent before it closed is queued");
+		receiveCalls = 0;
+		more = q.receiveMany(sp[0]);
+		CHECK(receiveCalls < receiveCallsMax && !more && q.empty(), "[seqpacket] a further round ends too and queues nothing");
+		close(sp[0]);
+	}
+	{
+		// an empty datagram is not the end of anything: what follows it must still be received
+		MessageQueue q;
+		for (int i = 0; i < 18; ++i) sendWithFds(client, &serverAddr, i == 0 ? 0 : 8, 0);
+		receiveCalls = 0;
+		q.receiveMany(server);
+		size_t n = drain(q, &descs);
+		CHECK(n == 18, "[datagram] datagrams after an empty one are received");
 	}
 	{
 		// a batch shorter than the 16 message slots means the socket is drained; a full batch must be followed up
