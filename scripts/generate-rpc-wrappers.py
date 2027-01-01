@@ -865,8 +865,7 @@ calls = [
 	# Darling enforces no sandbox, so this only changes what the process reports
 	('cs_mark_sandboxed', [], []),
 
-	# Let XNU
-	# validate the count and copy the result into the calling task.
+	# Let XNU validate the count and copy the result into the calling task.
 	('mach_generate_activity_id', [
 		('target', 'uint32_t'),
 		('count', 'int32_t'),

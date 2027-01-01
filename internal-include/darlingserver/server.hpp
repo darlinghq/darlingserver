@@ -86,8 +86,6 @@ namespace DarlingServer {
 		std::vector<std::shared_ptr<Monitor>> _monitorsWaitingToDie;
 		std::mutex _monitorsLock;
 
-		pid_t _launchdPID = -1;
-
 		void _worker(std::shared_ptr<Thread> thread);
 		void _dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what);
 
@@ -103,9 +101,6 @@ namespace DarlingServer {
 		Server& operator=(Server&&) = delete;
 
 		void start();
-
-		void setLaunchdPID(pid_t pid) { _launchdPID = pid; }
-		pid_t launchdPID() const { return _launchdPID; }
 
 		/**
 		 * CLOCK_MONOTONIC in nanoseconds. Shared with Thread, which stamps a call's start time with it.

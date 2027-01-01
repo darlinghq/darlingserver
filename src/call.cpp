@@ -87,19 +87,12 @@ static void rejectForeignGuest(pid_t pid, uint32_t number) {
 
 	char hex[11];
 	snprintf(hex, sizeof(hex), "0x%08x", number);
-	const bool isLaunchd = pid == DarlingServer::Server::sharedInstance().launchdPID();
+	const bool killable = pid > 1 && pid != getpid();
 	callLog.error() << "PID " << pid << " (" << program << ") is from another build than this darlingserver (call " << hex
-		<< "); it is killed" << (isLaunchd ? ", and the server exits because it is launchd" : "")
-		<< ". Rebuild all of Darling from one source" << callLog.endLog;
+		<< ")" << (killable ? "; it is killed" : "") << ". Rebuild all of Darling from one source" << callLog.endLog;
 
-	if (pid <= 1 || pid == getpid()) {
-		return;
-	}
-	kill(pid, SIGKILL);
-
-	// without launchd the launcher would only time out; exit() would run static destructors under the worker threads
-	if (isLaunchd) {
-		_exit(1);
+	if (killable) {
+		kill(pid, SIGKILL);
 	}
 }
 
@@ -132,7 +125,9 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			auto replyHeader = reinterpret_cast<dserver_rpc_replyhdr_t*>(reply.data().data());
 			replyHeader->number = header->number;
 			replyHeader->code = -ENOSYS;
-			callLog.error() << "Unknown call number " << static_cast<uint32_t>(header->number) << " from PID " << requestMessage.pid() << ", answered with ENOSYS" << callLog.endLog;
+			char hex[11];
+			snprintf(hex, sizeof(hex), "0x%08x", static_cast<uint32_t>(header->number));
+			callLog.error() << "Unknown call number " << hex << " from PID " << requestMessage.pid() << ", answered with ENOSYS; another build? rebuild all of Darling from one source" << callLog.endLog;
 			Server::sharedInstance().sendMessage(std::move(reply));
 			return nullptr;
 		}

@@ -195,8 +195,6 @@ namespace DarlingServer {
 		inline static bool failMonitoring = false;
 		inline static bool monitoringFailureObserved = false;
 		static Server& sharedInstance() { static Server s; return s; }
-		pid_t launchd = -1;
-		pid_t launchdPID() const { return launchd; }
 		std::deque<Message> sent;
 		void sendMessage(Message&& message) { sent.push_back(std::move(message)); }
 		void monitorProcess(std::shared_ptr<Process>) {

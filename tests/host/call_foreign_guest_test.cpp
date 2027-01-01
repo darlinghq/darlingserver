@@ -1,6 +1,6 @@
-// A guest built from another tree is killed at its checkin, before anything is registered for it,
-// and the server ends when that guest is its launchd. Call::callFromMessage and rejectForeignGuest are the real
-// ones (extracted from src/call.cpp); the types and the call numbers are stand-ins.
+// A guest built from another tree is killed at its checkin, before anything is registered for it, and the
+// server goes on. Call::callFromMessage and rejectForeignGuest are the real ones (extracted from src/call.cpp);
+// the types and the call numbers are stand-ins.
 #include <cstdlib>
 #include <cstring>
 #include <sys/wait.h>
@@ -90,11 +90,10 @@ static bool killedBySigkill(pid_t pid) {
 }
 
 // the exit status of a server, run in a child, that gets a foreign checkin from `sender`
-static int serverStatus(pid_t launchd, pid_t sender) {
+static int serverStatus(pid_t sender) {
 	std::fflush(stdout);
 	pid_t server = fork();
 	if (server == 0) {
-		Server::sharedInstance().launchd = launchd;
 		deliverSignals = true;
 		deliver(foreignCheckin(sender));
 		_exit(0);
@@ -145,13 +144,9 @@ int main(int argc, char** argv) {
 		"the logged program name is cut to 64 characters and has no control characters");
 	CHECK(killedBySigkill(named), "... and that guest ends by SIGKILL");
 
-	pid_t guest = victim();
-	CHECK(serverStatus(-1, guest) == 0, "the server goes on after killing a guest");
-	CHECK(killedBySigkill(guest), "... which ends by SIGKILL");
-
-	pid_t launchd = victim();
-	CHECK(serverStatus(launchd, launchd) == 1, "the server ends with status 1 when the guest is its launchd");
-	CHECK(killedBySigkill(launchd), "... after killing it");
+	pid_t launchd = namedVictim("launchd");
+	CHECK(serverStatus(launchd) == 0, "the server goes on after killing a guest, launchd too");
+	CHECK(killedBySigkill(launchd), "... which ends by SIGKILL");
 
 	std::printf("%s (%d failures)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
