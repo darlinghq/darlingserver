@@ -26,6 +26,7 @@ extern long syscall(long number, ...);
 int* __errno(void);
 #define dtape_host_errno (*__errno())
 
+// the system call, for bionic; Example (#bybylang): fn getrandom(buf, n, flags) { syscall(SYS_getrandom, buf, n, flags) }
 static long getrandom(void* buffer, size_t size, unsigned int flags) {
 	return syscall(SYS_getrandom, buffer, size, flags);
 };
@@ -37,6 +38,7 @@ int* __errno_location(void);
 
 #define DTAPE_BITS_PER_WORD (sizeof(unsigned int) * 8)
 
+// fills the buffer, retrying short and interrupted reads; Example (#bybylang): fn fill(buf) { while buf not full { n = getrandom(rest) or (EINTR ? continue : panic) } }
 static void dtape_fill_random(void* buffer, size_t size) {
 	uint8_t* position = buffer;
 
@@ -55,6 +57,7 @@ static void dtape_fill_random(void* buffer, size_t size) {
 	}
 };
 
+// all three are the same source; Example (#bybylang): read_random = read_frandom = fill; early_random = fill(u64)
 void read_random(void* buffer, unsigned int numbytes) {
 	dtape_fill_random(buffer, numbytes);
 };
@@ -69,12 +72,14 @@ uint64_t early_random(void) {
 	return value;
 };
 
+// an empty bit store; Example (#bybylang): fn init(bg) { bg.bits_left = 0 }
 void random_bool_init(struct bool_gen* bg) {
 	simple_lock_init(&bg->lock, 0);
 	// the caller's buffer holds no random bits yet; the first request fills it
 	bg->bits_left = 0;
 };
 
+// takes bits from the buffer, refills when short; Example (#bybylang): fn bits(bg, buf, n) { lock; if bg.left < n { fill(buf); bg.left = buf.bits }; r = buf.take(n); unlock; r }
 unsigned int random_bool_gen_bits(struct bool_gen* bg, unsigned int* buffer, unsigned int count, unsigned int numbits) {
 	unsigned int total_bits = count * DTAPE_BITS_PER_WORD;
 	unsigned int result = 0;
@@ -92,6 +97,7 @@ unsigned int random_bool_gen_bits(struct bool_gen* bg, unsigned int* buffer, uns
 
 	for (unsigned int i = 0; i < numbits; ++i) {
 		unsigned int bit = total_bits - bg->bits_left;
+		// appends the next unused bit; Example (#bybylang): result = result*2 + buf.bit(total - left)
 		result = (result << 1) | ((buffer[bit / DTAPE_BITS_PER_WORD] >> (bit % DTAPE_BITS_PER_WORD)) & 1);
 		--bg->bits_left;
 	}

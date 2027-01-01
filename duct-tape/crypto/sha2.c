@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// a libcrypto context, abort when it can't be made; Example (#bybylang): fn init(type) { state = EVP.new(type) or abort }
 static void dtape_digest_init(void** state, const EVP_MD* type) {
 	EVP_MD_CTX* ctx = EVP_MD_CTX_new();
 
@@ -20,6 +21,7 @@ static void dtape_digest_init(void** state, const EVP_MD* type) {
 	*state = ctx;
 };
 
+// feeds data; Example (#bybylang): fn update(state, data) { state.update(data) or abort }
 static void dtape_digest_update(void* state, const void* data, size_t len) {
 	if (EVP_DigestUpdate(state, data, len) != 1) {
 		fprintf(stderr, "darlingserver: failed to update a digest\n");
@@ -27,6 +29,7 @@ static void dtape_digest_update(void* state, const void* data, size_t len) {
 	}
 };
 
+// writes the digest and frees the context; Example (#bybylang): fn final(state) { out = state.final(); free(state); out }
 static void dtape_digest_final(void** state, void* digest) {
 	if (EVP_DigestFinal_ex(*state, digest, NULL) != 1) {
 		fprintf(stderr, "darlingserver: failed to finish a digest\n");
@@ -37,6 +40,7 @@ static void dtape_digest_final(void** state, void* digest) {
 	*state = NULL;
 };
 
+// the KPI names only choose the digest; Example (#bybylang): SHAn_Init/Update/Final(ctx) => init(shaN)/update(ctx)/final(ctx)
 void SHA256_Init(SHA256_CTX* ctx) {
 	dtape_digest_init(&ctx->state, EVP_sha256());
 };

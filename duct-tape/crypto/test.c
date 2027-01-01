@@ -11,10 +11,12 @@ static const char* message_896 = "abcdefghbcdefghicdefghijdefghijkefghijklfghijk
 
 static int failures = 0;
 
+// compares a digest with its hex form; Example (#bybylang): fn check(name, digest, expected) { ok = hex(digest) == expected; print(ok); failures += not ok }
 static void check(const char* name, const unsigned char* digest, size_t length, const char* expected) {
 	char hex[SHA512_DIGEST_STRING_LENGTH];
 
 	for (size_t i = 0; i < length; ++i) {
+		// two hex digits per byte; Example (#bybylang): hex += format(byte, "%02x")
 		snprintf(&hex[i * 2], 3, "%02x", digest[i]);
 	}
 
@@ -27,6 +29,7 @@ static void check(const char* name, const unsigned char* digest, size_t length, 
 };
 
 // hash `message` `repeat` times, fed in pieces of `piece` bytes so that updates cross block boundaries
+// hashes a message repeated, fed in pieces; Example (#bybylang): fn digest(bits, msg, repeat, piece) { for _ in repeat { for part in msg.chunks(piece) { update(part) } } }
 #define DIGEST(bits, message, repeat, piece, out) do { \
 	SHA##bits##_CTX ctx; \
 	size_t length = strlen(message); \
@@ -40,6 +43,7 @@ static void check(const char* name, const unsigned char* digest, size_t length, 
 	SHA##bits##_Final((out), &ctx); \
 } while (0)
 
+// the FIPS 180-2 examples; Example (#bybylang): fn main() { for (bits, msg, expected) in fips { check(digest(bits, msg), expected) } }
 int main(void) {
 	unsigned char digest[SHA512_DIGEST_LENGTH];
 
