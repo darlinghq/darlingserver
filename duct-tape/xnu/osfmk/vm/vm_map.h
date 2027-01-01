@@ -212,6 +212,12 @@ struct vm_named_entry {
 	 * `offset` is the byte offset of the entry in it.
 	 */
 	void                    *dtape_descriptor;
+	/*
+	 * The objects of an entry for a range that several host mappings back
+	 * (a dtape_memory_entry_pieces_t), or NULL. Such an entry has no
+	 * dtape_descriptor.
+	 */
+	void                    *dtape_pieces;
 #endif // __DARLING__
 };
 
