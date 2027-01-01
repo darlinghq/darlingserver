@@ -57,7 +57,8 @@ static const char* parse_stat_number(const char* ptr, const char* end, uint64_t*
 // interprets a "cpu" line of /proc/stat of Linux: its fields are, in USER_HZ (1/100 s) units, the time spent in
 // user mode (which includes guest time), niced user mode, kernel mode, idle, waiting for I/O, interrupt handlers,
 // soft interrupt handlers and stolen by a hypervisor. there is no I/O wait or steal state on macOS: that time is
-// time the CPU was not running anything for this system, which is idle.
+// time the CPU was not running anything for this system, which is idle. XNU counts no nice time
+// (CPU_STATE_NICE is always 0), so niced time is user time.
 static bool parse_cpu_stat_line(const char* ptr, const char* end, uint32_t ticks[4]) {
 	uint64_t field[8] = {0};
 
@@ -72,8 +73,8 @@ static bool parse_cpu_stat_line(const char* ptr, const char* end, uint32_t ticks
 		}
 	}
 
-	ticks[CPU_STATE_USER] = (uint32_t)field[0];
-	ticks[CPU_STATE_NICE] = (uint32_t)field[1];
+	ticks[CPU_STATE_USER] = (uint32_t)(field[0] + field[1]);
+	ticks[CPU_STATE_NICE] = 0;
 	ticks[CPU_STATE_SYSTEM] = (uint32_t)(field[2] + field[5] + field[6]);
 	ticks[CPU_STATE_IDLE] = (uint32_t)(field[3] + field[4] + field[7]);
 	return true;
