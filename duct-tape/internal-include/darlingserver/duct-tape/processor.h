@@ -7,7 +7,7 @@ void dtape_processor_init(void);
 // the ticks are in the order of CPU_STATE_USER, CPU_STATE_SYSTEM, CPU_STATE_IDLE and CPU_STATE_NICE and
 // are in units of 1/100 s (like the ticks that host_statistics() reports), modulo 2^32.
 // returns false if they can't be read (or there is no such CPU).
-bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4]);
+bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4], bool* online);
 
 // the CPU type and subtype that host_info(), processor_info() and so the hw.cputype and
 // hw.cpusubtype sysctls report for the host

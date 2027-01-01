@@ -132,6 +132,7 @@ add_custom_command(
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/cpu_ticks.inc
 		${host}/extract-static.sh ${root}/duct-tape/src/processor.c parse_stat_number parse_cpu_stat_line
+			read_cpu_stat_ticks cpu_load_ticks_from_stat
 	DEPENDS ${host}/extract-static.sh ${root}/duct-tape/src/processor.c
 	VERBATIM
 )

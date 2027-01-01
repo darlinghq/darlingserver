@@ -505,7 +505,7 @@ kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t inf
 				return KERN_FAILURE;
 			}
 
-			if (!dtape_cpu_load_ticks(-1, ticks)) {
+			if (!dtape_cpu_load_ticks(-1, ticks, NULL)) {
 				return KERN_FAILURE;
 			}
 
