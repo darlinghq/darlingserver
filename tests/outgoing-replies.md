@@ -43,6 +43,7 @@ the real `Kqchan::setup()` and send methods, cut out of `src/kqchan.cpp`, with t
 the real monitor registry and `Monitor`, a native epoll loop that dispatches like `Server::start`, and a `sendmmsg()`
 that fails with ENOBUFS or ENOMEM on request. Replies left in the outbox must be sent again by the retry timer
 without any writable event, repeated failures must be retried, and a hung-up peer must remove the timer's monitor too.
+It also frees a channel before its peer hangs up, and checks that the monitor and the socket do not stay behind.
 
 `call_push_reply_pipe` cuts the real `Call::callFromMessage` out of `src/call.cpp` and runs it against
 stand-in `Message`, `Process`, `Thread` and registry types (`tests/host/call_stubs.hpp`), with a real

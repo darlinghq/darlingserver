@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -145,6 +147,10 @@ static bool gotTag(int peer, char tag) {
 	return recv(peer, buf, sizeof(buf), MSG_DONTWAIT) == 64 && buf[0] == tag;
 }
 
+static int openDescriptors() {
+	return std::distance(std::filesystem::directory_iterator("/proc/self/fd"), std::filesystem::directory_iterator());
+}
+
 static int readable(int fd) {
 	return recv(fd, nullptr, 0, MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC) >= 0;
 }
@@ -212,6 +218,21 @@ int main() {
 		close(peer);
 		server.pumpUntil([&] { return process->unregistered > 0; }, 1000);
 		CHECK(process->unregistered == 1 && server.monitorCount() == 0, "[EAGAIN] a hung-up peer still removes the monitor");
+	}
+
+	{
+		// the channel is freed (its process died) before its peer hangs up: the monitor and the socket must not stay
+		server._monitorsWaitingToDie.clear(); // as the server does after each round
+		int descriptors = openDescriptors();
+		auto channel = std::make_shared<TestChannel>(std::make_shared<Process>());
+		int peer = channel->open();
+		server.pumpUntil([] { return false; }, 20);
+		channel.reset();
+		close(peer);
+		server.pumpUntil([&] { return server.monitorCount() == 0; }, 1000);
+		server._monitorsWaitingToDie.clear();
+		CHECK(server.monitorCount() == 0, "[freed] a hung-up peer removes the monitor of a channel that is gone");
+		CHECK(openDescriptors() == descriptors, "[freed] the channel's socket is closed");
 	}
 
 	std::printf(fails ? "FAILED\n" : "OK\n");
