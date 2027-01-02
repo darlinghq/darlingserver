@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <darlingserver/rpc.h>
 
 // dserver_rpc_call_checkout_t, for a checkout without an exec
 struct checkout {
@@ -34,7 +35,7 @@ static void child(void) {
 		perror("connect to darlingserver");
 		_exit(1);
 	}
-	struct checkout call = { .number = 2, .pid = getpid(), .tid = getpid(),
+	struct checkout call = { .number = dserver_callnum_checkout, .pid = getpid(), .tid = getpid(),
 		.architecture = sizeof(void*) == 8 ? 2 : 1, .execListenerPipe = -1 };
 	for (int i = 0; i < 200; ++i) {
 		if (send(fd, &call, sizeof(call), 0) != sizeof(call)) {

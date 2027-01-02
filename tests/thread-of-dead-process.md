@@ -9,7 +9,7 @@ next, and create a thread for that. Calls that a dying process left in the serve
 thread was made.
 
 The other test runs against an installed Darling, with a guest program (`tests/thread-of-dead-process.c`, built for
-Darling and given by path):
+Darling and given by path; its call number comes from the `darlingserver/rpc.h` generated for the installed server):
 
 ```sh
 DPREFIX=~/.darling PROGRAM=/path/in/the/prefix/thread-of-dead-process tests/thread-of-dead-process.sh

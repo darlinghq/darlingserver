@@ -30,6 +30,7 @@ static Message checkin(pid_t pid, bool isFork, pid_t parentPid = 0) {
 	m.bytes.resize(sizeof(dserver_rpc_call_checkin_t));
 	auto call = reinterpret_cast<dserver_rpc_call_checkin_t*>(m.bytes.data());
 	call->header.number = dserver_callnum_checkin;
+	call->body.abi = dserver_rpc_checkin_abi;
 	call->header.pid = pid;
 	call->header.tid = pid;
 	call->body.lifetime_listener_pipe = -1;
