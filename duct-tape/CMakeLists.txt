@@ -2,6 +2,8 @@ project(darlingserver-duct-tape)
 
 include_directories(
 	defines
+	# darlingserver's own versions of kernel interfaces (random numbers, digests)
+	kpi-include
 	xnu/osfmk
 	xnu/bsd
 	xnu/libkern
@@ -352,7 +354,7 @@ add_library(darlingserver_duct_tape STATIC
 
 	$<IF:$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},aarch64>,src/rtclock_arm64.c,xnu/osfmk/i386/rtclock.c>
 
-	xnu/osfmk/prng/prng_random.c
+	src/random.c
 
 	xnu/osfmk/vm/vm32_user.c
 
