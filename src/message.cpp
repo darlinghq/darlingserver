@@ -711,6 +711,12 @@ int DarlingServer::MessageQueue::retryTimeoutMs() const {
 	return (_outOfMemory && !_messages.empty()) ? outOfMemoryMs : -1;
 };
 
+static bool isConnectionBased(int socket) {
+	int type = 0;
+	socklen_t length = sizeof(type);
+	return getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type != SOCK_DGRAM;
+};
+
 bool DarlingServer::MessageQueue::receiveMany(int socket) {
 	bool canReadMore = true;
 	std::unique_lock lock(_lock);
@@ -764,6 +770,12 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 
 		for (size_t i = 0; i < received; ++i) {
 			auto& message = *_receiveSlots[i];
+			if (mmsgs[i].msg_len == 0 && isConnectionBased(socket)) {
+				// the peer closed its end: from here on every receive succeeds with an empty message, so the batch is
+				// full and EAGAIN never comes. The owner of the socket is told by EPOLLHUP
+				drained = true;
+				break;
+			}
 			if (mmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
 				// body or descriptor set did not fit; dropping it here lets its destructor close the received descriptors
 				messageLog.error() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << "; its client gets no reply; " << ++incomingDropped << " so far)" << messageLog.endLog;
