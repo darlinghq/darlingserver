@@ -34,6 +34,9 @@
 #              <source-root>/src/darlingserver.cpp (tests/host/extract-static.sh).
 #   overlay_usable  includes overlayIsUsable(), mountOverlayfs() and showImageDirectoriesInPrefix() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh): injected errors, and real overlays in a new user namespace.
+#   fuse_overlay  includes mountFuseOverlayfs() and unmountAfterServer() cut out of <source-root>/src/darlingserver.cpp
+#              with what they use (tests/host/extract-static.sh): real fuse-overlayfs mounts in new user namespaces
+#              (exits 77 where there can be none).
 #   guest_core_limit  includes guestCoreLimit() cut out of <source-root>/src/darlingserver.cpp
 #              (tests/host/extract-static.sh) and crashes a child under the limit it gives.
 #   hw_breakpoints  links <source-root>/src/hw-breakpoints.cpp, compiled unchanged; arms real perf breakpoint events
@@ -175,6 +178,13 @@ case $test in
 	overlay_usable)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" overlayIsUsable mountOverlayfs showImageDirectoriesInPrefix > "$work/overlay_usable.inc"
 		$cxx $flags -DOVERLAY_USABLE_INC="\"$work/overlay_usable.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/prefix-setup.cpp"
+		;;
+	fuse_overlay)
+		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
+		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" optionPathsArePlain moveOntoPrefix isSameDirectory canRenameBetween \
+			bindPrefixParent mountFuseOverlayfs unmountAfterServer > "$work/fuse_overlay.inc"
+		$cxx $flags -I"$work" -DFUSE_OVERLAY_INC="\"$work/fuse_overlay.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" \
+			"$root/src/prefix-setup.cpp" "$root/src/run-mode.cpp"
 		;;
 	guest_core_limit)
 		"$here/host/extract-static.sh" "$root/src/darlingserver.cpp" guestCoreLimit > "$work/guest_core_limit.inc"

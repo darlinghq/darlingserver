@@ -48,21 +48,30 @@ bool isInitialUserNamespace(std::string_view uidMap) {
 	return inside == 0 && outside == 0 && count == 4294967295ULL;
 }
 
-bool isSingleIdMap(std::string_view map, unsigned int outsideId) {
-	// exactly "0 <id> 1", with padding and a final newline, and nothing after it
+// The id outside of a map of a single id to 0: exactly "0 <id> 1", with padding and a final newline, and
+// nothing after it. -1 for any other map.
+static long long singleIdOutside(std::string_view map) {
 	if (!map.empty() && map.back() == '\n') {
 		map.remove_suffix(1);
 	}
 	if (map.find('\n') != std::string_view::npos) {
-		return false;
+		return -1;
 	}
 	std::istringstream line{std::string(map)};
 	unsigned long long inside, outside, count;
 	std::string extra;
-	if (!(line >> inside >> outside >> count) || (line >> extra)) {
-		return false;
+	if (!(line >> inside >> outside >> count) || (line >> extra) || inside != 0 || count != 1) {
+		return -1;
 	}
-	return inside == 0 && outside == outsideId && count == 1;
+	return (long long) outside;
+}
+
+bool isSingleIdMap(std::string_view map, unsigned int outsideId) {
+	return singleIdOutside(map) == (long long) outsideId;
+}
+
+bool isSingleUnprivilegedIdMap(std::string_view map) {
+	return singleIdOutside(map) > 0;
 }
 
 Mode classify(const Facts& facts) {
@@ -83,6 +92,10 @@ static std::string readFile(const char* path) {
 	std::stringstream contents;
 	contents << file.rdbuf();
 	return contents.str();
+}
+
+bool rootIsOneUser() {
+	return isSingleUnprivilegedIdMap(readFile("/proc/self/uid_map")) && isSingleUnprivilegedIdMap(readFile("/proc/self/gid_map"));
 }
 
 static ParentNamespace parentNamespace() {

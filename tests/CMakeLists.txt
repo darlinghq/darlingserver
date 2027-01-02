@@ -161,6 +161,14 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/fuse_overlay.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/fuse_overlay.inc
+		${host}/extract-static.sh ${root}/src/darlingserver.cpp optionPathsArePlain moveOntoPrefix isSameDirectory canRenameBetween bindPrefixParent mountFuseOverlayfs unmountAfterServer
+	DEPENDS ${host}/extract-static.sh ${root}/src/darlingserver.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/thread_discovery.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/thread_discovery.inc
@@ -339,6 +347,10 @@ target_compile_definitions(dserver_launchd_handshake_test PRIVATE LAUNCHD_HANDSH
 
 dserver_host_test(overlay_usable TEMP_DIR SOURCES ${host}/overlay_usable_test.cpp ${gen}/overlay_usable.inc ${root}/src/prefix-setup.cpp)
 target_compile_definitions(dserver_overlay_usable_test PRIVATE OVERLAY_USABLE_INC="${gen}/overlay_usable.inc")
+# skipped without fuse-overlayfs
+dserver_host_test(fuse_overlay TEMP_DIR SOURCES ${host}/fuse_overlay_test.cpp ${gen}/fuse_overlay.inc ${root}/src/prefix-setup.cpp ${root}/src/run-mode.cpp)
+target_compile_definitions(dserver_fuse_overlay_test PRIVATE FUSE_OVERLAY_INC="${gen}/fuse_overlay.inc")
+set_tests_properties(darlingserver_fuse_overlay PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 dserver_host_test(guest_core_limit SOURCES ${host}/guest_core_limit_test.cpp ${gen}/guest_core_limit.inc)
 target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMIT_INC="${gen}/guest_core_limit.inc")
 dserver_host_test(cpu_ticks SOURCES ${host}/cpu_ticks_test.c ${gen}/cpu_ticks.inc)
