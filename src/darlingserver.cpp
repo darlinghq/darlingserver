@@ -1126,13 +1126,14 @@ static bool bindPrefixParent(const PinnedPrefix& prefix, int workFd, uid_t uid, 
 // It makes directories, fifos and sockets in the work directory and renames them into the upper one, which
 // fails with EXDEV between two mounts. So both are reached through one mount where that is possible, and
 // otherwise each through a mount of its own (through their descriptors).
-static int mountFuseOverlayfs(const PinnedPrefix& prefix, int workFd, uid_t uid, gid_t gid) {
+static int mountFuseOverlayfs(const PinnedPrefix& prefix, int workFd, uid_t uid, gid_t gid, int launcherPipe) {
 	std::string upper, work;
 	std::string merged = std::string(setupDir) + "/merged";
 	if (!makeSetupDir(setupDir) || !makeSetupDir(merged) || !optionPathsArePlain({ DarlingServer::Config::libexecPath() })) {
 		return -1;
 	}
 	if (!bindPrefixParent(prefix, workFd, uid, gid, std::string(setupDir) + "/base", upper, work)) {
+		fprintf(stderr, "Warning: the prefix and its work directory cannot be reached through one mount. Creating directories and sockets may fail (%s)\n", strerror(EXDEV));
 		upper = std::string(setupDir) + "/upper";
 		work = std::string(setupDir) + "/work";
 		if (!makeSetupDir(upper) || !makeSetupDir(work)) {
@@ -1153,6 +1154,8 @@ static int mountFuseOverlayfs(const PinnedPrefix& prefix, int workFd, uid_t uid,
 		fprintf(stderr, "Failed to fork to run fuse-overlayfs: %s\n", strerror(errno));
 		return -1;
 	} else if (pid == 0) {
+		// The launcher waits for the end of the pipe if the start fails, and this process can outlive it.
+		close(launcherPipe);
 		// It runs as root: only a PATH of root's directories, as the launcher gives us.
 		static char* env[] = { (char*) "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", NULL };
 		environ = env;
@@ -1172,6 +1175,38 @@ static int mountFuseOverlayfs(const PinnedPrefix& prefix, int workFd, uid_t uid,
 	}
 
 	return moveOntoPrefix(merged, prefix.fd);
+};
+
+// fuse-overlayfs is a process of its own in this mount namespace, so neither would end with the server.
+// Unmounts the prefix once the server is gone, however it ended; by then it has no more right to do so itself.
+// What still has files open there keeps being served, and fuse-overlayfs exits after the last of them.
+static void unmountAfterServer(int mergedFd, int launcherPipe) {
+	int ends[2];
+	pid_t pid = pipe2(ends, O_CLOEXEC) == 0 ? fork() : -1;
+	if (pid < 0) {
+		fprintf(stderr, "Warning: fuse-overlayfs will keep running after the container: %s\n", strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		// Not a child of the server: the launcher takes the first of those for launchd.
+		if (fork() != 0) {
+			_exit(0);
+		}
+		close(ends[1]);
+		close(launcherPipe);
+		setsid();
+		prctl(PR_SET_NAME, "darling-overlay");
+		int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+		for (int fd = 0; fd <= 2; fd++) {
+			dup2(null, fd);
+		}
+		char byte;
+		while (read(ends[0], &byte, 1) < 0 && errno == EINTR) {}
+		umount2(procFdPath(mergedFd).c_str(), MNT_DETACH);
+		_exit(0);
+	}
+	close(ends[0]); // the other end stays open for as long as the server runs
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 };
 
 // Copies the system image into the prefix, as root so that the files keep their owners. Without root
@@ -1601,11 +1636,14 @@ int main(int argc, char** argv) {
 		if (workFd < 0) {
 			exit(EX_UNAVAILABLE);
 		}
-		mergedFd = (fsMode == FsMode::Overlayfs) ? mountOverlayfs(prefixFd, workFd) : mountFuseOverlayfs(pinnedPrefix, workFd, userUID, userGID);
+		mergedFd = (fsMode == FsMode::Overlayfs) ? mountOverlayfs(prefixFd, workFd) : mountFuseOverlayfs(pinnedPrefix, workFd, userUID, userGID, pipefd);
 		close(workFd);
 		if (mergedFd < 0) {
 			fprintf(stderr, "Cannot mount %s onto %s\n", (fsMode == FsMode::Overlayfs) ? "an overlay" : "fuse-overlayfs", prefix);
 			exit(EX_UNAVAILABLE);
+		}
+		if (fsMode == FsMode::FuseOverlayfs) {
+			unmountAfterServer(mergedFd, pipefd);
 		}
 		// Not EX_UNAVAILABLE: this is typically a prefix that has been used, and the other mode the
 		// client would then record changes such a prefix for good.
