@@ -7,6 +7,8 @@
 #include <kern/host.h>
 #include <kern/machine.h>
 
+#include <libsimple/lock.h>
+
 #include <darlingserver/duct-tape/processor.h>
 #include <darlingserver/duct-tape/task.h>
 
@@ -80,18 +82,14 @@ static bool parse_cpu_stat_line(const char* ptr, const char* end, uint32_t ticks
 	return true;
 };
 
-bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4]) {
+// reads the ticks of CPU `cpu` (-1: all CPUs together) from the text of /proc/stat that `fd` gives. returns 1 if
+// they were read, 0 if there is no line for that CPU (Linux lists only the online ones), -1 on any failure.
+static int read_cpu_stat_ticks(int fd, int cpu, uint32_t ticks[4]) {
 	char buffer[4096];
 	size_t used = 0;
-	bool found = false;
 	bool eof = false;
-	int fd = open("/proc/stat", LINUX_O_RDONLY | LINUX_O_CLOEXEC);
 
-	if (fd < 0) {
-		return false;
-	}
-
-	while (!found && (!eof || used > 0)) {
+	while (!eof || used > 0) {
 		char* newline = NULL;
 
 		for (size_t i = 0; i < used; ++i) {
@@ -103,7 +101,9 @@ bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4]) {
 
 		if (!newline && !eof && used < sizeof(buffer)) {
 			long result = read(fd, buffer + used, sizeof(buffer) - used);
-			if (result <= 0) {
+			if (result < 0) {
+				return -1;
+			} else if (result == 0) {
 				eof = true;
 			} else {
 				used += result;
@@ -127,8 +127,7 @@ bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4]) {
 			}
 
 			if (matches) {
-				found = parse_cpu_stat_line(ptr, end, ticks);
-				break;
+				return parse_cpu_stat_line(ptr, end, ticks) ? 1 : -1;
 			}
 		}
 
@@ -138,12 +137,55 @@ bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4]) {
 		used -= consumed;
 	}
 
-	close(fd);
-	return found;
+	return 0;
+};
+
+// an offline CPU does not fail the call: as in XNU, its ticks stay where they were (`last`, zero if it was
+// never seen online). `last` is NULL for the sum of all CPUs, whose line must be there.
+static bool cpu_load_ticks_from_stat(int fd, int cpu, uint32_t* last, uint32_t ticks[4], bool* online) {
+	int result = read_cpu_stat_ticks(fd, cpu, ticks);
+
+	if (result < 0 || (result == 0 && !last)) {
+		return false;
+	}
+
+	for (size_t i = 0; last && i < 4; ++i) {
+		if (result > 0) {
+			last[i] = ticks[i];
+		} else {
+			ticks[i] = last[i];
+		}
+	}
+
+	if (online) {
+		*online = result > 0;
+	}
+	return true;
+};
+
+// makes reading /proc/stat and storing an offline CPU's last ticks one step, so that an older reading never
+// replaces a newer one
+static libsimple_lock_t last_ticks_lock;
+
+bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4], bool* online) {
+	static uint32_t last_ticks[MAX_SCHED_CPUS][4];
+	bool ok = false;
+
+	libsimple_lock_lock(&last_ticks_lock);
+
+	int fd = open("/proc/stat", LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+	if (fd >= 0) {
+		ok = cpu_load_ticks_from_stat(fd, cpu, cpu < 0 ? NULL : last_ticks[cpu], ticks, online);
+		close(fd);
+	}
+
+	libsimple_lock_unlock(&last_ticks_lock);
+	return ok;
 };
 
 void dtape_processor_init(void) {
 	simple_lock_init(&processor_list_lock, 0);
+	libsimple_lock_init(&last_ticks_lock);
 
 	processor_count = get_nprocs_conf();
 	if (processor_count > MAX_SCHED_CPUS)
@@ -226,7 +268,12 @@ kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, h
 			info->cpu_subtype = dtape_host_cpu_subtype();
 
 			info->is_master = processor == master_processor;
-			info->running = TRUE;
+			uint32_t ticks[4];
+			bool online = true;
+
+			// stays TRUE if /proc/stat cannot be read
+			dtape_cpu_load_ticks(processor->cpu_id, ticks, &online);
+			info->running = online;
 			info->slot_num = processor->cpu_id;
 
 			*count = PROCESSOR_BASIC_INFO_COUNT;
@@ -244,7 +291,7 @@ kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, h
 
 			uint32_t ticks[4];
 
-			if (!dtape_cpu_load_ticks(processor->cpu_id, ticks)) {
+			if (!dtape_cpu_load_ticks(processor->cpu_id, ticks, NULL)) {
 				return KERN_FAILURE;
 			}
 
