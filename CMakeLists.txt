@@ -2,15 +2,19 @@ project(darlingserver)
 
 cmake_minimum_required(VERSION 3.13)
 
-# Every Mach call of every process goes through the server: without a build
-# type CMake gives no optimization, which makes each call take a millisecond.
-if (NOT CMAKE_BUILD_TYPE AND NOT DSERVER_ASAN AND NOT DSERVER_UBSAN)
-	add_compile_options(-O2)
-endif()
-
 option(DSERVER_TOOLS "Build darlingserver tools (for debugging)" OFF)
 option(DSERVER_ASAN "Build darlingserver with ASAN" OFF)
 option(DSERVER_UBSAN "Build darlingserver with UBSAN" OFF)
+
+# Every Mach call of every process goes through the server: without a build
+# type or in Debug builds CMake gives -O0, making each call roughly twice as
+# slow. Keep sanitizers and explicit non-Debug build types untouched.
+if (NOT DSERVER_ASAN AND NOT DSERVER_UBSAN)
+	add_compile_options(
+		$<$<OR:$<CONFIG:>,$<CONFIG:Debug>>:-O2>
+		$<$<OR:$<CONFIG:>,$<CONFIG:Debug>>:-fno-strict-aliasing>
+	)
+endif()
 
 if (DSERVER_TOOLS)
 	add_subdirectory(tools)
