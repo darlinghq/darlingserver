@@ -109,7 +109,10 @@ calls = [
 		('is_fork', 'bool'),
 		('parent_pid', 'int32_t'),
 		('stack_hint', 'void*', 'uint64_t'),
-		('lifetime_listener_pipe', '@fd')
+		('lifetime_listener_pipe', '@fd'),
+		# The path of the program when a new image checks in; size zero for a fork or a new thread.
+		('executable_path', 'const char*', 'uint64_t'),
+		('executable_path_size', 'uint64_t'),
 	], []),
 
 	('checkout', [
@@ -247,11 +250,6 @@ calls = [
 	], []),
 
 	('s2c_perform', [], []),
-
-	('set_executable_path', [
-		('buffer', 'const char*', 'uint64_t'),
-		('buffer_size', 'uint64_t')
-	], []),
 
 	('file_ref_register', [
 		('device', 'uint64_t'),
@@ -1150,6 +1148,15 @@ calls = [
 		('allow', 'bool'),
 	], [
 		('allowed', 'bool'),
+	]),
+
+	# The background state of setpriority(PRIO_DARWIN_PROCESS). It can be set for the calling process only.
+	('process_background', [
+		('target', 'int32_t'),
+		('set', 'bool'),
+		('enable', 'bool'),
+	], [
+		('enabled', 'bool'),
 	]),
 
 	('spawn_exec_checkout', [

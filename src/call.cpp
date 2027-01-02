@@ -478,9 +478,21 @@ void DarlingServer::Call::Checkin::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
+			std::string path;
+			if (_body.executable_path_size > PATH_MAX) {
+				code = -ENAMETOOLONG;
+			} else if (_body.executable_path_size > 0) {
+				path.resize(_body.executable_path_size);
+				if (!process->readMemory((uintptr_t)_body.executable_path, path.data(), path.size(), &code)) {
+					code = -code;
+				}
+			}
+
 			// the process needs to know when the checkin occurs, in case it has a pending replacement
 			// and also to notify its parent about when the fork is complete
-			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
+			if (code == 0) {
+				process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid(), std::move(path));
+			}
 		} else {
 			code = -ESRCH;
 		}
@@ -1122,6 +1134,24 @@ void DarlingServer::Call::DatalessMaterialization::processCall() {
 	}
 
 	_sendReply(-ESRCH, false);
+};
+
+void DarlingServer::Call::ProcessBackground::processCall() {
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+
+	if (!process) {
+		_sendReply(-ESRCH, false);
+		return;
+	}
+	if (_body.set) {
+		process->setBackground(_body.enable);
+		_sendReply(0, _body.enable);
+		return;
+	}
+	// a process that is not a guest process has no such state
+	auto target = processRegistry().lookupEntryByNSID(_body.target);
+	_sendReply(0, target && (*target)->background());
 };
 
 void DarlingServer::Call::PtraceClassic::processCall() {
@@ -2262,28 +2292,6 @@ void DarlingServer::Call::ProcListThreads::processCall() {
 	}
 
 	_sendReply(code, handles.size());
-}
-
-void DarlingServer::Call::SetExecutablePath::processCall() {
-	int code = 0;
-
-	if (auto thread = _thread.lock()) {
-		if (auto process = thread->process()) {
-			std::string tmpstr;
-			tmpstr.resize(_body.buffer_size);
-			if (!process->readMemory((uintptr_t)_body.buffer, tmpstr.data(), _body.buffer_size, &code)) {
-				code = -code;
-			} else {
-				process->setExecutablePath(tmpstr.c_str());
-			}
-		} else {
-			code = -ESRCH;
-		}
-	} else {
-		code = -ESRCH;
-	}
-
-	_sendReply(code);
 }
 
 namespace {

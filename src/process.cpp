@@ -116,6 +116,7 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD 
 		_groups = parentProcess->_groups;
 		_responsibleProcess = parentProcess->_responsibleProcess;
 		_materializeDatalessFiles = parentProcess->_materializeDatalessFiles;
+		_background = parentProcess->_background;
 
 		// a forked process runs the same code as its parent, in the same sandbox,
 		// but has not denied attachment itself
@@ -377,6 +378,16 @@ void DarlingServer::Process::setDatalessMaterialization(bool allowed) {
 	_materializeDatalessFiles = allowed;
 };
 
+bool DarlingServer::Process::background() const {
+	std::shared_lock lock(_rwlock);
+	return _background;
+};
+
+void DarlingServer::Process::setBackground(bool background) {
+	std::unique_lock lock(_rwlock);
+	_background = background;
+};
+
 bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
 	struct iovec local;
 	struct iovec remote;
@@ -486,7 +497,7 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
 };
 
-void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread) {
+void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread, std::string executablePath) {
 	std::unique_lock lock(_rwlock);
 
 	// An exec'd image checks in on its main thread before creating any other thread, so that check-in, and only
@@ -542,6 +553,10 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		auto oldTask = _dtapeTask;
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
 		_dtapeTask = newTask;
+
+		// The process that spawned this one waits for the new task, so the path has to change along with it.
+		_executablePath = executablePath;
+		dtape_task_set_executable_path(_dtapeTask, _executablePath.c_str());
 
 		// Retire the old signature before exposing the new task identity.
 		auto kept = CodeSigning::darlingFlagsKeptAcrossExec(_csState.darling_flags);
@@ -625,6 +640,9 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 
 		// notify listeners that we have exec'd (i.e. been replaced)
 		_notifyListeningKqchannels(NOTE_EXEC, 0);
+	} else if (!executablePath.empty()) {
+		// the first image of a process that was not started by a guest process
+		setExecutablePath(std::move(executablePath));
 	} else if (isFork) {
 		// only a fork child's check-in: its parent waits in fork() for exactly this one. a check-in
 		// from an exec'd image whose exec has not been reported yet must not wake the parent, or the
