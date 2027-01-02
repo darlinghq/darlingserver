@@ -100,6 +100,8 @@ int DarlingServer::Kqchan::setup() {
 		auto self = weakThis.lock();
 
 		if (!self) {
+			// the channel was freed first (its process died), so nobody else removes the monitor, which owns the socket
+			Server::sharedInstance().removeMonitor(monitor);
 			return;
 		}
 
