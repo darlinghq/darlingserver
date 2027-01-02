@@ -186,6 +186,7 @@ namespace DarlingServer {
 		bool _continuedFromStartUnreported = false;
 		// Process-scoped I/O policy, inherited at fork and kept across exec.
 		bool _materializeDatalessFiles = true;
+		bool _background = false;
 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
 		// or by a failure report (see noteExecCheckout)
 		unsigned int _execsInFlight = 0;
@@ -314,6 +315,13 @@ namespace DarlingServer {
 		bool datalessMaterialization() const;
 		void setDatalessMaterialization(bool allowed);
 
+		/**
+		 * The background state of `setpriority(PRIO_DARWIN_PROCESS)`. A forked process inherits it and an exec keeps it.
+		 * It is only reported: Darling does not schedule the process differently.
+		 */
+		bool background() const;
+		void setBackground(bool background);
+
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool readProtectedMemory(uintptr_t remoteAddress, void* localBuffer, size_t length) const;
@@ -323,7 +331,8 @@ namespace DarlingServer {
 		 * only that check-in ends its parent's wait in fork(). `fromMainThread`: the checking-in thread is the process's
 		 * main thread; only such a check-in can be the one an exec'd image makes.
 		 */
-		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
+		// executablePath is that of a new image, or empty
+		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread, std::string executablePath = {});
 		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
 		std::optional<uint64_t> noteExecCheckout(bool managed, std::optional<SpawnExecOptions> options);
 		// An exec announced by noteExecCheckout() failed (its exec pipe got the failure byte).

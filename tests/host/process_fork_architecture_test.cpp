@@ -93,6 +93,7 @@ namespace DarlingServer {
 		dtape_semaphore_t* _dtapeForkWaitSemaphore = nullptr;
 		std::vector<uint32_t> _groups;
 		bool _materializeDatalessFiles = true;
+		bool _background = false;
 		dserver_cs_state_t _csState {};
 		std::shared_ptr<const CodeSigning::Image> _csImage;
 		bool _csMayRegister = false;
