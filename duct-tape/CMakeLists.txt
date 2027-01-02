@@ -1,5 +1,7 @@
 project(darlingserver-duct-tape)
 
+add_subdirectory(crypto)
+
 include_directories(
 	defines
 	# darlingserver's own versions of kernel interfaces (random numbers, digests)
@@ -414,4 +416,9 @@ add_dependencies(darlingserver_duct_tape
 
 target_link_libraries(darlingserver_duct_tape PUBLIC
 	libsimple_darlingserver
+)
+
+# private, so that the host include directories of its dependencies do not reach XNU code
+target_link_libraries(darlingserver_duct_tape PRIVATE
+	darlingserver_crypto
 )
